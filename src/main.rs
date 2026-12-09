@@ -1,11 +1,16 @@
 mod agent;
 mod commands;
+mod logging;
 
 use agent::Agent;
 use std::env;
 use std::process::ExitCode;
 
+use tracing::error;
+
 fn main() -> ExitCode {
+    logging::init();
+
     let agent: Agent = Agent::new();
     let command: Option<String> = env::args().nth(1);
 
@@ -14,7 +19,7 @@ fn main() -> ExitCode {
             Ok(()) => ExitCode::SUCCESS,
 
             Err(error) => {
-                eprintln!("Agent error: {error}");
+                error!(%error, "Agent runtime failed");
                 ExitCode::FAILURE
             }
         },

@@ -4,6 +4,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
 
+use tracing::{debug, info};
+
 use signal_hook::consts::{SIGINT, SIGTERM};
 use signal_hook::flag;
 
@@ -26,7 +28,7 @@ impl Agent {
         flag::register(SIGTERM, Arc::clone(&shutdown))?;
         flag::register(SIGINT, Arc::clone(&shutdown))?;
 
-        println!("{} started!", self.name);
+        info!(agent = %self.name, "Agent started");
 
         let mut ticks: u64 = 0;
 
@@ -34,14 +36,15 @@ impl Agent {
         while !shutdown.load(Ordering::Relaxed) {
             ticks += 1;
 
-            println!("{} heartbeat #{ticks}", self.name);
+            info!(agent = %self.name, ticks, "Heartbeat");
 
+            debug!(agent = %self.name, "Waiting for next heartbeat");
             thread::sleep(Duration::from_secs(5));
         }
 
         // Shutdown handling happens outside the loop.
-        println!("{} shutdown requested.", self.name);
-        println!("{} shutdown complete.", self.name);
+        info!(agent = %self.name, "Shutdown requested");
+        info!(agent = %self.name, "Shutdown complete");
 
         Ok(())
     }
