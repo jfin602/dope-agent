@@ -1,3 +1,41 @@
-fn main() {
-    println!("Hello, world!");
+mod agent;
+mod commands;
+
+use agent::Agent;
+use std::env;
+use std::process::ExitCode;
+
+fn main() -> ExitCode {
+    let agent: Agent = Agent::new();
+    let command: Option<String> = env::args().nth(1);
+
+    match command.as_deref() {
+        Some("run") => match agent.run() {
+            Ok(()) => ExitCode::SUCCESS,
+
+            Err(error) => {
+                eprintln!("Agent error: {error}");
+                ExitCode::FAILURE
+            }
+        },
+
+        Some("start") => commands::service_action("start"),
+        Some("stop") => commands::service_action("stop"),
+        Some("status") => commands::service_status(),
+
+        Some("version") => {
+            commands::version();
+            ExitCode::SUCCESS
+        }
+
+        Some("help") | None => {
+            commands::help();
+            ExitCode::SUCCESS
+        }
+
+        Some(other) => {
+            eprintln!("Unknown command: {other}");
+            ExitCode::FAILURE
+        }
+    }
 }
