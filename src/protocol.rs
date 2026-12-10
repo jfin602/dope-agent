@@ -8,6 +8,8 @@ pub enum Request {
     Hello,
     Echo { text: String },
     Stats,
+    Memory,
+    Ask { prompt: String, model: String },
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -28,6 +30,10 @@ pub enum Response {
         requests_handled: u64,
         active_workers: usize,
     },
+    Memory {
+        total_kib: u64,
+        available_kib: u64,
+    },
 }
 
 #[cfg(test)]
@@ -44,6 +50,10 @@ mod tests {
                 text: "hello \"world\"\n🌿".into(),
             },
             Request::Stats,
+            Request::Ask {
+                prompt: "Hello".into(),
+                model: "qwen3-0.6b".into(),
+            },
         ] {
             let json = serde_json::to_vec(&request).unwrap();
             assert_eq!(serde_json::from_slice::<Request>(&json).unwrap(), request);

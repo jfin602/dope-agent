@@ -77,6 +77,20 @@ pub fn ipc_action(request: Request) -> ExitCode {
             ExitCode::SUCCESS
         }
 
+        Ok(Response::Memory {
+            total_kib,
+            available_kib,
+        }) => {
+            let used_kib = total_kib.saturating_sub(available_kib);
+
+            let used_gib = used_kib as f64 / 1_048_576.0;
+            let total_gib = total_kib as f64 / 1_048_576.0;
+
+            println!("RAM: {used_gib:.2} GiB / {total_gib:.2} GiB");
+
+            ExitCode::SUCCESS
+        }
+
         Ok(Response::Error { message }) => {
             eprintln!("Agent error: {message}");
             ExitCode::FAILURE

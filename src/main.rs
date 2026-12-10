@@ -1,8 +1,10 @@
 mod agent;
 mod commands;
 mod ipc;
+mod llm;
 mod logging;
 mod protocol;
+mod system_info;
 
 use agent::Agent;
 use std::env;
@@ -32,12 +34,23 @@ fn main() -> ExitCode {
         Some("status") => commands::service_status(),
 
         Some("ping") => commands::ipc_action(Request::Ping),
-
         Some("uptime") => commands::ipc_action(Request::Uptime),
-
         Some("hello") => commands::ipc_action(Request::Hello),
-
         Some("stats") => commands::ipc_action(Request::Stats),
+        Some("memory") => commands::ipc_action(Request::Memory),
+
+        Some("ask") => {
+            let prompt = env::args().skip(2).collect::<Vec<_>>().join(" ");
+
+            let model = env::var("DOPE_AGENT_MODEL").unwrap_or_else(|_| "qwen3-0.6b".into());
+
+            if prompt.trim().is_empty() {
+                eprintln!("Usage: dope-agent ask <message>");
+                ExitCode::FAILURE
+            } else {
+                commands::ipc_action(Request::Ask { prompt, model })
+            }
+        }
 
         Some("echo") => {
             let text = env::args().skip(2).collect::<Vec<_>>().join(" ");

@@ -259,6 +259,25 @@ fn handle_client(mut stream: UnixStream, started: Instant, stats: &SharedStats) 
                 active_workers: stats.active_workers.load(Ordering::Relaxed),
             },
 
+            Ok(Request::Memory) => match crate::system_info::read_memory() {
+                Ok(info) => Response::Memory {
+                    total_kib: info.total_kib,
+                    available_kib: info.available_kib,
+                },
+
+                Err(error) => Response::Error {
+                    message: format!("Memory read failed: {error}"),
+                },
+            },
+
+            Ok(Request::Ask { prompt, model }) => match crate::llm::ask(&model, &prompt) {
+                Ok(text) => Response::Message { text },
+
+                Err(error) => Response::Error {
+                    message: format!("LLM request failed: {error}"),
+                },
+            },
+
             Err(error) => Response::Error {
                 message: format!("Invalid request: {error}"),
             },
@@ -276,8 +295,15 @@ pub fn request(command: &Request) -> io::Result<Response> {
 fn request_at(command: &Request, path: &Path) -> io::Result<Response> {
     let mut stream = UnixStream::connect(path)?;
 
-    stream.set_read_timeout(Some(Duration::from_secs(1)))?;
-    stream.set_write_timeout(Some(Duration::from_secs(1)))?;
+    let timeout = match command {
+        Request::Ask { .. } => Duration::from_secs(150),
+        _ => Duration::from_secs(5),
+    };
+
+    stream.set_read_timeout(Some(timeout))?;
+
+    stream.set_read_timeout(Some(timeout))?;
+    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
 
     // Serialize our Rust enum into JSON.
     let encoded = serde_json::to_vec(command).map_err(io::Error::other)?;
