@@ -57,10 +57,24 @@ mod tests {
     fn new_conversation_has_system_message() {
         let cv = Conversation::new();
 
+        // Ensure there's at least 1 message
+        assert_eq!(cv.messages.len(), 1);
         // First message must be a system role
         assert_eq!(cv.messages[0].role, "system");
-
         // First message prompt should be the system prompt
         assert_eq!(cv.messages[0].content, SYSTEM_PROMPT);
+    }
+
+    #[test]
+    fn with_user_does_not_modify_history() {
+        let cv = Conversation::new();
+        let messages = cv.with_user("Hello");
+
+        // at least 1 message
+        assert_eq!(cv.messages.len(), 1);
+        // returned instance is 2
+        assert_eq!(messages.len(), 2);
+        // actual messages remains 1
+        assert_eq!(cv.messages.len(), 1);
     }
 }
