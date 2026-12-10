@@ -1,5 +1,6 @@
 mod agent;
 mod commands;
+mod config;
 mod context;
 mod ipc;
 mod llm;
