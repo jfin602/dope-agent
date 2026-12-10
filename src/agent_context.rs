@@ -48,7 +48,7 @@ impl AgentContext {
         });
 
         // If messages is over 5 exchanges or 10 chatmessages
-        if self.messages.len() >= 1 + (2 * MAX_RECENT_EXCHANGES) {
+        if self.messages.len() > 1 + (2 * MAX_RECENT_EXCHANGES) {
             self.messages.drain(1..3); // Removes the oldest 2 messages
         }
     }
