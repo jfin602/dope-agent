@@ -1,21 +1,23 @@
 # System architecture
 
-Status: proposed target architecture, grounded in the 3.3 source baseline. Current behavior and planned design are distinguished below.
+Status: proposed target architecture. Current behavior and planned design are distinguished below.
 
 ## Source baseline
 
 | File | Responsibility today |
 | --- | --- |
 | src/main.rs | CLI argument dispatch and exit codes |
-| src/agent.rs | Daemon polling loop, signal flag, heartbeat, shutdown |
-| src/ipc.rs | Unix socket in XDG_RUNTIME_DIR, single-instance lock, newline JSON framing, up to eight worker threads, cleanup and tests |
-| src/protocol.rs | Serde request/response enums and round-trip tests |
-| src/commands.rs | CLI response display, help and version output |
-| src/llm.rs | Blocking reqwest HTTP to 127.0.0.1:1234/v1/chat/completions; shared OnceLock/Mutex conversation |
-| src/logging.rs | tracing and environment-filtered log output |
+| src/agent/mod.rs, src/agent/runtime.rs | Agent re-export; daemon polling loop, signal flag, heartbeat, shutdown |
+| src/context/mod.rs, src/context/agent_context.rs | Context modules; volatile working conversation and five-exchange history cap |
+| src/context/budget.rs | Standalone `ContextBudget::available_input` calculation and unit test; not wired into prompt assembly |
+| src/inference/mod.rs, src/inference/llm.rs | `ask` re-export; blocking reqwest HTTP to 127.0.0.1:1234/v1/chat/completions and shared OnceLock/Mutex conversation |
+| src/ipc/mod.rs | Unix socket in XDG_RUNTIME_DIR, single-instance lock, newline JSON framing, up to eight worker threads, cleanup and tests |
+| src/ipc/protocol.rs | Serde request/response enums and round-trip tests |
+| src/commands/mod.rs | CLI response display, help and version output |
+| src/logging/mod.rs | tracing and environment-filtered log output |
 | Makefile | Build, verify, deploy and service/journal commands |
 
-The LLM history is a Vec of messages seeded with a system prompt; each request clones it, appends the user message, holds the lock during HTTP inference, and adds the user/assistant pair only after a nonempty successful response. It is lost on process exit. There is no database, context budget, topic routing or async runtime. The existing worker cap is eight, IPC frame cap is 4096 bytes (both directions), model HTTP timeout is 120 seconds, and Ask client read timeout is 150 seconds. These are current limits, not future targets. A blocking inference may serialize other asks or delay shutdown. A large response may fail IPC after the model exchange has already been recorded. No unit file is tracked. These are follow-up lesson items, not edits to implementation here.
+The LLM history is a Vec of messages seeded with a system prompt; each request clones it, appends the user message, holds the lock during HTTP inference, and adds the user/assistant pair only after a nonempty successful response. It keeps up to five recent exchanges and is lost on process exit. `ContextBudget` exists as an isolated calculation, but prompt assembly does not use it. There is no database, topic routing or async runtime. The existing worker cap is eight, IPC frame cap is 4096 bytes (both directions), model HTTP timeout is 120 seconds, and Ask client read timeout is 150 seconds. These are current limits, not future targets. A blocking inference may serialize other asks or delay shutdown. A large response may fail IPC after the model exchange has already been recorded. No unit file is tracked. These are follow-up lesson items, not edits to implementation here.
 
 ## Target boundaries
 
@@ -38,21 +40,22 @@ Clients do not own conversation state. One logical turn coordinator validates re
 
 The memory service manages storage, retrieval and mutation policies described in [MEMORY.md](MEMORY.md). Maintenance uses a bounded lower-priority queue; defer or stop between units when an interactive turn arrives. If a provider cannot interrupt active inference, do not promise preemption: bound maintenance jobs and postpone model-based consolidation during active use. Keep shutdown and queue backpressure explicit.
 
-## Planned module evolution
+## Source layout and future modules
 
-Keep existing working modules until a lesson needs to split them. A possible eventual shape:
+Current source layout:
 
 ```text
 src/
-  main.rs, agent.rs, commands.rs, ipc.rs, protocol.rs
-  llm.rs (or inference/ for provider adapters)
-  memory/    (types, store, retrieval, consolidation)
-  context/   (builder, budget, topics)
-  actions/   (typed requests, policy, executor)
-  desktop/   (hotkey, overlay, environment adapter)
-  voice/     (capture, transcription, synthesis)
-  config.rs, logging.rs
+  main.rs
+  agent/{mod.rs,runtime.rs}
+  context/{mod.rs,agent_context.rs,budget.rs}
+  inference/{mod.rs,llm.rs}
+  ipc/{mod.rs,protocol.rs}
+  commands/mod.rs
+  logging/mod.rs
 ```
+
+Configuration loading, persistent memory, actions, desktop integration and voice remain future lessons. Create their source modules only when those lessons begin.
 
 Use concrete structs and functions first. Introduce a small store or provider trait when substituting fake implementations for tests makes it useful. Choose dependencies only as each exercise requires. Prefer dependency injection over additional global state.
 

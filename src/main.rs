@@ -1,16 +1,15 @@
 mod agent;
 mod commands;
 mod context;
+mod inference;
 mod ipc;
-mod llm;
 mod logging;
-mod protocol;
 
 use agent::Agent;
 use std::env;
 use std::process::ExitCode;
 
-use crate::protocol::Request;
+use crate::ipc::protocol::Request;
 use tracing::error;
 
 fn main() -> ExitCode {

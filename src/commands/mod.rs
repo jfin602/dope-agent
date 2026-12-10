@@ -1,4 +1,4 @@
-use crate::protocol::{Request, Response};
+use crate::ipc::protocol::{Request, Response};
 use std::process::ExitCode;
 
 pub fn ipc_action(request: Request) -> ExitCode {
