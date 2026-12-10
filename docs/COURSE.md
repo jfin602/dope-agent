@@ -18,6 +18,10 @@ These are reconstructed milestone groups, not a retroactive claim about the exac
 
 Every lesson: goal, relevant file(s), Rust idea, one bounded task, hints, acceptance checks and learner explanation. Keep changes small; use targeted cargo test, cargo check and make verify as appropriate. The instructor records actual results and next lesson after the learner completes the gate. Do not advance based on code presence alone. Each phase ends with a working vertical slice. Use fake providers for behavior tests and real model smoke tests separately.
 
+## Locked filesystem decision (teach incrementally)
+
+The future persistent agent home is `~/.config/dope-agent/`, with `config.env`, later `memory.db`, and reserved `logs/` in **one directory**. The existing Unix socket remains in `$XDG_RUNTIME_DIR`; task working directories do not influence agent-home discovery. This is a documented decision, not a completed feature; see [CONFIG.md](CONFIG.md). Continue the present context-budget exercises without creating the DB or a file-log subsystem ahead of their lessons.
+
 ## Phase 3 — finish the working conversation
 
 | Lesson | Build / learn | Done when |
@@ -28,14 +32,14 @@ Every lesson: goal, relevant file(s), Rust idea, one bounded task, hints, accept
 | 3.7 Make model requests testable | Isolate provider and configuration; dependency injection, traits when justified, serde and Result | Mock HTTP or fake adapter verifies prompt, timeout and invalid responses |
 | 3.8 Order turns without holding memory lock across inference | Dedicated coordinator/queue or equivalent; channels, Arc, Mutex, thread ownership and backpressure | Concurrent asks have defined ordering; ping remains responsive; no network I/O under memory lock |
 | 3.9 Harden transport and failures | Define delivery/failure behavior, bounded IPC framing, coherent timeouts and help output; IO and tests | Oversize response, provider failure and disconnection are recoverable; no false success or partial pair |
-| 3.10 Configuration and diagnostics | Explicit local endpoint/model/budget; typed configuration and redacted logs | Invalid config is reported; ask configuration is documented; tests do not need a running model |
+| 3.10 Configuration and diagnostics | Implement `AgentPaths` and `config.env` in the locked single persistent home; explicit local endpoint/model/budget, env overrides, typed validation and redacted logs | Invalid/missing config, permissions and launch-directory independence tested; ask config documented; no running model required |
 
 ## Phase 4 — durable memory
 
 | Lesson | Build / learn | Done when |
 | --- | --- | --- |
 | 4.1 Define memory records | Turn IDs, timestamps, roles and persistence policy; enums, structs and invariants | Deterministic ordering and invalid states rejected |
-| 4.2 Open a local store | Proposed SQLite via rusqlite; Result, paths, permissions, migrations | New and existing test DB open; bad path fails clearly |
+| 4.2 Open a local store | Proposed SQLite via rusqlite at the locked `~/.config/dope-agent/memory.db`; Result, paths, permissions, migrations | New/existing test DB open at isolated agent home; bad path fails clearly; no separate data root |
 | 4.3 Persist a successful exchange | Parameterized SQL and transaction boundaries; ownership and error propagation | Both messages saved or neither; failed/cancelled request not saved as success |
 | 4.4 Restore bounded history | Query recent authorized records; iterators, conversion, Result | New daemon instance recalls synthetic fact; prompt remains bounded |
 | 4.5 Inspect and explicit remember | Add typed IPC memory operations; enums and tests | User can list/search records and explicitly save a fact |

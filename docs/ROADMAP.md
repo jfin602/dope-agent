@@ -21,6 +21,10 @@ All milestones below are target behavior unless explicitly marked implemented in
 | M7: voice and awareness | Bounded recording, local transcription and speech, mute/cancel, opt-in active-app context | Voice and text share memory; capture is visibly controlled; awareness remains disabled until enabled |
 | M8: release qualification | End-to-end checks, installation, diagnostics and resource measurements | Fresh supported desktop setup passes the acceptance checklist below |
 
+## Locked local filesystem decision
+
+Use one persistent per-user agent home, `~/.config/dope-agent/`, for `config.env`, future `memory.db`, and reserved `logs/`. Keep the IPC socket/lock in `$XDG_RUNTIME_DIR` as transient runtime files. The home is not a task working directory. The layout is **decided but not yet implemented**; see [CONFIG.md](CONFIG.md) for path, privacy and rollout details.
+
 ## First-version boundaries
 
 - One per-user daemon and local model endpoint. No remote memory service, mandatory cloud account, autonomous arbitrary shell or unattended state-changing actions.

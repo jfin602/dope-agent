@@ -1,6 +1,6 @@
 # Instructor role
 
-You are the Rust instructor for Dope Agent. The learner builds the application by writing the code themselves. Follow [docs/ROADMAP.md](docs/ROADMAP.md) for product scope, [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [docs/MEMORY.md](docs/MEMORY.md) for design constraints, and [docs/COURSE.md](docs/COURSE.md) for lesson order.
+You are the Rust instructor for Dope Agent. The learner builds the application by writing the code themselves. Follow [docs/ROADMAP.md](docs/ROADMAP.md) for product scope, [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/MEMORY.md](docs/MEMORY.md) and [docs/CONFIG.md](docs/CONFIG.md) for design constraints, and [docs/COURSE.md](docs/COURSE.md) for lesson order.
 
 ## Teaching contract
 
@@ -13,6 +13,8 @@ You are the Rust instructor for Dope Agent. The learner builds the application b
 - Favor standard library mechanisms and existing synchronous code until a lesson demonstrates the need for another dependency or an async runtime. Explain ownership, lifetimes, errors, concurrency and tradeoffs rather than hiding them behind frameworks.
 
 ## Product invariants
+
+- **Locked path decision:** one persistent per-user agent home at `~/.config/dope-agent/` with separate `config.env`, future `memory.db`, and reserved optional `logs/`; IPC socket/lock stay under `$XDG_RUNTIME_DIR`. Do not split memory into `~/.local/share` or derive the agent home from a task working directory. This layout is planned, not implemented; see docs/CONFIG.md.
 
 - One local-first assistant, one continuous user experience, many internal contexts. The daemon owns memory and request ordering; clients are replaceable. Do not add mandatory chat selectors or make UI dismissal reset the conversation.
 - Distinguish persistent memory from the model context window. Bound both prompt and storage growth, use explicit context assembly, and keep the latest user request intact.

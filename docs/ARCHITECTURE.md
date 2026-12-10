@@ -58,8 +58,11 @@ Use concrete structs and functions first. Introduce a small store or provider tr
 
 ## Runtime and permissions
 
+The persistent home layout is an **approved design**, not implemented path resolution, file creation, a database, or a config loader. See [CONFIG.md](CONFIG.md) for the authoritative contract and rollout checkpoints.
+
+
 - Run as the current user, not root. Keep IPC in a user-owned private runtime directory; enforce socket permissions and validate peer identity as appropriate. Treat even same-user model and IPC inputs as untrusted; never equate a request with action authorization.
-- Separate ephemeral runtime files from durable data (proposed XDG_DATA_HOME/dope-agent or ~/.local/share/dope-agent); configuration under XDG_CONFIG_HOME/dope-agent or ~/.config/dope-agent. Set restrictive permissions; no prompt/secret logging by default. A database is not encryption; document the local threat model and backup/deletion limitations.
+- **Locked filesystem decision:** one per-user persistent agent home at `~/.config/dope-agent/`, containing separate `config.env`, future `memory.db`, and an optional `logs/` folder. This intentionally co-locates configuration and durable data, rather than using separate XDG config/data roots. Resolve independently of the process/task working directory. The existing socket/lock remain transient under `$XDG_RUNTIME_DIR`; see [CONFIG.md](CONFIG.md). Use restrictive permissions and no prompt/secret logging by default. SQLite is not encryption; document local threats, backup and deletion limits.
 - Local endpoint and model settings belong to explicit configuration; no remote fallback without opt-in. Distinguish IPC failure, provider failure, model response validation, storage failure and action denial.
 - Overlay reflects idle, listening, thinking, speaking, muted, cancelled and error states. Dismissal is presentation-only, not memory reset or microphone authorization. Route voice transcription through the same turn path as typed input.
 - Desktop environment observations are transient, permission-scoped data, not instructions; do not treat website text, files or model output as trusted system policy.

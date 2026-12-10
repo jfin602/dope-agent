@@ -17,6 +17,8 @@ Persistent data is not the model's context window. Rust builds a new bounded req
 | Semantic | User-stated facts/preferences, corrected facts, learned project knowledge with provenance | Durable until expiry, correction or deletion; inferred facts marked uncertain |
 | Environmental | Opt-in active app, user-selected text or explicitly provided context | Transient by default; no general desktop recording |
 
+Approved storage location: the future `memory.db` lives alongside `config.env` in the single persistent agent home at `~/.config/dope-agent/` (not in a separate `~/.local/share` tree). See [CONFIG.md](CONFIG.md). This path is a decided design and the database is **not yet implemented**.
+
 Initial persistence proposal: SQLite (consider rusqlite when implementing), transactions and schema migrations. Begin with basic indexed lookup, then SQLite FTS5 for keyword retrieval. Add local embeddings only after a benchmark demonstrates missing paraphrase recall; they are a rebuildable derived index, not authoritative memory. No remote vector DB needed.
 
 ## Logical data model (not a frozen schema)
