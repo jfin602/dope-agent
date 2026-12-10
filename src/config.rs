@@ -1,4 +1,6 @@
 use std::env;
+use std::fs;
+use std::io;
 use std::path::PathBuf;
 
 pub(crate) struct AgentPaths {
@@ -11,7 +13,6 @@ pub(crate) struct AgentPaths {
 impl AgentPaths {
     pub(crate) fn new() -> Result<Self, &'static str> {
         let home = env::var_os("HOME").ok_or("HOME environment variable not found")?;
-
         let root = PathBuf::from(home).join(".config").join("dope-agent");
 
         Ok(Self {
@@ -20,6 +21,12 @@ impl AgentPaths {
             logs: root.join("logs"),
             root,
         })
+    }
+
+    pub(crate) fn read_config(&self) -> io::Result<String> {
+        fs::read_to_string(&self.config)
+            .ok_or_else(Err("config.env not found"));
+        
     }
 }
 
