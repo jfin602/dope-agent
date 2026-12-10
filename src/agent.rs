@@ -2,12 +2,13 @@ use std::io;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
-use std::time::Duration;
-
-use tracing::{debug, info};
+use std::time::{Duration, Instant};
 
 use signal_hook::consts::{SIGINT, SIGTERM};
 use signal_hook::flag;
+use tracing::{debug, info};
+
+use crate::ipc::IpcServer;
 
 pub struct Agent {
     name: String,
@@ -28,22 +29,39 @@ impl Agent {
         flag::register(SIGTERM, Arc::clone(&shutdown))?;
         flag::register(SIGINT, Arc::clone(&shutdown))?;
 
-        info!(agent = %self.name, "Agent started");
+        // Start the IPC server
+        let mut ipc = IpcServer::bind()?;
 
+        let started = Instant::now();
+        let mut last_heartbeat = Instant::now();
         let mut ticks: u64 = 0;
+
+        info!(agent = %self.name, "Agent started");
 
         // Continue until a shutdown signal is received.
         while !shutdown.load(Ordering::Relaxed) {
-            ticks += 1;
+            // Check for incoming IPC requests
+            ipc.poll(started)?;
 
-            info!(agent = %self.name, ticks, "Heartbeat");
+            // Send a heartbeat every five seconds.
+            if last_heartbeat.elapsed() >= Duration::from_secs(5) {
+                ticks += 1;
 
-            debug!(agent = %self.name, "Waiting for next heartbeat");
-            thread::sleep(Duration::from_secs(5));
+                debug!(agent = %self.name, ticks, "Heartbeat");
+
+                last_heartbeat = Instant::now();
+            }
+
+            // Temporary bounded polling interval.
+            thread::sleep(Duration::from_millis(100));
         }
 
         // Shutdown handling happens outside the loop.
         info!(agent = %self.name, "Shutdown requested");
+
+        // Explicitly release the socket before reporting completion.
+        drop(ipc);
+
         info!(agent = %self.name, "Shutdown complete");
 
         Ok(())

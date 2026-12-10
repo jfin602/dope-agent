@@ -1,3 +1,4 @@
+use crate::protocol::{Request, Response};
 use std::process::{Command, ExitCode};
 
 pub fn service_action(action: &str) -> ExitCode {
@@ -51,6 +52,43 @@ pub fn service_status() -> ExitCode {
     }
 }
 
+pub fn ipc_action(request: Request) -> ExitCode {
+    match crate::ipc::request(&request) {
+        Ok(Response::Pong) => {
+            println!("pong");
+            ExitCode::SUCCESS
+        }
+
+        Ok(Response::Uptime { formatted, .. }) => {
+            println!("Agent uptime: {formatted}");
+            ExitCode::SUCCESS
+        }
+
+        Ok(Response::Message { text }) => {
+            println!("{text}");
+            ExitCode::SUCCESS
+        }
+
+        Ok(Response::Stats {
+            requests_handled,
+            active_workers,
+        }) => {
+            println!("Requests handled: {requests_handled}, active workers: {active_workers}");
+            ExitCode::SUCCESS
+        }
+
+        Ok(Response::Error { message }) => {
+            eprintln!("Agent error: {message}");
+            ExitCode::FAILURE
+        }
+
+        Err(error) => {
+            eprintln!("Could not contact Dope Agent: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 pub fn version() {
     println!("Dope Agent v{}", env!("CARGO_PKG_VERSION"));
 }
@@ -62,9 +100,15 @@ pub fn help() {
             "Dope Agent Commands:\n\n",
             "start    Start the agent\n",
             "stop     Stop the agent\n",
-            "status   Show agent status",
-            "version  Show this help message\n",
-            "help     Show this help message"
+            "status   Show agent status\n",
+            "ping     Check the agent connection\n",
+            "uptime   Show agent uptime\n",
+            "hello    Get an agent greeting\n",
+            "echo     Repeat a message\n",
+            "stats    Show IPC statistics\n",
+            "version  Show package version\n",
+            "help     Show this help message\n",
+            "run      Run the agent in the foreground"
         )
     );
 }

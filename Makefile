@@ -1,12 +1,17 @@
-.PHONY: verify build run start stop status logs
+.PHONY: verify build deploy run start stop status logs
 
 verify:
 	cargo fmt --all
 	cargo check --all-targets
 	cargo clippy --all-targets -- -D warnings
+	cargo test --all-targets
 
 build:
 	cargo build
+
+deploy:
+	cargo build
+	systemctl --user restart dope-agent
 
 run:
 	cargo run -- run
