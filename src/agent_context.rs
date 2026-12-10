@@ -115,13 +115,13 @@ mod tests {
         let mut cv = AgentContext::new();
 
         let mut i = 0;
-        while i < MAX_RECENT_EXCHANGES+1 {
+        while i < MAX_RECENT_EXCHANGES + 1 {
             cv.append_exchange("What is Rust?", "A programming language.");
             i += 1;
         }
 
         // The correct message count is maintained: MAX_RECENT_EXCHANGES*2+1
-        assert_eq!(cv.messages.len(), (MAX_RECENT_EXCHANGES*2)+1); // The +1 is for the system prompt
+        assert_eq!(cv.messages.len(), (MAX_RECENT_EXCHANGES * 2) + 1); // The +1 is for the system prompt
         // Starts with system prompt
         assert_eq!(cv.messages[0].role, "system");
         // IS system prompt
