@@ -1,5 +1,7 @@
 use serde::Serialize;
 
+const SYSTEM_PROMPT: &str = "You are Dope Agent, a helpful Linux AI assistant.";
+
 #[derive(Clone, Serialize)]
 pub(crate) struct ChatMessage {
     role: String,
@@ -15,7 +17,7 @@ impl Conversation {
         Self {
             messages: vec![ChatMessage {
                 role: "system".into(),
-                content: "You are Dope Agent, a helpful Linux AI assistant.".into(),
+                content: SYSTEM_PROMPT.into(),
             }],
         }
     }
@@ -43,5 +45,22 @@ impl Conversation {
             role: "assistant".into(),
             content: answer.into(),
         });
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn new_conversation_has_system_message() {
+        let cv = Conversation::new();
+
+        // First message must be a system role
+        assert_eq!(cv.messages[0].role, "system");
+
+        // First message prompt should be the system prompt
+        assert_eq!(cv.messages[0].content, SYSTEM_PROMPT);
     }
 }
