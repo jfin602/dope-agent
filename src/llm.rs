@@ -1,6 +1,8 @@
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use std::sync::{Mutex, OnceLock};
 use std::{error::Error, io, time::Duration};
+
+use crate::conversation::Conversation;
 
 #[derive(Deserialize)]
 struct Completion {
@@ -59,52 +61,6 @@ pub fn ask(model: &str, prompt: &str) -> Result<String, Box<dyn Error + Send + S
     history.remember(prompt, &answer);
 
     Ok(answer)
-}
-
-#[derive(Clone, Serialize)]
-struct ChatMessage {
-    role: String,
-    content: String,
-}
-
-struct Conversation {
-    messages: Vec<ChatMessage>,
-}
-
-impl Conversation {
-    fn new() -> Self {
-        Self {
-            messages: vec![ChatMessage {
-                role: "system".into(),
-                content: "You are Dope Agent, a helpful Linux AI assistant.".into(),
-            }],
-        }
-    }
-
-    // Build the complete conversation including the latest prompt
-    fn with_user(&self, prompt: &str) -> Vec<ChatMessage> {
-        let mut messages = self.messages.clone();
-
-        messages.push(ChatMessage {
-            role: "user".into(),
-            content: prompt.into(),
-        });
-
-        messages
-    }
-
-    // Save the user prompt and assistant response
-    fn remember(&mut self, prompt: &str, answer: &str) {
-        self.messages.push(ChatMessage {
-            role: "user".into(),
-            content: prompt.into(),
-        });
-
-        self.messages.push(ChatMessage {
-            role: "assistant".into(),
-            content: answer.into(),
-        });
-    }
 }
 
 // Shared conversation state across daemon worker threads

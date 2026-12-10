@@ -1,5 +1,6 @@
 mod agent;
 mod commands;
+mod conversation;
 mod ipc;
 mod llm;
 mod logging;
