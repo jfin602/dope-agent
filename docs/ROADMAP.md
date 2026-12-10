@@ -1,31 +1,43 @@
-# Dope Agent: first-version roadmap
+# Dope Agent: product roadmap
 
-## Goal
+## Product goal
 
-Build a general-purpose, Linux-native assistant in Rust that runs throughout the user's desktop session. Voice is its main interface: the user wakes it, speaks a request, and hears the reply. A small overlay shows status and the latest exchange and accepts typed requests when voice is inconvenient.
+Build a general-purpose, local-first Linux assistant in Rust that stays available throughout the user's desktop session. A configurable global hotkey summons a small overlay for typed or spoken interaction. Dismissing it does not discard context. Users return minutes or days later without choosing a chat, starting a session or deciding what history to send to the model. They can explicitly inspect or recall past discussions, correct memory, request a fresh context or forget information.
 
-The first supported desktop is this project's Linux X11/Cinnamon environment. Support for other desktops comes after the first version works here.
+The first supported environment is Linux Mint with X11/Cinnamon. Voice remains a first-version interface alongside text; hotkey-based activation comes before optional always-listening wake detection. No permanent transcript UI is required.
 
-## First-version scope
+## Scope and milestones
 
-- One Rust application runs as a user service and starts at login. It can be muted and stopped by the user.
-- A local wake mechanism starts a voice turn. The app records one request, transcribes it locally, sends the text to a configured local model, and speaks the reply with local speech synthesis.
-- The overlay shows idle, listening, thinking, speaking, muted, and error states. It accepts text input and displays the latest request and answer.
-- The assistant answers open-ended questions and supports a few explicit Linux actions: report the time, open a URL, and save a note. Actions that change state or launch something require confirmation.
-- Errors in the microphone, speech tools, model, or audio output leave the app running and tell the user what failed. A voice turn can be cancelled.
-- Local configuration selects the model and speech tools. The app does not store raw audio or conversation transcripts by default.
+All milestones below are target behavior unless explicitly marked implemented in [ARCHITECTURE.md](ARCHITECTURE.md). See [COURSE.md](COURSE.md) for individual lessons.
 
-The native actions are a small starting set, not a claim that every Linux task is supported. The agent must not execute arbitrary shell commands from model output in this version.
+| Milestone | Deliverable | Gate |
+| --- | --- | --- |
+| M1: daemon foundation | CLI, user-service integration, IPC, logging, worker lifecycle | Foreground start/stop, ping, malformed requests and concurrent clients work |
+| M2: conversation core | Local model adapter, shared memory, bounded context, request ordering and recoverable failures | Follow-ups across CLI calls work; prompt budgets hold; failed requests cannot corrupt history |
+| M3: durable memory | Local database, migrations, retrieval, retention and user controls | Restart recall, inspection, correction, deletion and private turns pass deterministic checks |
+| M4: autonomous context | Episode summaries, automatic topic switching, facts/preferences and idle consolidation | A → B → A resumes the right task; background work cannot starve interactive turns |
+| M5: native actions | Time, open URL, save note, explicit confirmation and cancellation | Validated actions only; declined or malformed requests cause no side effects |
+| M6: desktop assistant | Configurable hotkey, overlay, service installation, typed input and status | Summon/dismiss repeatedly without losing context; no terminal required |
+| M7: voice and awareness | Bounded recording, local transcription and speech, mute/cancel, opt-in active-app context | Voice and text share memory; capture is visibly controlled; awareness remains disabled until enabled |
+| M8: release qualification | End-to-end checks, installation, diagnostics and resource measurements | Fresh supported desktop setup passes the acceptance checklist below |
 
-## Build order
+## First-version boundaries
 
-1. **Text core:** a usable terminal conversation loop and clear Rust data types.
-2. **Model and actions:** local model replies, a small set of typed actions, confirmation, and error handling.
-3. **Voice:** microphone capture, local transcription and speech, then wake and cancel behavior.
-4. **Desktop:** overlay, user service, mute control, and a complete hands-on acceptance pass.
-
-The full lesson sequence and checks are in [COURSE.md](COURSE.md). Choose specific Rust crates and local speech tools when reaching their lesson, based on the simplest working option in the environment. Keep the interfaces small enough to change a tool without rewriting the conversation loop.
+- One per-user daemon and local model endpoint. No remote memory service, mandatory cloud account, autonomous arbitrary shell or unattended state-changing actions.
+- Persistent conversational memory is a first-class feature, with visible settings, bounded retention and a non-persistent mode; raw history is not a mandatory user interface.
+- Typed actions are deliberately small. Model requests must be validated by Rust; actions that alter state or launch something require explicit approval.
+- No background audio recording by default, no passive keylogging or blanket screen/file capture. Optional wake detection and richer observation are future work after privacy and resource controls.
+- SQLite and keyword indexing are proposed initial storage/retrieval choices. Embeddings and semantic ranking can follow measured need; avoid adopting an external vector database or async runtime prematurely.
+- Do not expand desktop support before the first Linux Mint/X11 workflow is stable.
 
 ## First-version acceptance
 
-From a fresh login on the supported desktop, the agent starts without a terminal. The user can wake it, ask an open-ended question, hear an answer, and see that exchange in the overlay. The user can type a request in the overlay, ask for each supported native action, approve or decline actions that need confirmation, cancel a turn, mute the microphone, and recover from an unavailable model or speech tool without restarting the app. The README documents setup, configuration, and how to stop it.
+- Install on the supported desktop using documented steps, start at login, and stop or mute from user controls. Repeated hotkey invocations toggle the same overlay.
+- Ask via text and via local voice, receive an answer, and dismiss the overlay. Follow-up context survives dismissal and daemon restart when persistence is enabled.
+- Discuss topic A, switch to unrelated B, then resume A without selecting a chat. An unrelated request does not blindly receive all archived history.
+- Recall a stored fact, inspect its source, correct it, forget it and verify it cannot be retrieved again. Private turns do not become durable records; disabled awareness captures nothing.
+- Long conversations stay within configured context and storage limits; oversized requests get a useful error. A missing model, unavailable audio device or database problem does not silently destroy memory.
+- Approve or deny each state-changing action; no unapproved side effects. Cancel a turn and return to a responsive idle state. Background consolidation yields to interactive requests and shutdown.
+- Record test outcomes, idle RAM/CPU, request latency and prompt sizes on the target machine. Publish actual results rather than assumed performance. README documents configuration, service removal and data locations.
+
+See [ARCHITECTURE.md](ARCHITECTURE.md) and [MEMORY.md](MEMORY.md) for implementation direction. Numeric latency targets, retention defaults and concrete UI/audio crates remain decisions for their corresponding lessons.

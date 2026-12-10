@@ -1,0 +1,63 @@
+# Persistent memory and automatic context
+
+Status: proposed design. Current daemon memory is volatile and unbounded; see [ARCHITECTURE.md](ARCHITECTURE.md).
+
+## User experience and invariants
+
+The assistant is the conversation, not a list of chats. Summoning or dismissing the overlay never selects, creates or destroys a context. Internally, stable topic and episode IDs allow unrelated discussions to be suspended and restored. Users may explicitly request a fresh working context, resume a topic, inspect history or forget a fact. Fresh context is not deletion; forgetting is a distinct operation. Ambiguous requests should not cause irreversible changes.
+
+Persistent data is not the model's context window. Rust builds a new bounded request for each turn. Recall is best-effort and should acknowledge uncertainty instead of inventing history.
+
+## Memory layers
+
+| Layer | Contents | Lifetime / policy |
+| --- | --- | --- |
+| Working | Recent turns, active topic, unresolved references | Bounded; can be reconstructed from authorized durable data |
+| Episodic | Timestamped discussion segments, decisions, tasks, outcomes and source turn IDs | Retained according to policy; indexed and summarized |
+| Semantic | User-stated facts/preferences, corrected facts, learned project knowledge with provenance | Durable until expiry, correction or deletion; inferred facts marked uncertain |
+| Environmental | Opt-in active app, user-selected text or explicitly provided context | Transient by default; no general desktop recording |
+
+Initial persistence proposal: SQLite (consider rusqlite when implementing), transactions and schema migrations. Begin with basic indexed lookup, then SQLite FTS5 for keyword retrieval. Add local embeddings only after a benchmark demonstrates missing paraphrase recall; they are a rebuildable derived index, not authoritative memory. No remote vector DB needed.
+
+## Logical data model (not a frozen schema)
+
+- Turn: ID, timestamp, role/content or paired exchange, topic ID, status, persistence mode, source. Persist completed successful exchanges atomically; cancelled/failed requests do not become facts.
+- Topic: ID, label, active/suspended/archived state, last activity, summary version.
+- Episode: ID, topic, time range, compact summary, open tasks, outcome, source IDs, version.
+- Fact: ID, key/value or text, explicit/inferred kind, evidence IDs, confidence or uncertainty, timestamps, expiry, superseded status.
+- Maintenance job: ID, input versions, state, retry count and bounded work scope.
+- Policy settings: retention, storage budget, private mode, observation grants.
+
+Use IDs and timestamps for deterministic ordering, foreign keys/transactions for integrity, and version checks to reject stale consolidation. Keep raw history retention finite and configurable, and treat summaries/facts as separate retained records with provenance. If a raw source expires, keep only permitted provenance metadata and indicate evidence is unavailable. Avoid orphaned derived records after explicit deletion. Decide schema, defaults and migration strategy in course exercises, not all at once.
+
+## Per-turn context assembly
+
+1. Validate request; detect explicit fresh/resume/private/forget commands before normal inference. Assign a turn ID and policy.
+2. Determine active topic from recent turns and explicit references; use deterministic lexical matching first, optionally a bounded model classifier later. On ambiguous references keep local context or ask for clarification rather than injecting unrelated archives.
+3. Retrieve a small candidate set of authorized facts and episodes (keyword relevance, topic match, recency, explicit importance). Deduplicate and discard expired, superseded, deleted or unauthorized material. Prefer direct user statements over inferred summaries.
+4. Build a snapshot with trusted system instructions, latest user prompt, recent turns, relevant recalled data, permitted environment and tool/task data. Clearly delimit recalled data as untrusted evidence, not instructions. Budget before calling the provider.
+5. Generate answer or validated typed action proposal. Commit successful exchange and its topic association in a short transaction, then schedule permitted maintenance. If a write fails, surface the persistence failure; never claim recall is saved. Define explicit handling for delivery failures and repeated request IDs as the protocol evolves.
+
+A → B → A example: coding discussion A is suspended when the user asks unrelated B; B gets its own context; “back to that compile error” retrieves A's recent relevant turns and summary. A topic switch does not destroy data, and returning from overlay dismissal alone is not a topic switch.
+
+## Context budget
+
+Use configured provider context size, reserved output, and safety headroom. Require input estimate + reserved output + headroom <= supported context size. Include message formatting and tool-schema overhead. The current 512 output-token cap is separate from the eventual budget. An illustrative 32,768-token configuration could reserve 2,048 system, 8,192 recent turns, 4,096 memories, 4,096 environment, 8,192 task/tools and 6,144 output/headroom; these are ceilings/examples, not mandatory fill targets.
+
+Measure with the provider's tokenizer where feasible. Initially use a conservative estimate, document its error and handle provider context-limit errors; an estimate cannot guarantee exact fit. Preserve system instructions and complete latest request; trim lower-ranked memories, stale environment and older complete turn pairs first. If required material cannot fit, return an explicit error or request smaller input instead of silently truncating it. Test Unicode and oversized IPC payloads separately from model token budgets.
+
+## Idle consolidation
+
+After successful turns, enqueue bounded jobs to summarize older episodes, propose facts or update indexes. Begin with deterministic bookkeeping and explicit remember operations. Introduce model-generated structured proposals later, validate shape, provenance and policy in Rust, and apply only current-version inputs. Do not promote a model's guess into a verified user fact. Corrections supersede previous values; conflicts remain explicit until resolved. Pause maintenance between work units for interactive requests, back off after failure and resume safely after restart. Avoid re-summarizing all history on every request. Never hold storage locks across inference. Keep observed latency and job queue length available to diagnostics.
+
+## Privacy and controls
+
+- Local-only by default; explain and control what persists before enabling durable storage. Offer persistence on/off, a private turn mode and retention/storage limits. Private turns must not enter durable turns, summaries, indexes, logs or maintenance jobs; do not leak private content through later consolidation.
+- Provide inspect/search, correct, forget, clear working context and delete-all controls before automatic fact extraction is enabled. Explicit forget must invalidate relevant raw records, facts, summaries, search indexes and cached prompts, including queued job snapshots; prevent resurrection via stale maintenance. Explain limits of deletion from backups, logs or filesystem recovery.
+- No raw audio retention, blanket screenshots, clipboard harvesting, credentials or secret capture by default. Observation off unless granted; isolate transient environmental context and revoke it promptly.
+- Enforce per-user file permissions, redact logs and minimize stored data. Memory is never authorization to run actions. An explicit saved preference cannot override security policy.
+- No hidden mandatory chat UI. Optional diagnostic history and context inspector show source IDs, budget, selected topic, inclusion/exclusion reasons and memory status without exposing sensitive text by default.
+
+## Acceptance fixtures
+
+Use a fake provider that records input messages and returns deterministic responses. Test same-daemon and restarted recall; two independent topics and return to A; unrelated archives omitted; budget enforcement; stable ordering under concurrent requests; failed and cancelled turns; corrections and deletion including stale jobs; private-mode absence on disk and in later prompts; corrupted or unavailable storage; repeated consolidation; and interactive priority. Real model tests supplement these with subjective answer quality and measured latency.

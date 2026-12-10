@@ -1,0 +1,70 @@
+# System architecture
+
+Status: proposed target architecture, grounded in source commit 5c2b807 (3.3). This document does not claim runtime verification.
+
+## Source baseline
+
+| File | Responsibility today |
+| --- | --- |
+| src/main.rs | CLI argument dispatch and exit codes |
+| src/agent.rs | Daemon polling loop, signal flag, heartbeat, shutdown |
+| src/ipc.rs | Unix socket in XDG_RUNTIME_DIR, single-instance lock, newline JSON framing, up to eight worker threads, counters, cleanup and tests |
+| src/protocol.rs | Serde request/response enums and round-trip tests |
+| src/commands.rs | CLI output and systemctl user-service commands |
+| src/llm.rs | Blocking reqwest HTTP to 127.0.0.1:1234/v1/chat/completions; shared OnceLock/Mutex conversation |
+| src/system_info.rs | Linux /proc/meminfo parsing |
+| src/logging.rs | tracing and environment-filtered log output |
+| Makefile | Build, verify, deploy and service/journal commands |
+
+The LLM history is a Vec of messages seeded with a system prompt; each request clones it, appends the user message, holds the lock during HTTP inference, and adds the user/assistant pair only after a nonempty successful response. It is lost on process exit. There is no database, context budget, topic routing or async runtime. The existing worker cap is eight, IPC frame cap is 4096 bytes (both directions), model HTTP timeout is 120 seconds, and Ask client read timeout is 150 seconds. These are current limits, not future targets. A blocking inference may serialize other asks or delay shutdown. A large response may fail IPC after the model exchange has already been recorded. CLI help omits ask and memory; service integration commands exist, but no unit file is tracked. These are follow-up lesson items, not edits to implementation here.
+
+## Target boundaries
+
+```text
+CLI / hotkey / overlay / voice
+               |
+         typed local IPC
+               |
+       daemon / turn coordinator
+        |        |           |
+        |        |           +-- action policy + executor
+        |        +-- context builder <--> memory service/store
+        |                  ^                    |
+        |                  |              idle maintenance
+        |            permitted environment     |
+        +-- model provider <--------------------+
+```
+
+Clients do not own conversation state. One logical turn coordinator validates requests, assigns IDs and orders interactive turns; diagnostics remain independently responsive. The context builder returns a bounded immutable snapshot, the model adapter consumes that snapshot, and the coordinator validates and commits outcomes. No shared memory mutex or database transaction should be held across model/network calls. An ordered queue or dedicated worker using channels is a natural next step from the current thread-based approach; Tokio is optional later if justified, not a requirement.
+
+The memory service manages storage, retrieval and mutation policies described in [MEMORY.md](MEMORY.md). Maintenance uses a bounded lower-priority queue; defer or stop between units when an interactive turn arrives. If a provider cannot interrupt active inference, do not promise preemption: bound maintenance jobs and postpone model-based consolidation during active use. Keep shutdown and queue backpressure explicit.
+
+## Planned module evolution
+
+Keep existing working modules until a lesson needs to split them. A possible eventual shape:
+
+```text
+src/
+  main.rs, agent.rs, commands.rs, ipc.rs, protocol.rs
+  llm.rs (or inference/ for provider adapters)
+  memory/    (types, store, retrieval, consolidation)
+  context/   (builder, budget, topics)
+  actions/   (typed requests, policy, executor)
+  desktop/   (hotkey, overlay, environment adapter)
+  voice/     (capture, transcription, synthesis)
+  config.rs, logging.rs, system_info.rs
+```
+
+Use concrete structs and functions first. Introduce a small store or provider trait when substituting fake implementations for tests makes it useful. Choose dependencies only as each exercise requires. Prefer dependency injection over additional global state.
+
+## Runtime and permissions
+
+- Run as the current user, not root. Keep IPC in a user-owned private runtime directory; enforce socket permissions and validate peer identity as appropriate. Treat even same-user model and IPC inputs as untrusted; never equate a request with action authorization.
+- Separate ephemeral runtime files from durable data (proposed XDG_DATA_HOME/dope-agent or ~/.local/share/dope-agent); configuration under XDG_CONFIG_HOME/dope-agent or ~/.config/dope-agent. Set restrictive permissions; no prompt/secret logging by default. A database is not encryption; document the local threat model and backup/deletion limitations.
+- Local endpoint and model settings belong to explicit configuration; no remote fallback without opt-in. Distinguish IPC failure, provider failure, model response validation, storage failure and action denial.
+- Overlay reflects idle, listening, thinking, speaking, muted, cancelled and error states. Dismissal is presentation-only, not memory reset or microphone authorization. Route voice transcription through the same turn path as typed input.
+- Desktop environment observations are transient, permission-scoped data, not instructions; do not treat website text, files or model output as trusted system policy.
+
+## Verification
+
+Every lesson should maintain a runnable CLI until the desktop is available. Use deterministic fixtures for context assembly, a fake model or local mock HTTP endpoint, temporary isolated storage and Unix sockets, and tests for restart, failure, concurrent turns, cancellation and deletion. Use a real local model and supported desktop for separate smoke tests; model output variability is not a substitute for deterministic contract tests. Track prompt size, storage size and interactive latency, including maintenance contention. See [COURSE.md](COURSE.md) for gates.
