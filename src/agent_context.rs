@@ -42,7 +42,7 @@ impl AgentContext {
         });
 
         self.messages.push(ChatMessage {
-            role: "assistant".into(),
+            role: "agent".into(),
             content: answer.into(),
         });
     }
@@ -82,12 +82,25 @@ mod tests {
     }
 
     #[test]
-    fn remember_stores_successful_exchange() {
+    fn append_exchange_preserves_message_order() {
         let mut cv = AgentContext::new();
 
+        // cv should already have the system message
+        // this adds a user message and a model response.
+        // for a total of 3 mock messages
         cv.append_exchange("What is Rust?", "A programming language.");
 
-        // Write your assertions here.
-        
+        // Correct length
+        assert_eq!(cv.messages.len(), 3);
+        // Ensure system prompt is first
+        assert_eq!(cv.messages[0].role, "system");
+        // Ensure user message is next
+        assert_eq!(cv.messages[1].role, "user");
+        // Ensure prompt matches
+        assert_eq!(cv.messages[1].content, "What is Rust?");
+        // last message should be agent
+        assert_eq!(cv.messages[2].role, "agent");
+        // last message should match
+        assert_eq!(cv.messages[2].content, "A programming language.");
     }
 }
