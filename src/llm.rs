@@ -2,7 +2,7 @@ use serde::Deserialize;
 use std::sync::{Mutex, OnceLock};
 use std::{error::Error, io, time::Duration};
 
-use crate::agent_context::AgentContext;
+use crate::context::agent_context::AgentContext;
 
 #[derive(Deserialize)]
 struct Completion {

@@ -1,7 +1,6 @@
 mod agent;
-mod agent_context;
 mod commands;
-mod context_budget;
+mod context;
 mod ipc;
 mod llm;
 mod logging;
