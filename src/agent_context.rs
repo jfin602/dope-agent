@@ -43,12 +43,12 @@ impl AgentContext {
         });
 
         self.messages.push(ChatMessage {
-            role: "agent".into(),
+            role: "assistant".into(),
             content: answer.into(),
         });
 
         // If messages is over 5 exchanges or 10 chatmessages
-        if self.messages.len() >= 2 * MAX_RECENT_EXCHANGES {
+        if self.messages.len() >= 1 + (2 * MAX_RECENT_EXCHANGES) {
             self.messages.drain(1..3); // Removes the oldest 2 messages
         }
     }
@@ -105,8 +105,34 @@ mod tests {
         // Ensure prompt matches
         assert_eq!(cv.messages[1].content, "What is Rust?");
         // last message should be agent
-        assert_eq!(cv.messages[2].role, "agent");
+        assert_eq!(cv.messages[2].role, "assistant");
         // last message should match
         assert_eq!(cv.messages[2].content, "A programming language.");
+    }
+
+    #[test]
+    fn working_history_keeps_five_recent_exchanges() {
+        let mut cv = AgentContext::new();
+
+        let mut i = 0;
+        while i < MAX_RECENT_EXCHANGES+1 {
+            cv.append_exchange("What is Rust?", "A programming language.");
+            i += 1;
+        }
+
+        // The correct message count is maintained: MAX_RECENT_EXCHANGES*2+1
+        assert_eq!(cv.messages.len(), (MAX_RECENT_EXCHANGES*2)+1); // The +1 is for the system prompt
+        // Starts with system prompt
+        assert_eq!(cv.messages[0].role, "system");
+        // IS system prompt
+        assert_eq!(cv.messages[0].content, SYSTEM_PROMPT);
+        // Second to last is user
+        assert_eq!(cv.messages[3].role, "user");
+        // Second to last matches
+        assert_eq!(cv.messages[3].content, "What is Rust?");
+        // Last message should be an assistant
+        assert_eq!(cv.messages[4].role, "assistant");
+        // Last message should match
+        assert_eq!(cv.messages[4].content, "A programming language.");
     }
 }
