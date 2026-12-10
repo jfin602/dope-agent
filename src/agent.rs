@@ -1,3 +1,4 @@
+use crate::config::{AgentConfig, AgentPaths};
 use std::io;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -30,7 +31,13 @@ impl Agent {
         flag::register(SIGINT, Arc::clone(&shutdown))?;
 
         // Start the IPC server
-        let mut ipc = IpcServer::bind()?;
+        // Load configuration once at daemon startup
+        let paths = AgentPaths::new().map_err(io::Error::other)?;
+        let settings = AgentConfig::load(&paths)?;
+        let config = Arc::new(settings);
+
+        // Start the IPC server with shared configuration
+        let mut ipc = IpcServer::bind(config)?;
 
         let started = Instant::now();
         let mut last_heartbeat = Instant::now();

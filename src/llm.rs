@@ -2,6 +2,7 @@ use serde::Deserialize;
 use std::sync::{Mutex, OnceLock};
 use std::{error::Error, io, time::Duration};
 
+use crate::config::AgentConfig;
 use crate::context::agent_context::AgentContext;
 
 #[derive(Deserialize)]
@@ -19,7 +20,7 @@ struct Message {
     content: Option<String>,
 }
 
-pub fn ask(model: &str, prompt: &str) -> Result<String, Box<dyn Error + Send + Sync>> {
+pub fn ask(config: &AgentConfig, prompt: &str) -> Result<String, Box<dyn Error + Send + Sync>> {
     // Get access to our shared conversation
     let mut history = conversation()
         .lock()
@@ -33,11 +34,11 @@ pub fn ask(model: &str, prompt: &str) -> Result<String, Box<dyn Error + Send + S
         .build()?;
 
     let response: Completion = client
-        .post("http://127.0.0.1:1234/v1/chat/completions")
+        .post(&config.endpoint)
         .json(&serde_json::json!({
-            "model": model,
+            "model": &config.model,
             "messages": messages,
-            "max_tokens": 512,
+            "max_tokens": config.budget.reserved_output,
             "stream": false
         }))
         .send()?

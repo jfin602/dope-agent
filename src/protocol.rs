@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 pub enum Request {
     Ping,
     Uptime,
-    Ask { prompt: String, model: String },
+    Ask { prompt: String },
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -28,7 +28,6 @@ mod tests {
             Request::Uptime,
             Request::Ask {
                 prompt: "Hello".into(),
-                model: "qwen3-0.6b".into(),
             },
         ] {
             let json = serde_json::to_vec(&request).unwrap();

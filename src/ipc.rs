@@ -9,6 +9,9 @@ use std::path::{Path, PathBuf};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use crate::config::AgentConfig;
+use std::sync::Arc;
+
 use tracing::{info, warn};
 
 const MAX_FRAME_BYTES: usize = 4096;
@@ -28,14 +31,15 @@ pub struct IpcServer {
     path: PathBuf,
     socket_id: (u64, u64),
     workers: Vec<JoinHandle<()>>,
+    config: Arc<AgentConfig>,
 }
 
 impl IpcServer {
-    pub fn bind() -> io::Result<Self> {
-        Self::bind_at(socket_path()?)
+    pub fn bind(config: Arc<AgentConfig>) -> io::Result<Self> {
+        Self::bind_at(socket_path()?, config)
     }
 
-    fn bind_at(path: PathBuf) -> io::Result<Self> {
+    fn bind_at(path: PathBuf, config: Arc<AgentConfig>) -> io::Result<Self> {
         // Keep the lock file in place so a second process cannot lock a new inode.
         let lock = OpenOptions::new()
             .create(true)
@@ -95,6 +99,7 @@ impl IpcServer {
             path,
             socket_id: (metadata.dev(), metadata.ino()),
             workers: Vec::new(),
+            config,
         })
     }
 
@@ -122,10 +127,12 @@ impl IpcServer {
                     return Ok(());
                 }
 
+                let config = Arc::clone(&self.config);
+
                 let worker = thread::Builder::new()
                     .name(String::from("dope-ipc"))
                     .spawn(move || {
-                        if let Err(error) = handle_client(stream, started) {
+                        if let Err(error) = handle_client(stream, started, config) {
                             warn!(%error, "IPC client request failed");
                         }
                     })?;
@@ -183,7 +190,11 @@ impl Drop for IpcServer {
     }
 }
 
-fn handle_client(mut stream: UnixStream, started: Instant) -> io::Result<()> {
+fn handle_client(
+    mut stream: UnixStream,
+    started: Instant,
+    config: Arc<AgentConfig>,
+) -> io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(1)))?;
     stream.set_write_timeout(Some(Duration::from_secs(1)))?;
 
@@ -216,7 +227,7 @@ fn handle_client(mut stream: UnixStream, started: Instant) -> io::Result<()> {
                 }
             }
 
-            Ok(Request::Ask { prompt, model }) => match crate::llm::ask(&model, &prompt) {
+            Ok(Request::Ask { prompt }) => match crate::llm::ask(config.as_ref(), &prompt) {
                 Ok(text) => Response::Message { text },
 
                 Err(error) => Response::Error {
@@ -327,6 +338,8 @@ fn format_uptime(total_seconds: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::{IpcServer, MAX_FRAME_BYTES, MAX_WORKERS, format_uptime, request_at};
+    use crate::config::AgentConfig;
+    use crate::context::context_budget::ContextBudget;
     use crate::protocol::{Request, Response};
     use std::fs;
     use std::io::{BufRead, BufReader, Write};
@@ -376,7 +389,7 @@ mod tests {
     impl RunningServer {
         fn new() -> Self {
             let socket = TestSocket::new();
-            let mut server = IpcServer::bind_at(socket.path.clone()).unwrap();
+            let mut server = IpcServer::bind_at(socket.path.clone(), test_config()).unwrap();
             let stop = Arc::new(AtomicBool::new(false));
             let flag = Arc::clone(&stop);
             let thread = thread::spawn(move || {
@@ -413,6 +426,14 @@ mod tests {
         let mut line = Vec::new();
         BufReader::new(stream).read_until(b'\n', &mut line).unwrap();
         serde_json::from_slice(&line).unwrap()
+    }
+
+    fn test_config() -> Arc<AgentConfig> {
+        Arc::new(AgentConfig {
+            model: "test-model".into(),
+            endpoint: "http://127.0.0.1:1234/v1/chat/completions".into(),
+            budget: ContextBudget::new(8192, 512, 512),
+        })
     }
 
     #[test]
@@ -468,7 +489,6 @@ mod tests {
             request_at(
                 &Request::Ask {
                     prompt: "x".repeat(MAX_FRAME_BYTES),
-                    model: "test".into(),
                 },
                 &server.socket.path
             )
@@ -511,8 +531,8 @@ mod tests {
     fn stale_socket_recovery_and_active_socket_protection() {
         let socket = TestSocket::new();
         drop(UnixListener::bind(&socket.path).unwrap());
-        let server = IpcServer::bind_at(socket.path.clone()).unwrap();
-        assert!(IpcServer::bind_at(socket.path.clone()).is_err());
+        let server = IpcServer::bind_at(socket.path.clone(), test_config()).unwrap();
+        assert!(IpcServer::bind_at(socket.path.clone(), test_config()).is_err());
         drop(server);
         assert!(!socket.path.exists());
     }
@@ -520,7 +540,7 @@ mod tests {
     #[test]
     fn shutdown_waits_for_worker_and_preserves_replaced_socket() {
         let socket = TestSocket::new();
-        let mut server = IpcServer::bind_at(socket.path.clone()).unwrap();
+        let mut server = IpcServer::bind_at(socket.path.clone(), test_config()).unwrap();
         let idle = UnixStream::connect(&socket.path).unwrap();
         server.poll(Instant::now()).unwrap();
         fs::remove_file(&socket.path).unwrap();
