@@ -2,7 +2,7 @@ use serde::Deserialize;
 use std::sync::{Mutex, OnceLock};
 use std::{error::Error, io, time::Duration};
 
-use crate::conversation::Conversation;
+use crate::agent_context::AgentContext;
 
 #[derive(Deserialize)]
 struct Completion {
@@ -23,10 +23,10 @@ pub fn ask(model: &str, prompt: &str) -> Result<String, Box<dyn Error + Send + S
     // Get access to our shared conversation
     let mut history = conversation()
         .lock()
-        .map_err(|_| io::Error::other("Conversation lock poisoned"))?;
+        .map_err(|_| io::Error::other("AgentContext lock poisoned"))?;
 
     // Prepare previous messages plus the new prompt
-    let messages = history.with_user(prompt);
+    let messages = history.build_prompt(prompt);
 
     let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(120))
@@ -58,14 +58,14 @@ pub fn ask(model: &str, prompt: &str) -> Result<String, Box<dyn Error + Send + S
         })?;
 
     // Store the successful exchange in conversation memory
-    history.remember(prompt, &answer);
+    history.append_exchange(prompt, &answer);
 
     Ok(answer)
 }
 
 // Shared conversation state across daemon worker threads
-static CONVERSATION: OnceLock<Mutex<Conversation>> = OnceLock::new();
+static CONVERSATION: OnceLock<Mutex<AgentContext>> = OnceLock::new();
 
-fn conversation() -> &'static Mutex<Conversation> {
-    CONVERSATION.get_or_init(|| Mutex::new(Conversation::new()))
+fn conversation() -> &'static Mutex<AgentContext> {
+    CONVERSATION.get_or_init(|| Mutex::new(AgentContext::new()))
 }

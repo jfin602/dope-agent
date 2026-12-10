@@ -35,7 +35,7 @@ impl AgentContext {
     }
 
     // Save the user prompt and assistant response
-    pub(crate) fn append_context(&mut self, prompt: &str, answer: &str) {
+    pub(crate) fn append_exchange(&mut self, prompt: &str, answer: &str) {
         self.messages.push(ChatMessage {
             role: "user".into(),
             content: prompt.into(),
@@ -53,7 +53,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn new_WorkingContext_has_system_message() {
+    fn new_agent_context_has_system_message() {
         let cv = AgentContext::new();
 
         // Ensure there's at least 1 message
@@ -85,7 +85,7 @@ mod tests {
     fn remember_stores_successful_exchange() {
         let mut cv = AgentContext::new();
 
-        cv.append_context("What is Rust?", "A programming language.");
+        cv.append_exchange("What is Rust?", "A programming language.");
 
         // Write your assertions here.
         

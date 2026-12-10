@@ -1,6 +1,6 @@
 mod agent;
 mod commands;
-mod conversation;
+mod agent_context;
 mod ipc;
 mod llm;
 mod logging;
