@@ -9,8 +9,8 @@ Source baseline: [commit 5c2b807](https://github.com/jfin602/dope-agent/commit/5
 | Checkpoint | Source evidence / Rust concepts | Review check |
 | --- | --- | --- |
 | 1.x Foundation | CLI and modules, Cargo, String, borrowing, Result, match; examples/ownership.rs, error_handling.rs and file_io.rs | Explain ownership/error propagation; run help/version |
-| 2.x Daemon and IPC | src/agent/runtime.rs, src/ipc/mod.rs, src/ipc/protocol.rs, src/logging/mod.rs; threads, Arc, atomics, Drop, Unix sockets, Serde, tests; IPC examples | Ping, uptime, malformed requests, worker cap, shutdown and restart |
-| 3.1–3.3 Local model and working conversation | src/inference/llm.rs, Ask, shared OnceLock/Mutex, Vec of ChatMessage, reqwest blocking, error propagation | Ask twice with a synthetic fact; observe recall while daemon lives; restart demonstrates current memory loss; inspect outbound request in a fake provider before claiming deterministic recall |
+| 2.x Daemon and IPC | agent.rs, ipc.rs, protocol.rs, logging.rs; threads, Arc, atomics, Drop, Unix sockets, Serde, tests; IPC examples | Ping, uptime, malformed requests, worker cap, shutdown and restart |
+| 3.1–3.3 Local model and working conversation | llm.rs, Ask, shared OnceLock/Mutex, Vec of ChatMessage, reqwest blocking, error propagation | Ask twice with a synthetic fact; observe recall while daemon lives; restart demonstrates current memory loss; inspect outbound request in a fake provider before claiming deterministic recall |
 
 These are reconstructed milestone groups, not a retroactive claim about the exact original sublesson numbering or pass status. Preserve the learner's existing 3.3 checkpoint. Start at 3.4 unless a baseline gate fails; fix only what is necessary first.
 
@@ -107,6 +107,6 @@ Optional post-release lessons: wake-word detection, richer opt-in desktop integr
 
 ## Next exercise: 3.4 — separate conversation from HTTP
 
-Read src/inference/llm.rs. Identify what belongs to chat history and what belongs to HTTP. Explain why Conversation owns a Vec and why with_user currently clones it. Move only the history types and behavior into a module with a minimal API (choose its name yourself); keep the existing wire format and daemon behavior. Do not add a database, new dependency or topic routing yet.
+Read src/llm.rs. Identify what belongs to chat history and what belongs to HTTP. Explain why Conversation owns a Vec and why with_user currently clones it. Move only the history types and behavior into a module with a minimal API (choose its name yourself); keep the existing wire format and daemon behavior. Do not add a database, new dependency or topic routing yet.
 
 Write focused tests for the initial system message, building a prompt without mutating stored messages, and appending a successful pair in order. Use cargo test and cargo check; then smoke-test two CLI asks if the model is available. Show the instructor your diff, test output and your explanation before advancing to 3.5. Bounded history is deliberately the next exercise, and restart-safe storage begins in Phase 4.

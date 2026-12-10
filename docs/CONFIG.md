@@ -37,7 +37,7 @@ DOPE_HEADROOM_TOKENS=512
 
 Proposed resolution precedence when the loader is implemented: typed built-in defaults < `config.env` < explicitly supplied process environment variables. Parse and validate at daemon startup, surface malformed values instead of silently assuming defaults, and keep server/model context capacity consistent with the provider configuration. Numeric defaults remain provisional until the corresponding lesson tests them; in particular, `8192` is an **example**, not a detected or guaranteed LM Studio context limit.
 
-Use a single `AgentPaths` representation in the eventual configuration module to derive the persistent home and its child paths; the runtime socket is resolved separately. Initially use standard-library paths and a simple parser; avoid introducing a configuration framework before a lesson justifies it.
+Use a single `AgentPaths` representation in the eventual `config.rs` to derive the persistent home and its child paths; the runtime socket is resolved separately. Initially use standard-library paths and a simple parser; avoid introducing a configuration framework before a lesson justifies it.
 
 ## Persistence and security
 

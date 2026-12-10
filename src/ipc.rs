@@ -1,6 +1,4 @@
-pub(crate) mod protocol;
-
-use protocol::{Request, Response};
+use crate::protocol::{Request, Response};
 
 use std::env;
 use std::fs::{self, File, OpenOptions};
@@ -218,7 +216,7 @@ fn handle_client(mut stream: UnixStream, started: Instant) -> io::Result<()> {
                 }
             }
 
-            Ok(Request::Ask { prompt, model }) => match crate::inference::ask(&model, &prompt) {
+            Ok(Request::Ask { prompt, model }) => match crate::llm::ask(&model, &prompt) {
                 Ok(text) => Response::Message { text },
 
                 Err(error) => Response::Error {
@@ -329,7 +327,7 @@ fn format_uptime(total_seconds: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::{IpcServer, MAX_FRAME_BYTES, MAX_WORKERS, format_uptime, request_at};
-    use crate::ipc::protocol::{Request, Response};
+    use crate::protocol::{Request, Response};
     use std::fs;
     use std::io::{BufRead, BufReader, Write};
     use std::os::unix::net::{UnixListener, UnixStream};
