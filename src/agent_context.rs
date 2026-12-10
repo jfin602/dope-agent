@@ -1,6 +1,7 @@
 use serde::Serialize;
 
 const SYSTEM_PROMPT: &str = "You are Dope Agent, a helpful Linux AI assistant.";
+const MAX_RECENT_EXCHANGES: usize = 5;
 
 #[derive(Clone, Serialize)]
 pub(crate) struct ChatMessage {
@@ -45,6 +46,11 @@ impl AgentContext {
             role: "agent".into(),
             content: answer.into(),
         });
+
+        // If messages is over 5 exchanges or 10 chatmessages
+        if self.messages.len() >= 2 * MAX_RECENT_EXCHANGES {
+            self.messages.drain(1..3); // Removes the oldest 2 messages
+        }
     }
 }
 
