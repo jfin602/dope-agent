@@ -8,11 +8,11 @@ pub(crate) struct ChatMessage {
     content: String,
 }
 
-pub(crate) struct Conversation {
+pub(crate) struct AgentContext {
     messages: Vec<ChatMessage>,
 }
 
-impl Conversation {
+impl AgentContext {
     pub(crate) fn new() -> Self {
         Self {
             messages: vec![ChatMessage {
@@ -22,8 +22,8 @@ impl Conversation {
         }
     }
 
-    // Build the complete conversation including the latest prompt
-    pub(crate) fn with_user(&self, prompt: &str) -> Vec<ChatMessage> {
+    // Build the complete WorkingContext including the latest prompt
+    pub(crate) fn build_prompt(&self, prompt: &str) -> Vec<ChatMessage> {
         let mut messages = self.messages.clone();
 
         messages.push(ChatMessage {
@@ -35,7 +35,7 @@ impl Conversation {
     }
 
     // Save the user prompt and assistant response
-    pub(crate) fn remember(&mut self, prompt: &str, answer: &str) {
+    pub(crate) fn append_context(&mut self, prompt: &str, answer: &str) {
         self.messages.push(ChatMessage {
             role: "user".into(),
             content: prompt.into(),
@@ -53,8 +53,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn new_conversation_has_system_message() {
-        let cv = Conversation::new();
+    fn new_WorkingContext_has_system_message() {
+        let cv = AgentContext::new();
 
         // Ensure there's at least 1 message
         assert_eq!(cv.messages.len(), 1);
@@ -65,9 +65,9 @@ mod tests {
     }
 
     #[test]
-    fn with_user_does_not_modify_history() {
-        let cv = Conversation::new();
-        let messages = cv.with_user("hello");
+    fn build_prompt_does_not_modify_history() {
+        let cv = AgentContext::new();
+        let messages = cv.build_prompt("hello");
 
         // at least 1 message
         assert_eq!(cv.messages.len(), 1);
@@ -79,5 +79,15 @@ mod tests {
         assert_eq!(messages[1].content, "hello");
         // actual messages remains 1
         assert_eq!(cv.messages.len(), 1);
+    }
+
+    #[test]
+    fn remember_stores_successful_exchange() {
+        let mut cv = AgentContext::new();
+
+        cv.append_context("What is Rust?", "A programming language.");
+
+        // Write your assertions here.
+        
     }
 }
