@@ -9,8 +9,8 @@ Source baseline: [commit 5c2b807](https://github.com/jfin602/dope-agent/commit/5
 | Checkpoint | Source evidence / Rust concepts | Review check |
 | --- | --- | --- |
 | 1.x Foundation | CLI and modules, Cargo, String, borrowing, Result, match; examples/ownership.rs, error_handling.rs and file_io.rs | Explain ownership/error propagation; run help/version |
-| 2.x Daemon and IPC | agent.rs, ipc.rs, protocol.rs, logging.rs; threads, Arc, atomics, Drop, Unix sockets, Serde, tests; IPC examples | Ping, echo, uptime, malformed requests, worker cap, shutdown and restart |
-| 3.1–3.3 Local model and working conversation | llm.rs, Ask, shared OnceLock/Mutex, Vec of ChatMessage, reqwest blocking, error propagation; system memory reporting | Ask twice with a synthetic fact; observe recall while daemon lives; restart demonstrates current memory loss; inspect outbound request in a fake provider before claiming deterministic recall |
+| 2.x Daemon and IPC | agent.rs, ipc.rs, protocol.rs, logging.rs; threads, Arc, atomics, Drop, Unix sockets, Serde, tests; IPC examples | Ping, uptime, malformed requests, worker cap, shutdown and restart |
+| 3.1–3.3 Local model and working conversation | llm.rs, Ask, shared OnceLock/Mutex, Vec of ChatMessage, reqwest blocking, error propagation | Ask twice with a synthetic fact; observe recall while daemon lives; restart demonstrates current memory loss; inspect outbound request in a fake provider before claiming deterministic recall |
 
 These are reconstructed milestone groups, not a retroactive claim about the exact original sublesson numbering or pass status. Preserve the learner's existing 3.3 checkpoint. Start at 3.4 unless a baseline gate fails; fix only what is necessary first.
 
@@ -28,7 +28,7 @@ Every lesson: goal, relevant file(s), Rust idea, one bounded task, hints, accept
 | 3.7 Make model requests testable | Isolate provider and configuration; dependency injection, traits when justified, serde and Result | Mock HTTP or fake adapter verifies prompt, timeout and invalid responses |
 | 3.8 Order turns without holding memory lock across inference | Dedicated coordinator/queue or equivalent; channels, Arc, Mutex, thread ownership and backpressure | Concurrent asks have defined ordering; ping remains responsive; no network I/O under memory lock |
 | 3.9 Harden transport and failures | Define delivery/failure behavior, bounded IPC framing, coherent timeouts and help output; IO and tests | Oversize response, provider failure and disconnection are recoverable; no false success or partial pair |
-| 3.10 Configuration and diagnostics | Explicit local endpoint/model/budget; typed configuration and redacted logs | Invalid config is reported; ask and RAM command are documented; tests do not need a running model |
+| 3.10 Configuration and diagnostics | Explicit local endpoint/model/budget; typed configuration and redacted logs | Invalid config is reported; ask configuration is documented; tests do not need a running model |
 
 ## Phase 4 — durable memory
 
@@ -38,7 +38,7 @@ Every lesson: goal, relevant file(s), Rust idea, one bounded task, hints, accept
 | 4.2 Open a local store | Proposed SQLite via rusqlite; Result, paths, permissions, migrations | New and existing test DB open; bad path fails clearly |
 | 4.3 Persist a successful exchange | Parameterized SQL and transaction boundaries; ownership and error propagation | Both messages saved or neither; failed/cancelled request not saved as success |
 | 4.4 Restore bounded history | Query recent authorized records; iterators, conversion, Result | New daemon instance recalls synthetic fact; prompt remains bounded |
-| 4.5 Inspect and explicit remember | Add typed IPC memory operations without changing existing RAM command semantics; enums and tests | User can list/search records and explicitly save a fact |
+| 4.5 Inspect and explicit remember | Add typed IPC memory operations; enums and tests | User can list/search records and explicitly save a fact |
 | 4.6 Correct and forget | Supersede values, delete dependencies and invalidate caches; transactions | Old fact cannot return after correction/forget or restart |
 | 4.7 Private and disabled persistence | Policy checked at ingestion/retrieval; enum states and negative tests | Private turn absent from disk, logs, later prompts and maintenance |
 | 4.8 Retention and limits | Configurable expiry and storage budget; time arithmetic and cleanup | Old records expire safely; storage failures surface rather than wipe data |

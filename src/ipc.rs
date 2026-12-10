@@ -6,8 +6,6 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -24,34 +22,12 @@ pub fn socket_path() -> io::Result<PathBuf> {
     Ok(PathBuf::from(dir).join("dope-agent.sock"))
 }
 
-#[derive(Default)]
-struct SharedStats {
-    requests_handled: AtomicU64,
-    active_workers: AtomicUsize,
-}
-
-struct ActiveWorker(Arc<SharedStats>);
-
-impl ActiveWorker {
-    fn new(stats: Arc<SharedStats>) -> Self {
-        stats.active_workers.fetch_add(1, Ordering::Relaxed);
-        Self(stats)
-    }
-}
-
-impl Drop for ActiveWorker {
-    fn drop(&mut self) {
-        self.0.active_workers.fetch_sub(1, Ordering::Relaxed);
-    }
-}
-
 pub struct IpcServer {
     listener: UnixListener,
     _lock: File,
     path: PathBuf,
     socket_id: (u64, u64),
     workers: Vec<JoinHandle<()>>,
-    stats: Arc<SharedStats>,
 }
 
 impl IpcServer {
@@ -119,7 +95,6 @@ impl IpcServer {
             path,
             socket_id: (metadata.dev(), metadata.ino()),
             workers: Vec::new(),
-            stats: Arc::new(SharedStats::default()),
         })
     }
 
@@ -147,15 +122,10 @@ impl IpcServer {
                     return Ok(());
                 }
 
-                let stats = Arc::clone(&self.stats);
-                let active = ActiveWorker::new(Arc::clone(&stats));
-
                 let worker = thread::Builder::new()
                     .name(String::from("dope-ipc"))
                     .spawn(move || {
-                        let _active = active;
-
-                        if let Err(error) = handle_client(stream, started, &stats) {
+                        if let Err(error) = handle_client(stream, started) {
                             warn!(%error, "IPC client request failed");
                         }
                     })?;
@@ -213,7 +183,7 @@ impl Drop for IpcServer {
     }
 }
 
-fn handle_client(mut stream: UnixStream, started: Instant, stats: &SharedStats) -> io::Result<()> {
+fn handle_client(mut stream: UnixStream, started: Instant) -> io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(1)))?;
     stream.set_write_timeout(Some(Duration::from_secs(1)))?;
 
@@ -229,8 +199,6 @@ fn handle_client(mut stream: UnixStream, started: Instant, stats: &SharedStats) 
         }
         Err(error) => return Err(error),
     };
-    let count = stats.requests_handled.fetch_add(1, Ordering::Relaxed) + 1;
-
     let response = if !line.ends_with(b"\n") || line.len() > MAX_FRAME_BYTES {
         Response::Error {
             message: String::from("Invalid or oversized request"),
@@ -247,28 +215,6 @@ fn handle_client(mut stream: UnixStream, started: Instant, stats: &SharedStats) 
                     formatted: format_uptime(seconds),
                 }
             }
-
-            Ok(Request::Hello) => Response::Message {
-                text: String::from("Hello from Dope Agent!"),
-            },
-
-            Ok(Request::Echo { text }) => Response::Message { text },
-
-            Ok(Request::Stats) => Response::Stats {
-                requests_handled: count,
-                active_workers: stats.active_workers.load(Ordering::Relaxed),
-            },
-
-            Ok(Request::Memory) => match crate::system_info::read_memory() {
-                Ok(info) => Response::Memory {
-                    total_kib: info.total_kib,
-                    available_kib: info.available_kib,
-                },
-
-                Err(error) => Response::Error {
-                    message: format!("Memory read failed: {error}"),
-                },
-            },
 
             Ok(Request::Ask { prompt, model }) => match crate::llm::ask(&model, &prompt) {
                 Ok(text) => Response::Message { text },
@@ -299,8 +245,6 @@ fn request_at(command: &Request, path: &Path) -> io::Result<Response> {
         Request::Ask { .. } => Duration::from_secs(150),
         _ => Duration::from_secs(5),
     };
-
-    stream.set_read_timeout(Some(timeout))?;
 
     stream.set_read_timeout(Some(timeout))?;
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
@@ -492,36 +436,24 @@ mod tests {
     }
 
     #[test]
-    fn ping_uptime_echo_and_shared_counters() {
+    fn ping_and_uptime() {
         let server = RunningServer::new();
         assert_eq!(server.request(&Request::Ping), Response::Pong);
         assert!(
             matches!(server.request(&Request::Uptime), Response::Uptime { formatted, .. } if formatted.ends_with("seconds"))
-        );
-        assert_eq!(
-            server.request(&Request::Hello),
-            Response::Message {
-                text: "Hello from Dope Agent!".into()
-            }
-        );
-        let text = "quotes \" and newline\n and 🌿";
-        assert_eq!(
-            server.request(&Request::Echo { text: text.into() }),
-            Response::Message { text: text.into() }
-        );
-        assert_eq!(
-            server.request(&Request::Stats),
-            Response::Stats {
-                requests_handled: 5,
-                active_workers: 1
-            }
         );
     }
 
     #[test]
     fn malformed_and_oversized_requests_get_errors() {
         let server = RunningServer::new();
-        for bytes in [b"{bad json}\n".as_slice(), b"\xff\n", b"partial"] {
+        for bytes in [
+            b"{bad json}\n".as_slice(),
+            b"\xff\n",
+            b"partial",
+            b"{\"command\":\"echo\",\"text\":\"old\"}\n",
+            b"{\"command\":\"stats\"}\n",
+        ] {
             assert!(matches!(
                 raw_request(&server.socket.path, bytes),
                 Response::Error { .. }
@@ -534,8 +466,9 @@ mod tests {
         ));
         assert!(
             request_at(
-                &Request::Echo {
-                    text: "x".repeat(MAX_FRAME_BYTES)
+                &Request::Ask {
+                    prompt: "x".repeat(MAX_FRAME_BYTES),
+                    model: "test".into(),
                 },
                 &server.socket.path
             )
@@ -544,26 +477,18 @@ mod tests {
     }
 
     #[test]
-    fn concurrent_clients_share_stats_and_worker_slots_are_released() {
+    fn concurrent_clients_and_worker_limit() {
         let server = RunningServer::new();
         thread::scope(|scope| {
             for _ in 0..MAX_WORKERS {
                 scope.spawn(|| assert_eq!(server.request(&Request::Ping), Response::Pong));
             }
         });
-        assert_eq!(
-            server.request(&Request::Stats),
-            Response::Stats {
-                requests_handled: (MAX_WORKERS + 1) as u64,
-                active_workers: 1
-            }
-        );
-
         let idle: Vec<_> = (0..MAX_WORKERS)
             .map(|_| UnixStream::connect(&server.socket.path).unwrap())
             .collect();
         let deadline = Instant::now() + Duration::from_secs(2);
-        while server.request(&Request::Stats)
+        while server.request(&Request::Ping)
             != (Response::Error {
                 message: "Agent busy".into(),
             })
@@ -572,12 +497,9 @@ mod tests {
             thread::sleep(Duration::from_millis(2));
         }
         drop(idle);
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + Duration::from_secs(3);
         loop {
-            if let Response::Stats {
-                active_workers: 1, ..
-            } = server.request(&Request::Stats)
-            {
+            if server.request(&Request::Ping) == Response::Pong {
                 break;
             }
             assert!(Instant::now() < deadline, "workers were not released");

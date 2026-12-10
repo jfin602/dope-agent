@@ -5,10 +5,6 @@ use serde::{Deserialize, Serialize};
 pub enum Request {
     Ping,
     Uptime,
-    Hello,
-    Echo { text: String },
-    Stats,
-    Memory,
     Ask { prompt: String, model: String },
 }
 
@@ -16,24 +12,9 @@ pub enum Request {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Response {
     Pong,
-    Uptime {
-        seconds: u64,
-        formatted: String,
-    },
-    Message {
-        text: String,
-    },
-    Error {
-        message: String,
-    },
-    Stats {
-        requests_handled: u64,
-        active_workers: usize,
-    },
-    Memory {
-        total_kib: u64,
-        available_kib: u64,
-    },
+    Uptime { seconds: u64, formatted: String },
+    Message { text: String },
+    Error { message: String },
 }
 
 #[cfg(test)]
@@ -45,11 +26,6 @@ mod tests {
         for request in [
             Request::Ping,
             Request::Uptime,
-            Request::Hello,
-            Request::Echo {
-                text: "hello \"world\"\n🌿".into(),
-            },
-            Request::Stats,
             Request::Ask {
                 prompt: "Hello".into(),
                 model: "qwen3-0.6b".into(),
@@ -73,10 +49,6 @@ mod tests {
             },
             Response::Error {
                 message: "bad request".into(),
-            },
-            Response::Stats {
-                requests_handled: 5,
-                active_workers: 2,
             },
         ] {
             let json = serde_json::to_vec(&response).unwrap();

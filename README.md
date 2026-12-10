@@ -6,7 +6,7 @@ The target experience is one continuously available assistant: summon it with a 
 
 ## Current state
 
-At the source baseline [3.3](https://github.com/jfin602/dope-agent/commit/5c2b807c35c6a93488ff15383c5d20c04d3ae4d2), the project has a CLI, a long-running daemon, JSON-over-Unix-socket IPC, bounded worker threads, structured logging, Linux RAM reporting, and blocking local chat-completion requests. Successful exchanges are kept in process memory. Restarting the daemon loses them; the history is currently unbounded. Persistent recall, automatic context routing, hotkeys, overlay, voice and model-driven actions are not implemented.
+At the source baseline [3.3](https://github.com/jfin602/dope-agent/commit/5c2b807c35c6a93488ff15383c5d20c04d3ae4d2), the project has a CLI, a long-running daemon, JSON-over-Unix-socket IPC, bounded worker threads, structured logging, and blocking local chat-completion requests. Successful exchanges are kept in process memory. Restarting the daemon loses them; the history is currently unbounded. Persistent recall, automatic context routing, hotkeys, overlay, voice and model-driven actions are not implemented.
 
 ## Run the current program
 
@@ -23,12 +23,10 @@ In another:
 ```sh
 cargo run -- ping
 cargo run -- uptime
-cargo run -- stats
-cargo run -- memory
 cargo run -- ask "Hello"
 ```
 
-The memory command currently reports system RAM, not assistant memories. The CLI supports help, version, hello, echo and service start/stop/status as well. Stop a foreground daemon with Ctrl-C.
+The CLI also supports `help` and `version`. Stop a foreground daemon with Ctrl-C. Service management remains available through the existing Makefile targets when a user service is installed.
 
 If you have already installed your own dope-agent.service, use make deploy to rebuild and restart it, make status to inspect it, and make logs for its journal. The service unit is not shipped in the current repository; do not assume it exists on a fresh install.
 

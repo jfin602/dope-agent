@@ -1,6 +1,6 @@
 # Persistent memory and automatic context
 
-Status: proposed design. Current daemon memory is volatile and unbounded; see [ARCHITECTURE.md](ARCHITECTURE.md).
+Status: proposed design. Current daemon memory is volatile and unbounded, with no inspection command; see [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ## User experience and invariants
 

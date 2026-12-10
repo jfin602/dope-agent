@@ -1,6 +1,6 @@
 # System architecture
 
-Status: proposed target architecture, grounded in source commit 5c2b807 (3.3). This document does not claim runtime verification.
+Status: proposed target architecture, grounded in the 3.3 source baseline. Current behavior and planned design are distinguished below.
 
 ## Source baseline
 
@@ -8,15 +8,14 @@ Status: proposed target architecture, grounded in source commit 5c2b807 (3.3). T
 | --- | --- |
 | src/main.rs | CLI argument dispatch and exit codes |
 | src/agent.rs | Daemon polling loop, signal flag, heartbeat, shutdown |
-| src/ipc.rs | Unix socket in XDG_RUNTIME_DIR, single-instance lock, newline JSON framing, up to eight worker threads, counters, cleanup and tests |
+| src/ipc.rs | Unix socket in XDG_RUNTIME_DIR, single-instance lock, newline JSON framing, up to eight worker threads, cleanup and tests |
 | src/protocol.rs | Serde request/response enums and round-trip tests |
-| src/commands.rs | CLI output and systemctl user-service commands |
+| src/commands.rs | CLI response display, help and version output |
 | src/llm.rs | Blocking reqwest HTTP to 127.0.0.1:1234/v1/chat/completions; shared OnceLock/Mutex conversation |
-| src/system_info.rs | Linux /proc/meminfo parsing |
 | src/logging.rs | tracing and environment-filtered log output |
 | Makefile | Build, verify, deploy and service/journal commands |
 
-The LLM history is a Vec of messages seeded with a system prompt; each request clones it, appends the user message, holds the lock during HTTP inference, and adds the user/assistant pair only after a nonempty successful response. It is lost on process exit. There is no database, context budget, topic routing or async runtime. The existing worker cap is eight, IPC frame cap is 4096 bytes (both directions), model HTTP timeout is 120 seconds, and Ask client read timeout is 150 seconds. These are current limits, not future targets. A blocking inference may serialize other asks or delay shutdown. A large response may fail IPC after the model exchange has already been recorded. CLI help omits ask and memory; service integration commands exist, but no unit file is tracked. These are follow-up lesson items, not edits to implementation here.
+The LLM history is a Vec of messages seeded with a system prompt; each request clones it, appends the user message, holds the lock during HTTP inference, and adds the user/assistant pair only after a nonempty successful response. It is lost on process exit. There is no database, context budget, topic routing or async runtime. The existing worker cap is eight, IPC frame cap is 4096 bytes (both directions), model HTTP timeout is 120 seconds, and Ask client read timeout is 150 seconds. These are current limits, not future targets. A blocking inference may serialize other asks or delay shutdown. A large response may fail IPC after the model exchange has already been recorded. No unit file is tracked. These are follow-up lesson items, not edits to implementation here.
 
 ## Target boundaries
 
@@ -52,7 +51,7 @@ src/
   actions/   (typed requests, policy, executor)
   desktop/   (hotkey, overlay, environment adapter)
   voice/     (capture, transcription, synthesis)
-  config.rs, logging.rs, system_info.rs
+  config.rs, logging.rs
 ```
 
 Use concrete structs and functions first. Introduce a small store or provider trait when substituting fake implementations for tests makes it useful. Choose dependencies only as each exercise requires. Prefer dependency injection over additional global state.

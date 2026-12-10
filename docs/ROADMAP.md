@@ -12,7 +12,7 @@ All milestones below are target behavior unless explicitly marked implemented in
 
 | Milestone | Deliverable | Gate |
 | --- | --- | --- |
-| M1: daemon foundation | CLI, user-service integration, IPC, logging, worker lifecycle | Foreground start/stop, ping, malformed requests and concurrent clients work |
+| M1: daemon foundation | CLI, user-service integration, IPC, logging, worker lifecycle | Foreground run and signal shutdown, ping, malformed requests and concurrent clients work |
 | M2: conversation core | Local model adapter, shared memory, bounded context, request ordering and recoverable failures | Follow-ups across CLI calls work; prompt budgets hold; failed requests cannot corrupt history |
 | M3: durable memory | Local database, migrations, retrieval, retention and user controls | Restart recall, inspection, correction, deletion and private turns pass deterministic checks |
 | M4: autonomous context | Episode summaries, automatic topic switching, facts/preferences and idle consolidation | A → B → A resumes the right task; background work cannot starve interactive turns |

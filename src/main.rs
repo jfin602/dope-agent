@@ -4,7 +4,6 @@ mod ipc;
 mod llm;
 mod logging;
 mod protocol;
-mod system_info;
 
 use agent::Agent;
 use std::env;
@@ -29,15 +28,8 @@ fn main() -> ExitCode {
             }
         },
 
-        Some("start") => commands::service_action("start"),
-        Some("stop") => commands::service_action("stop"),
-        Some("status") => commands::service_status(),
-
         Some("ping") => commands::ipc_action(Request::Ping),
         Some("uptime") => commands::ipc_action(Request::Uptime),
-        Some("hello") => commands::ipc_action(Request::Hello),
-        Some("stats") => commands::ipc_action(Request::Stats),
-        Some("memory") => commands::ipc_action(Request::Memory),
 
         Some("ask") => {
             let prompt = env::args().skip(2).collect::<Vec<_>>().join(" ");
@@ -49,17 +41,6 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             } else {
                 commands::ipc_action(Request::Ask { prompt, model })
-            }
-        }
-
-        Some("echo") => {
-            let text = env::args().skip(2).collect::<Vec<_>>().join(" ");
-
-            if text.is_empty() {
-                eprintln!("Usage: dope-agent echo <message>");
-                ExitCode::FAILURE
-            } else {
-                commands::ipc_action(Request::Echo { text })
             }
         }
 
