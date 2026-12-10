@@ -48,7 +48,6 @@ impl Conversation {
     }
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -68,12 +67,16 @@ mod tests {
     #[test]
     fn with_user_does_not_modify_history() {
         let cv = Conversation::new();
-        let messages = cv.with_user("Hello");
+        let messages = cv.with_user("hello");
 
         // at least 1 message
         assert_eq!(cv.messages.len(), 1);
-        // returned instance is 2
+        // returned length is 2
         assert_eq!(messages.len(), 2);
+        // returned role is user
+        assert_eq!(messages[1].role, "user");
+        // returned content is hello
+        assert_eq!(messages[1].content, "hello");
         // actual messages remains 1
         assert_eq!(cv.messages.len(), 1);
     }
