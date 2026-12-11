@@ -1,16 +1,32 @@
-import { LineEdit, VerticalBox } from "std-widgets.slint";
+import { LineEdit, VerticalBox, Button } from "std-widgets.slint";
 
 export component AssistantWindow inherits Window {
     width: 420px;
     height: 240px;
+    callback submit(string);
+    in-out property <string> reply: "";
 
     VerticalBox {
         Text {
             text: "Dope Agent";
         }
 
-        LineEdit {
+        input := LineEdit {
             placeholder-text: "Ask anything...";
         }
+
+        Button {
+            text: "Send";
+
+            clicked => {
+                root.submit(input.text);
+            }
+        }
+
+        Text {
+            text: root.reply;
+            wrap: word-wrap;
+        }
     }
+
 }
