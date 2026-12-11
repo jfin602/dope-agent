@@ -8,7 +8,9 @@ mod x11_position;
 slint::include_modules!();
 
 pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
-    match activation::start()? {
+    let window = AssistantWindow::new()?;
+
+    match activation::start(window.as_weak())? {
         activation::Startup::AlreadyRunning => {
             return Ok(());
         }
@@ -17,8 +19,6 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
             println!("Starting desktop client");
         }
     }
-
-    let window = AssistantWindow::new()?;
 
     let close_window = window.as_weak();
     window.on_close_window(move || {

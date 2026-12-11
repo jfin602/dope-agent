@@ -1,3 +1,4 @@
+use slint::ComponentHandle;
 use std::env;
 use std::io::{self, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -17,7 +18,7 @@ fn socket_path() -> io::Result<PathBuf> {
     Ok(PathBuf::from(runtime).join("dope-agent-desktop.sock"))
 }
 
-pub(super) fn start() -> io::Result<Startup> {
+pub(super) fn start(window: slint::Weak<super::AssistantWindow>) -> io::Result<Startup> {
     let path = socket_path()?;
 
     // First, check whether a desktop client is already running.
@@ -54,7 +55,19 @@ pub(super) fn start() -> io::Result<Startup> {
 
                     match stream.read_exact(&mut command) {
                         Ok(()) if &command == b"toggle\n" => {
-                            println!("Desktop toggle requested");
+                            if let Err(error) = window.upgrade_in_event_loop(|ui| {
+                                let result = if ui.window().is_visible() {
+                                    ui.window().hide()
+                                } else {
+                                    ui.window().show()
+                                };
+
+                                if let Err(error) = result {
+                                    eprintln!("Failed to toggle desktop window: {error}");
+                                }
+                            }) {
+                                eprintln!("Failed to schedule desktop toggle: {error}");
+                            }
                         }
 
                         Ok(()) => {
