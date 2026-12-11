@@ -1,14 +1,18 @@
-# Persistent memory and automatic context
+# Memory and model context
 
-Status: proposed design. Current daemon memory is volatile and unbounded, with no inspection command; see [ARCHITECTURE.md](ARCHITECTURE.md).
+**Current source:** the daemon keeps at most five successful exchanges in memory, builds a bounded model prompt with the complete latest request, and loses history on restart. There is no SQLite store or inspection command. See [ARCHITECTURE.md](ARCHITECTURE.md).
+
+**MVP 3:** add basic local transcript persistence only after the desktop and safe-action slices. Save successful user/assistant pairs atomically in SQLite at `~/.config/dope-agent/memory.db`; restore a recent, bounded window at startup; provide simple inspect and delete controls. Failed or cancelled turns must not be recorded as successful exchanges. Keep the existing prompt budget when restoring. A synthetic fact available after restart is the milestone gate. Decide schema and retention defaults during that lesson, and surface storage failures clearly.
+
+**Later:** topic routing, automatic summaries, semantic facts, embeddings, consolidation, richer correction/forget and private-mode policy. The detailed sections below are design options for later work, not prerequisites for MVP 1 or basic transcript storage.
 
 ## User experience and invariants
 
-The assistant is the conversation, not a list of chats. Summoning or dismissing the overlay never selects, creates or destroys a context. Internally, stable topic and episode IDs allow unrelated discussions to be suspended and restored. Users may explicitly request a fresh working context, resume a topic, inspect history or forget a fact. Fresh context is not deletion; forgetting is a distinct operation. Ambiguous requests should not cause irreversible changes.
+The assistant is one continuous experience, not a list of chats. Summoning or dismissing the popup never selects, creates or destroys a context. In MVP 1, this is the daemon's five-exchange working history; in MVP 3, recent successful history can be restored after restart. Later, topic and episode IDs may allow unrelated discussions to be suspended and resumed without a user-facing chat selector. Fresh context is not deletion; forgetting is a distinct operation.
 
 Persistent data is not the model's context window. Rust builds a new bounded request for each turn. Recall is best-effort and should acknowledge uncertainty instead of inventing history.
 
-## Memory layers
+## Planned memory layers after basic persistence
 
 | Layer | Contents | Lifetime / policy |
 | --- | --- | --- |
@@ -19,9 +23,9 @@ Persistent data is not the model's context window. Rust builds a new bounded req
 
 Approved storage location: the future `memory.db` lives alongside `config.env` in the single persistent agent home at `~/.config/dope-agent/` (not in a separate `~/.local/share` tree). See [CONFIG.md](CONFIG.md). This path is a decided design and the database is **not yet implemented**.
 
-Initial persistence proposal: SQLite (consider rusqlite when implementing), transactions and schema migrations. Begin with basic indexed lookup, then SQLite FTS5 for keyword retrieval. Add local embeddings only after a benchmark demonstrates missing paraphrase recall; they are a rebuildable derived index, not authoritative memory. No remote vector DB needed.
+MVP 3 persistence uses SQLite (consider rusqlite when implementing), transactions and the smallest schema needed for successful exchanges and deletion. Add indexed lookup, SQLite FTS5 and local embeddings only after a concrete retrieval need; derived indexes are rebuildable and not authoritative memory. No remote vector DB is needed.
 
-## Logical data model (not a frozen schema)
+## Later logical data model (not an MVP 3 schema)
 
 - Turn: ID, timestamp, role/content or paired exchange, topic ID, status, persistence mode, source. Persist completed successful exchanges atomically; cancelled/failed requests do not become facts.
 - Topic: ID, label, active/suspended/archived state, last activity, summary version.
@@ -32,7 +36,7 @@ Initial persistence proposal: SQLite (consider rusqlite when implementing), tran
 
 Use IDs and timestamps for deterministic ordering, foreign keys/transactions for integrity, and version checks to reject stale consolidation. Keep raw history retention finite and configurable, and treat summaries/facts as separate retained records with provenance. If a raw source expires, keep only permitted provenance metadata and indicate evidence is unavailable. Avoid orphaned derived records after explicit deletion. Decide schema, defaults and migration strategy in course exercises, not all at once.
 
-## Per-turn context assembly
+## Later per-turn context assembly
 
 1. Validate request; detect explicit fresh/resume/private/forget commands before normal inference. Assign a turn ID and policy.
 2. Determine active topic from recent turns and explicit references; use deterministic lexical matching first, optionally a bounded model classifier later. On ambiguous references keep local context or ask for clarification rather than injecting unrelated archives.
@@ -48,7 +52,7 @@ Use configured provider context size, reserved output, and safety headroom. Requ
 
 Measure with the provider's tokenizer where feasible. Initially use a conservative estimate, document its error and handle provider context-limit errors; an estimate cannot guarantee exact fit. Preserve system instructions and complete latest request; trim lower-ranked memories, stale environment and older complete turn pairs first. If required material cannot fit, return an explicit error or request smaller input instead of silently truncating it. Test Unicode and oversized IPC payloads separately from model token budgets.
 
-## Idle consolidation
+## Later idle consolidation
 
 After successful turns, enqueue bounded jobs to summarize older episodes, propose facts or update indexes. Begin with deterministic bookkeeping and explicit remember operations. Introduce model-generated structured proposals later, validate shape, provenance and policy in Rust, and apply only current-version inputs. Do not promote a model's guess into a verified user fact. Corrections supersede previous values; conflicts remain explicit until resolved. Pause maintenance between work units for interactive requests, back off after failure and resume safely after restart. Avoid re-summarizing all history on every request. Never hold storage locks across inference. Keep observed latency and job queue length available to diagnostics.
 
@@ -60,6 +64,6 @@ After successful turns, enqueue bounded jobs to summarize older episodes, propos
 - Enforce per-user file permissions, redact logs and minimize stored data. Memory is never authorization to run actions. An explicit saved preference cannot override security policy.
 - No hidden mandatory chat UI. Optional diagnostic history and context inspector show source IDs, budget, selected topic, inclusion/exclusion reasons and memory status without exposing sensitive text by default.
 
-## Acceptance fixtures
+## Later acceptance fixtures
 
 Use a fake provider that records input messages and returns deterministic responses. Test same-daemon and restarted recall; two independent topics and return to A; unrelated archives omitted; budget enforcement; stable ordering under concurrent requests; failed and cancelled turns; corrections and deletion including stale jobs; private-mode absence on disk and in later prompts; corrupted or unavailable storage; repeated consolidation; and interactive priority. Real model tests supplement these with subjective answer quality and measured latency.

@@ -2,27 +2,55 @@
 
 The learner writes the application. The instructor explains concepts, supplies one small exercise and hints, reviews the attempt and verifies outcomes before proceeding. Do not copy a finished implementation. [ROADMAP.md](ROADMAP.md) defines the product; [ARCHITECTURE.md](ARCHITECTURE.md) and [MEMORY.md](MEMORY.md) define design constraints.
 
-## Current checkpoint: 3.3
+## Current checkpoint and next task
 
-Source baseline: [commit 5c2b807](https://github.com/jfin602/dope-agent/commit/5c2b807c35c6a93488ff15383c5d20c04d3ae4d2), titled 3.3. The earlier curriculum was a generic 17-lesson outline, but the actual program took a daemon-first path. The sequence below follows that implementation instead of restarting at a hello-world app. Existing examples remain available for practice. Implemented means visible in source, not that the instructor ran the checks or that the learner has formally passed them.
+The repository contains implementations for historical lessons 3.4–3.6: `src/context/agent_context.rs` owns a five-exchange working history and selects a budgeted prompt without truncating the latest request. Lesson 3.7 split request construction and provider HTTP into `src/inference/request.rs` and `src/inference/provider.rs`, with request tests. Its mock HTTP provider test exists, but its response assertion disagrees with its fixture and the server uses a fixed-size blocking read; the mock HTTP gate is **not verified**. These are source observations, not retroactive lesson passes. Historical 3.3 and earlier progress remains recorded below.
 
-| Checkpoint | Source evidence / Rust concepts | Review check |
-| --- | --- | --- |
-| 1.x Foundation | CLI and modules, Cargo, String, borrowing, Result, match; examples/ownership.rs, error_handling.rs and file_io.rs | Explain ownership/error propagation; run help/version |
-| 2.x Daemon and IPC | agent.rs, ipc.rs, protocol.rs, logging.rs; threads, Arc, atomics, Drop, Unix sockets, Serde, tests; IPC examples | Ping, uptime, malformed requests, worker cap, shutdown and restart |
-| 3.1–3.3 Local model and working conversation | Model request code (now in inference/), Ask, shared OnceLock/Mutex, Vec of ChatMessage, reqwest blocking, error propagation | Ask twice with a synthetic fact; observe recall while daemon lives; restart demonstrates current memory loss; inspect outbound request in a fake provider before claiming deterministic recall |
+The **next learner exercise is MVP 1.1**, a visible desktop dialog. The old numbered sequence is a post-MVP backlog, not a prerequisite. The instructor should first review current source and this checkpoint, then assign only MVP 1.1 and wait for the learner's attempt.
 
-These are reconstructed milestone groups, not a retroactive claim about the exact original sublesson numbering or pass status. Preserve the learner's existing 3.3 checkpoint. Start at 3.4 unless a baseline gate fails; fix only what is necessary first.
+For MVP 1.1, open `src/main.rs` and use Ctrl+F `Some("ask") => {` to find the existing command-dispatch pattern. Add only the new desktop command and its small dialog module; submit the learner's attempt for review before wiring IPC in MVP 1.2.
 
 ## Lesson format
 
-Every lesson: goal, relevant file(s), Rust idea, one bounded task, hints, acceptance checks and learner explanation. Keep changes small; use targeted cargo test, cargo check and make verify as appropriate. The instructor records actual results and next lesson after the learner completes the gate. Do not advance based on code presence alone. Each phase ends with a working vertical slice. Use fake providers for behavior tests and real model smoke tests separately.
+Every lesson has one practical feature, exact files, a Rust concept, one bounded exercise, hints, and an observable check. Keep the CLI/daemon runnable at each step. Use `cargo check` and targeted tests for meaningful behavior or safety boundaries; do not build redundant mock suites for simple UI wiring. Record actual results before advancing. A real-model/desktop smoke test is separate from source checks.
 
 ## Locked filesystem decision (teach incrementally)
 
-The future persistent agent home is `~/.config/dope-agent/`, with `config.env`, later `memory.db`, and reserved `logs/` in **one directory**. The existing Unix socket remains in `$XDG_RUNTIME_DIR`; task working directories do not influence agent-home discovery. This is a documented decision, not a completed feature; see [CONFIG.md](CONFIG.md). Continue the present context-budget exercises without creating the DB or a file-log subsystem ahead of their lessons.
+The persistent agent home is `~/.config/dope-agent/`, with a readable `config.env`, later `memory.db`, and reserved `logs/` in **one directory**. `AgentPaths` and config parsing already exist in `src/config.rs`; the database and file creation do not. The Unix socket remains in `$XDG_RUNTIME_DIR`. See [CONFIG.md](CONFIG.md).
 
-## Phase 3 — finish the working conversation
+## Feature-first MVP lessons
+
+Each row is **one exercise**, not permission for the instructor to implement it. The existing CLI continues to work after every row. `src/desktop.rs`, `src/actions.rs`, and `src/memory.rs` are proposed future files; add them only when the corresponding exercise uses them.
+
+| Lesson and visible outcome | Rust concept; exact files | Bounded learner exercise and hint | Acceptance check |
+| --- | --- | --- | --- |
+| **MVP 1.1 — show a desktop dialog** | `std::process::Command`, exit status, `Result`; `src/main.rs`, new `src/desktop.rs` | Add a `desktop` CLI command that launches one Zenity text-entry dialog and distinguishes submitted text from dismissal. Hint: use argument elements, never a shell command string. | On Mint/X11, `cargo run -- desktop` opens a dialog; submit and Escape behave distinctly; `ask` and `ping` still work. This is the immediate next exercise. |
+| **MVP 1.2 — ask and show a reply** | enum matching, owned text, error propagation; `src/desktop.rs`, `src/ipc.rs`, `src/protocol.rs` | Send submitted text via existing `ipc::request(Request::Ask)` and show the `Response::Message` or error in a second dialog. Hint: keep conversation state in the daemon. | With daemon and local model available, a typed question produces a visible answer; missing daemon/model produces a useful message; dismissal leaves CLI asks usable. |
+| **MVP 1.3 — summon by shortcut** | process lifetime and single-instance behavior; `src/desktop.rs`, `src/main.rs` | Make repeated `desktop` invocations behave predictably, then bind the command to a configurable Cinnamon custom shortcut. Hint: test two rapid summons before adding another dependency. | Shortcut summons, dismisses and reopens the client; one daemon stays alive and a follow-up uses its context. |
+| **MVP 1.4 — busy and responsive popup** | threads or channels only if needed, UI event-loop ownership; `src/desktop.rs`, `src/ipc.rs` | Show a busy state while Ask waits and make dismissal safe. If Zenity's separate windows cannot meet this, choose a small GUI after a focused tradeoff review. | Slow request does not leave an unresponsive visible popup; errors are clear; no duplicate reply windows. |
+| **MVP 2.1 — read-only system fact** | typed enums and `match`; `src/protocol.rs`, `src/ipc.rs`, new `src/actions.rs` | Add one typed read-only system information request and deterministic Rust result. Hint: use an existing platform API, not model-produced shell text. | Request yields a visible fact and malformed variants fail closed. |
+| **MVP 2.2 — approved website** | URL parsing, allowlist policy, `Result`; `src/actions.rs`, `src/desktop.rs`, `src/protocol.rs` | Add a typed URL proposal and explicit approval before opening an approved site. | Approve opens once; deny, replay, bad scheme, or unapproved site opens nothing. |
+| **MVP 2.3 — approved app** | process APIs, validation and state transitions; `src/actions.rs`, `src/desktop.rs` | Launch one approved desktop application only after confirmation; report outcome. | Approved launch succeeds; denial and malformed executable data have no effect. |
+| **MVP 3.1 — durable successful turns** | SQLite transactions, ownership, paths; `src/config.rs`, `src/inference/mod.rs`, new `src/memory.rs` | Create `memory.db` at the locked home and commit successful user/assistant pairs atomically. | A test database contains both messages or neither; failed requests do not become successful turns. |
+| **MVP 3.2 — restart recall** | query ordering and bounded collections; `src/memory.rs`, `src/context/agent_context.rs`, `src/agent.rs` | Load recent successful exchanges on startup into the existing bounded working context. | A synthetic fact survives restart without exceeding the prompt budget. |
+| **MVP 3.3 — inspect and delete** | typed commands, SQL deletion, error handling; `src/memory.rs`, `src/protocol.rs`, `src/desktop.rs` | Expose basic list and delete controls with clear success/error feedback. | The user can inspect a stored turn and delete it; it is absent after restart. |
+| **MVP 4.1 — polish status and cancellation** | state machines and stale-result handling; `src/desktop.rs`, `src/ipc.rs` | Make loading, error, and cancellation states explicit; discard a late result if cancellation cannot stop inference. | UI returns to idle and never claims that inference stopped when only the popup stopped waiting. |
+| **MVP 4.2 — bounded multi-step actions** | policy checks and ordered outcomes; `src/actions.rs`, `src/desktop.rs` | Support one practical two-step task within the approved typed-action set. | Each launch needs authorization and the assistant reports each actual result. |
+| **MVP 4.3 — opt-in active-app context** | permissions and transient data; `src/desktop.rs`, `src/agent.rs` | Add a user-controlled active-app signal without automatic recording. | Disabled mode captures nothing; enabled mode can help a request and can be revoked. |
+
+## Historical coursework and post-MVP backlog
+
+The following tables preserve the previous detailed curriculum and its historical numbering. Some rows are already implemented in source, some need verification, and many are deferred. Do not run them in order before MVP 1.1.
+
+### Historical checkpoints through 3.3
+
+| Checkpoint | Source evidence / Rust concepts | Review check |
+| --- | --- | --- |
+| 1.x Foundation | CLI and modules, Cargo, String, borrowing, Result, match; `examples/ownership.rs`, `examples/error_handling.rs`, `examples/file_io.rs` | Explain ownership/error propagation; run help/version |
+| 2.x Daemon and IPC | `src/agent.rs`, `src/ipc.rs`, `src/protocol.rs`, `src/logging.rs`; threads, Arc, atomics, Drop, Unix sockets, Serde | Ping, uptime, malformed requests, worker cap, shutdown and restart |
+| 3.1–3.3 Local model and working conversation | Ask, shared `OnceLock<Mutex<_>>`, `Vec<ChatMessage>`, blocking reqwest | Live two-Ask recall requires model evidence; restart currently loses history |
+
+### Archived Phase 3 — finish the working conversation
 
 | Lesson | Build / learn | Done when |
 | --- | --- | --- |
@@ -34,7 +62,7 @@ The future persistent agent home is `~/.config/dope-agent/`, with `config.env`, 
 | 3.9 Harden transport and failures | Define delivery/failure behavior, bounded IPC framing, coherent timeouts and help output; IO and tests | Oversize response, provider failure and disconnection are recoverable; no false success or partial pair |
 | 3.10 Configuration and diagnostics | Implement `AgentPaths` and `config.env` in the locked single persistent home; explicit local endpoint/model/budget, env overrides, typed validation and redacted logs | Invalid/missing config, permissions and launch-directory independence tested; ask config documented; no running model required |
 
-## Phase 4 — durable memory
+### Archived Phase 4 — durable memory
 
 | Lesson | Build / learn | Done when |
 | --- | --- | --- |
@@ -47,7 +75,7 @@ The future persistent agent home is `~/.config/dope-agent/`, with `config.env`, 
 | 4.7 Private and disabled persistence | Policy checked at ingestion/retrieval; enum states and negative tests | Private turn absent from disk, logs, later prompts and maintenance |
 | 4.8 Retention and limits | Configurable expiry and storage budget; time arithmetic and cleanup | Old records expire safely; storage failures surface rather than wipe data |
 
-## Phase 5 — independent context management
+### Archived Phase 5 — independent context management
 
 | Lesson | Build / learn | Done when |
 | --- | --- | --- |
@@ -62,7 +90,7 @@ The future persistent agent home is `~/.config/dope-agent/`, with `config.env`, 
 | 5.9 Recall benchmark | Synthetic topics/facts, metrics, optional local embeddings experiment; traits and tests | Compare keyword recall/latency; adopt embeddings only with measured benefit |
 | 5.10 Context inspector | Report topic, source IDs, inclusion reasons and budgets; typed diagnostics | Inspect what was sent without exposing private content by default |
 
-## Phase 6 — safe native actions
+### Archived Phase 6 — safe native actions
 
 | Lesson | Build / learn | Done when |
 | --- | --- | --- |
@@ -72,7 +100,7 @@ The future persistent agent home is `~/.config/dope-agent/`, with `config.env`, 
 | 6.4 Execute approved actions | Validate URL scheme and restrict note destination; filesystem/process APIs | Approved operations succeed; path traversal and shell injection rejected |
 | 6.5 Integrate model proposals | Separate action data from conversational text; validation and cancellation | Model cannot self-authorize; ordinary chat works |
 
-## Phase 7 — desktop assistant
+### Archived Phase 7 — desktop assistant
 
 | Lesson | Build / learn | Done when |
 | --- | --- | --- |
@@ -83,7 +111,7 @@ The future persistent agent home is `~/.config/dope-agent/`, with `config.env`, 
 | 7.5 Status and cancellation | Request IDs, state enum, cancel control; concurrency | Cancel or bounded late-result discard returns UI to idle; do not claim provider stopped if it did not |
 | 7.6 Memory controls in overlay | Expose inspect/correct/forget/private/mute settings | User can manage memory explicitly without managing chat sessions |
 
-## Phase 8 — voice and environment
+### Archived Phase 8 — voice and environment
 
 | Lesson | Build / learn | Done when |
 | --- | --- | --- |
@@ -94,7 +122,7 @@ The future persistent agent home is `~/.config/dope-agent/`, with `config.env`, 
 | 8.5 Opt-in active app | Minimal desktop adapter, permissions and transient data | Disabled captures nothing; enabled app context helps without persistent surveillance |
 | 8.6 Environment policy tests | Revoke permissions, expire data, delimit untrusted input | No unauthorized observation or prompt-policy override |
 
-## Phase 9 — qualify the product
+### Archived Phase 9 — qualify the product
 
 | Lesson | Build / learn | Done when |
 | --- | --- | --- |
@@ -103,10 +131,4 @@ The future persistent agent home is `~/.config/dope-agent/`, with `config.env`, 
 | 9.3 Fresh-install acceptance | Service, hotkey, overlay, voice, memory and action acceptance | All roadmap gates tested on Linux Mint/X11 |
 | 9.4 Release and review | README, configuration/retention/data removal docs, dependency review; cargo tooling | Repeatable installation and removal, verified checks, learner explains design |
 
-Optional post-release lessons: wake-word detection, richer opt-in desktop integrations, other desktops/Wayland, streaming or async transport, and more advanced semantic retrieval. Do not implement these ahead of first-version acceptance.
-
-## Next exercise: 3.4 — separate conversation from HTTP
-
-Read src/context/agent_context.rs and src/inference/mod.rs. Identify what belongs to chat history and what belongs to HTTP. Explain why AgentContext owns a Vec and why build_prompt returns selected messages. Move only the history types and behavior into a module with a minimal API (choose its name yourself); keep the existing wire format and daemon behavior. Do not add a database, new dependency or topic routing yet.
-
-Write focused tests for the initial system message, building a prompt without mutating stored messages, and appending a successful pair in order. Use cargo test and cargo check; then smoke-test two CLI asks if the model is available. Show the instructor your diff, test output and your explanation before advancing to 3.5. Bounded history is deliberately the next exercise, and restart-safe storage begins in Phase 4.
+Additional deferred topics: wake-word detection, richer opt-in desktop integrations, other desktops/Wayland, streaming or async transport, and semantic retrieval. Revisit these after the four MVP milestones.

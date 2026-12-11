@@ -1,47 +1,45 @@
-# Dope Agent: product roadmap
+# Dope Agent: MVP-first roadmap
 
-## Product goal
+## Product goal and current baseline
 
-Build a general-purpose, local-first Linux assistant in Rust that stays available throughout the user's desktop session. A configurable global hotkey summons a small overlay for typed or spoken interaction. Dismissing it does not discard context. Users return minutes or days later without choosing a chat, starting a session or deciding what history to send to the model. They can explicitly inspect or recall past discussions, correct memory, request a fresh context or forget information.
+Build one local-first assistant for Linux Mint/X11. A configurable global shortcut summons a small popup; the user types a request, sees a local model response, and can dismiss and reopen the popup without resetting the daemon's working conversation. The daemon owns conversation state. Clients are replaceable; there is no mandatory chat or session selector.
 
-The first supported environment is Linux Mint with X11/Cinnamon. Voice remains a first-version interface alongside text; hotkey-based activation comes before optional always-listening wake detection. No permanent transcript UI is required.
+**Implemented in source:** the `run`, `ask`, `ping`, `uptime`, `help`, and `version` CLI commands; one daemon with JSON-over-Unix-socket IPC; blocking requests to a configured local chat-completion endpoint; a five-exchange in-memory history; and bounded prompt selection that preserves the latest request. `config.env` loading and path derivation exist, but config-file creation, permission hardening, and a tracked service unit do not. The CLI can submit an Ask and print its response; a live model response has not been verified by this planning change. See [ARCHITECTURE.md](ARCHITECTURE.md).
 
-## Scope and milestones
+**First vertical slice:** hotkey → popup → existing IPC → local LLM → visible response. Persistent memory, autonomous tools, voice, topic routing, and advanced context management are not prerequisites.
 
-All milestones below are target behavior unless explicitly marked implemented in [ARCHITECTURE.md](ARCHITECTURE.md). See [COURSE.md](COURSE.md) for individual lessons.
+| Status for the first slice | Requirements |
+| --- | --- |
+| Implemented in source | Ask CLI, daemon IPC, local HTTP provider path, five-exchange working history, bounded prompt assembly |
+| Partial or unverified | Config loading exists without file creation/permission hardening; mock HTTP provider test needs verification; live local-model response has not been checked here |
+| To build for MVP 1 | Desktop entry point, popup input/answer/busy/error states, configurable Cinnamon shortcut, predictable dismiss/reopen behavior |
+| Deferred from MVP 1 | SQLite, action execution, voice, topic routing, summaries, embeddings, environment observation and broad GUI architecture |
 
-| Milestone | Deliverable | Gate |
+## MVP milestones
+
+| Milestone | Build | Acceptance |
 | --- | --- | --- |
-| M1: daemon foundation | CLI, user-service integration, IPC, logging, worker lifecycle | Foreground run and signal shutdown, ping, malformed requests and concurrent clients work |
-| M2: conversation core | Local model adapter, shared memory, bounded context, request ordering and recoverable failures | Follow-ups across CLI calls work; prompt budgets hold; failed requests cannot corrupt history |
-| M3: durable memory | Local database, migrations, retrieval, retention and user controls | Restart recall, inspection, correction, deletion and private turns pass deterministic checks |
-| M4: autonomous context | Episode summaries, automatic topic switching, facts/preferences and idle consolidation | A → B → A resumes the right task; background work cannot starve interactive turns |
-| M5: native actions | Time, open URL, save note, explicit confirmation and cancellation | Validated actions only; declined or malformed requests cause no side effects |
-| M6: desktop assistant | Configurable hotkey, overlay, service installation, typed input and status | Summon/dismiss repeatedly without losing context; no terminal required |
-| M7: voice and awareness | Bounded recording, local transcription and speech, mute/cancel, opt-in active-app context | Voice and text share memory; capture is visibly controlled; awareness remains disabled until enabled |
-| M8: release qualification | End-to-end checks, installation, diagnostics and resource measurements | Fresh supported desktop setup passes the acceptance checklist below |
+| **MVP 1 — interactive desktop assistant** | Minimal popup, configurable X11/Cinnamon shortcut, text entry, existing daemon IPC, reply display, dismiss/reopen, basic busy and error states | Summon, ask, receive a local model answer, dismiss, and summon again; a follow-up uses the same daemon and working context |
+| **MVP 2 — useful native actions** | Typed proposals for read-only system information, an approved website, and an approved desktop application; deterministic Rust validation and explicit confirmation for external launches or state changes | Propose, authorize when required, execute, and report a result; denial and malformed proposals cause no side effect |
+| **MVP 3 — basic persistent memory** | SQLite `~/.config/dope-agent/memory.db`, successful-exchange transactions, recent-history restore, existing prompt budget, inspect and delete controls | A synthetic fact from a successful exchange is available after daemon restart, while the model prompt remains bounded |
+| **MVP 4 — refine the experience** | Better popup usability, clear loading/error/cancellation states, policy-bound multi-step actions, permission-controlled active-app context, and measured responsiveness | Everyday Mint/X11 tasks remain usable; cancellation and failures are clear and resource use stays bounded |
+
+Voice, speech synthesis, topic routing, summaries, semantic facts, embeddings, passive observation, other desktops, and release packaging follow measured need after these milestones. No model-generated shell execution is allowed at any stage. Model output can propose an action but cannot authorize it; Rust validates and executes a small typed set.
+
+## MVP 1 implementation decisions
+
+- Reuse `src/ipc.rs::request` and the existing `Request::Ask` / `Response` types. A desktop client belongs at the presentation boundary; the daemon remains the only conversation owner. Do not change the protocol for the first slice.
+- Start with a small Rust desktop entry point and a temporary Zenity dialog if a two-dialog flow proves the summon → ask → answer interaction fastest. Zenity is installed on the current Mint/X11 workstation. Its process exit status can distinguish submit from dismiss. Its separate input and response windows and blocking process calls are UX limitations, so evaluate them against a small native GUI before committing to a toolkit. Do not build an overlay framework first.
+- Register the shortcut through Cinnamon's user-configurable custom keyboard shortcut as the first X11 integration. Point it at the desktop entry point; do not install a global key listener or change desktop settings without an explicit exercise. The desktop client must handle repeated invocations without spawning confusing duplicate windows.
+- Run the blocking IPC request off the UI thread if using a GUI event loop. A Zenity process prototype can show a busy indicator while a Rust worker waits for IPC. Display a useful connection/provider/oversize error and permit dismissal. The existing Ask client may wait up to 150 seconds; do not freeze the popup for that period.
+- Keep the daemon running when the popup closes. This alone preserves the present five-exchange working context; restart persistence is MVP 3.
+
+The minimum prerequisite is a reachable daemon and local model endpoint. The CLI path exists, but the actual model and desktop flow still need a live acceptance run. The IPC frame limit is 4096 bytes; oversized replies currently fail delivery, and a successful model exchange can already be stored in memory before that failure. A model call also holds the conversation mutex. These are known limitations to handle if they block realistic MVP 1 use, not reasons to build a new coordinator now.
 
 ## Locked local filesystem decision
 
-Use one persistent per-user agent home, `~/.config/dope-agent/`, for `config.env`, future `memory.db`, and reserved `logs/`. Keep the IPC socket/lock in `$XDG_RUNTIME_DIR` as transient runtime files. The home is not a task working directory. The layout is **decided but not yet implemented**; see [CONFIG.md](CONFIG.md) for path, privacy and rollout details.
+Use one persistent per-user home at `~/.config/dope-agent/` for `config.env`, future `memory.db`, and optional `logs/`. The IPC socket and lock stay under `$XDG_RUNTIME_DIR`. This is independent of the current working directory. `AgentPaths` and `config.env` reading are implemented; database and log-directory creation are not. See [CONFIG.md](CONFIG.md) and [MEMORY.md](MEMORY.md).
 
-## First-version boundaries
+## Development and evidence
 
-- One per-user daemon and local model endpoint. No remote memory service, mandatory cloud account, autonomous arbitrary shell or unattended state-changing actions.
-- Persistent conversational memory is a first-class feature, with visible settings, bounded retention and a non-persistent mode; raw history is not a mandatory user interface.
-- Typed actions are deliberately small. Model requests must be validated by Rust; actions that alter state or launch something require explicit approval.
-- No background audio recording by default, no passive keylogging or blanket screen/file capture. Optional wake detection and richer observation are future work after privacy and resource controls.
-- SQLite and keyword indexing are proposed initial storage/retrieval choices. Embeddings and semantic ranking can follow measured need; avoid adopting an external vector database or async runtime prematurely.
-- Do not expand desktop support before the first Linux Mint/X11 workflow is stable.
-
-## First-version acceptance
-
-- Install on the supported desktop using documented steps, start at login, and stop or mute from user controls. Repeated hotkey invocations toggle the same overlay.
-- Ask via text and via local voice, receive an answer, and dismiss the overlay. Follow-up context survives dismissal and daemon restart when persistence is enabled.
-- Discuss topic A, switch to unrelated B, then resume A without selecting a chat. An unrelated request does not blindly receive all archived history.
-- Recall a stored fact, inspect its source, correct it, forget it and verify it cannot be retrieved again. Private turns do not become durable records; disabled awareness captures nothing.
-- Long conversations stay within configured context and storage limits; oversized requests get a useful error. A missing model, unavailable audio device or database problem does not silently destroy memory.
-- Approve or deny each state-changing action; no unapproved side effects. Cancel a turn and return to a responsive idle state. Background consolidation yields to interactive requests and shutdown.
-- Record test outcomes, idle RAM/CPU, request latency and prompt sizes on the target machine. Publish actual results rather than assumed performance. README documents configuration, service removal and data locations.
-
-See [ARCHITECTURE.md](ARCHITECTURE.md) and [MEMORY.md](MEMORY.md) for implementation direction. Numeric latency targets, retention defaults and concrete UI/audio crates remain decisions for their corresponding lessons.
+Follow the feature-first [COURSE.md](COURSE.md). The learner writes feature code one small exercise at a time. Source review and targeted checks establish implementation behavior; a live model/desktop acceptance run is a separate gate. Keep failures visible and avoid turning optional infrastructure into a precondition for the popup.

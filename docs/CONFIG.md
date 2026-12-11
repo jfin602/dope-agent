@@ -1,6 +1,6 @@
 # Agent home and configuration — locked decision
 
-Status: **Approved architectural decision (2026-12-10)**. The directories and config-file loader described below are **not implemented** yet; existing environment-variable and IPC behavior remains as documented in README.md.
+Status: **Approved architectural decision (2026-12-10)**. `AgentPaths` and optional `config.env` parsing are implemented in `src/config.rs`; directory/file creation, permission hardening, SQLite and optional file logs are not. A missing config file uses built-in defaults.
 
 ## One persistent agent home
 
@@ -8,7 +8,7 @@ Dope Agent uses **one default persistent home directory** on the supported Linux
 
 ```text
 ~/.config/dope-agent/
-├── config.env       # Human-editable agent, model and context-budget settings
+├── config.env       # Optional human-editable model and context-budget settings
 ├── memory.db        # Future SQLite unified transcript and derived memories
 └── logs/            # Reserved for optional privacy-safe file logs
 ```
@@ -25,7 +25,7 @@ The app may report to the systemd user journal as it does today; the `logs/` dir
 
 ## Configuration contract
 
-Use a plain `KEY=VALUE` file named `config.env`, parsed **as data**, not executed or sourced as shell code. No arbitrary shell commands or implicit interpolation. Initial proposed keys (illustrative values, not a claim about any loaded model):
+The current loader reads a plain `KEY=VALUE` file named `config.env` **as data**, without shell execution or interpolation. Supported keys (illustrative values, not a claim about any loaded model):
 
 ```dotenv
 DOPE_AGENT_MODEL=qwen3-0.6b
@@ -35,23 +35,22 @@ DOPE_OUTPUT_TOKENS=512
 DOPE_HEADROOM_TOKENS=512
 ```
 
-Proposed resolution precedence when the loader is implemented: typed built-in defaults < `config.env` < explicitly supplied process environment variables. Parse and validate at daemon startup, surface malformed values instead of silently assuming defaults, and keep server/model context capacity consistent with the provider configuration. Numeric defaults remain provisional until the corresponding lesson tests them; in particular, `8192` is an **example**, not a detected or guaranteed LM Studio context limit.
+Current resolution: built-in defaults are overridden by values in `config.env`; the loader does **not** apply process-environment overrides for these settings. It validates keys, numeric values and the local HTTP endpoint at daemon startup. The built-in `8192` context setting is an estimate, not a detected or guaranteed model-server limit. Future environment override precedence remains an open decision.
 
-Use a single `AgentPaths` representation in the eventual `config.rs` to derive the persistent home and its child paths; the runtime socket is resolved separately. Initially use standard-library paths and a simple parser; avoid introducing a configuration framework before a lesson justifies it.
+`AgentPaths` in `src/config.rs` derives the persistent home and child paths from `HOME`; the runtime socket is resolved separately. Keep the simple parser unless a concrete feature needs more.
 
 ## Persistence and security
 
-- Create directories/files only when their feature is implemented; documentation alone must not imply that `memory.db`, `config.env` or `logs/` already exists.
+- Create directories/files only when their feature is implemented; `config.env` may be supplied by the user, but the program does not create it. Documentation must not imply that `memory.db` or `logs/` exists.
 - Restrict the persistent home and logs directory to the current user (target mode `0700`) and private files to the current user (target mode `0600`); validate ownership and unsafe filesystem substitutions at appropriate boundaries.
 - The database will hold permitted durable transcripts and memory records; bounded *working context* is distinct and may discard old in-memory exchanges without deleting persisted history.
 - Never commit live `config.env`, `memory.db`, or log data. Provide an example config without secrets when implementing this feature, plus suitable ignore rules and a migration/backup story before supporting moves.
-- Support explicit inspect/correct/forget, private-mode policy and retention before treating durable memory as an always-on guarantee. SQLite itself is not encryption.
+- MVP 3 includes basic inspect/delete and bounded restore. Add correction, private-mode policy and richer retention before offering stronger memory guarantees. SQLite itself is not encryption.
 
 ## Course integration and verification
 
-- **Phase 3 / 3.6:** budget estimates and prompt selection remain the active learning work. Do not consider `ContextBudget::available_input()` alone to be enforcement.
-- **Phase 3 / 3.10:** teach `AgentPaths`, `config.env` parsing, typed validation, defaults/environment precedence and daemon startup wiring. Test missing file, invalid tokens, permissions and working-directory independence.
-- **Phase 4 / 4.2:** open `memory.db` at the locked path, handling migrations, permissions and errors without data loss.
-- **Phase 7 / 7.1:** verify the user service starts with the same home regardless of process working directory, while socket files remain in `XDG_RUNTIME_DIR`.
+- **MVP 1:** use existing configuration and IPC while building the visible desktop slice. A model-server context limit still needs a real-model check.
+- **MVP 3:** open `memory.db` at the locked path, handling permissions, schema creation and errors without data loss.
+- **Later:** decide whether environment overrides are needed; verify service startup from any working directory and harden file ownership/permissions.
 
-Implementation, path creation, and passing tests have **not** been performed by this documentation update. Reconcile [ARCHITECTURE.md](ARCHITECTURE.md), [MEMORY.md](MEMORY.md), [ROADMAP.md](ROADMAP.md), [COURSE.md](COURSE.md), [../AGENTS.md](../AGENTS.md), and [../README.md](../README.md) with this decision.
+This documentation update creates no agent-home files. See [ARCHITECTURE.md](ARCHITECTURE.md), [MEMORY.md](MEMORY.md), [ROADMAP.md](ROADMAP.md), [COURSE.md](COURSE.md), [../AGENTS.md](../AGENTS.md), and [../README.md](../README.md).
