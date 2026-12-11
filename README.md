@@ -2,11 +2,15 @@
 
 A local-first, general-purpose Linux computer assistant written in Rust, and a hands-on course in building it yourself.
 
-The next target is a usable Linux Mint/X11 desktop assistant: summon a lightweight popup with a configurable shortcut, type a request, see a local model response, and dismiss and reopen it without resetting the daemon's working context. Safe native actions, basic restart-safe memory, and later refinements follow. Voice and advanced context management are deferred. There is no mandatory chat selection.
+The next target is a usable Linux Mint/X11 desktop assistant built using **Slint + Rust**: summon a custom frameless popup with a configurable shortcut, type a request, see the model response in the same window, then dismiss/reopen without resetting the daemon's working context. The window will be draggable, corner-positioned, and offer independent always-on-top Pin and all-workspaces Sticky controls. Safe native actions, basic restart-safe memory, and later refinements follow. Voice and advanced context management are deferred. There is no mandatory chat selection.
 
 ## Current state
 
-The source has a CLI, long-running daemon, JSON-over-Unix-socket IPC, bounded worker threads, structured logging, and blocking local chat-completion requests. The five most recent successful exchanges are kept in process memory, and prompt assembly enforces a conservative configured budget while preserving the latest request. Restarting the daemon loses that history. A `config.env` reader and agent-home path derivation exist. Persistent recall, topic routing, hotkey, popup, voice and desktop actions are not implemented. The mock HTTP provider test still needs verification; a live model and desktop acceptance run are separate from source inspection.
+The source has a CLI, long-running daemon, JSON-over-Unix-socket IPC, bounded worker threads, structured logging, and blocking local chat-completion requests. The five most recent successful exchanges are kept in process memory, and prompt assembly enforces a conservative configured budget while preserving the latest request. Restarting the daemon loses that history. A `config.env` reader and agent-home path derivation exist. Persistent recall, topic routing, hotkey, Slint popup, voice and desktop actions are not implemented. Slint is **selected in planning**, but GUI code and dependencies have not been added. The mock HTTP provider test still needs verification; a live model and desktop acceptance run are separate from source inspection.
+
+## Desktop GUI decision
+
+[Slint](https://slint.dev/) is the locked UI toolkit for the desktop client; the earlier Zenity prototype is dropped. First learner exercise: create `src/desktop/mod.rs`, `ui/assistant.slint`, `build.rs`, and add compatible Slint dependencies. The GUI remains a client of the existing IPC/daemon. Pin (always-on-top) and Sticky (all X11 workspaces) are independent; Sticky requires a small Cinnamon/X11 adapter and live verification. See the [roadmap](docs/ROADMAP.md), [course](docs/COURSE.md), and [architecture](docs/ARCHITECTURE.md).
 
 ## Locked agent home
 

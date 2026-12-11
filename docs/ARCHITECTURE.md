@@ -20,21 +20,42 @@ Configuration is loaded once at daemon startup. The `~/.config/dope-agent/config
 
 The IPC frame cap is 4096 bytes in both directions. Model HTTP timeout is 120 seconds and Ask client read timeout is 150 seconds. Inference holds the conversation mutex across HTTP, serializing Ask calls. An oversized reply can fail IPC delivery after the exchange was appended to working history. The mock provider test in `src/inference/provider.rs` needs correction/verification: its expected answer differs from its fixture, and its fixed-size blocking read may hang. These are observed limits, not prerequisites to redesign the daemon before the first desktop slice.
 
-## Immediate desktop MVP architecture
+## Immediate desktop MVP architecture — Slint selected
 
 ```text
-Cinnamon custom shortcut
-          |
-    Rust desktop client ---- text entry / busy / answer / error
-          |
- existing Request::Ask via Unix socket
-          |
- existing daemon ---- bounded working context ---- local model endpoint
+Cinnamon shortcut
+        |
+Rust desktop client (planned src/desktop/mod.rs)
+        |
+Slint UI (planned ui/assistant.slint) ---- X11/Cinnamon adapter (planned)
+ input / busy / reply / error               | workspace Sticky
+ frameless / drag / Pin                     | window placement as needed
+        |
+existing ipc::request(Request::Ask)
+        |
+existing daemon ---- bounded context ---- local model provider
 ```
 
-The desktop client is presentation only. Reuse the existing IPC request/response path; keep the daemon as conversation owner. Closing the client does not create a new conversation or reset the five-exchange working history. No chat selector is required. A temporary Zenity process flow is acceptable for the first visible slice; compare its separate windows and process lifetime against a minimal GUI before selecting a toolkit. The global shortcut should initially use Cinnamon's configurable custom-shortcut facility rather than adding a key-hook subsystem. Guard repeated summons so they do not create confusing duplicates.
+Slint is the chosen desktop GUI toolkit, **not** a disposable dialog or webview. Slint owns rendering and the event loop; Rust owns callbacks, client lifecycle, existing IPC and narrow native window behavior. Planned additions `src/desktop/mod.rs`, `ui/assistant.slint`, `build.rs` and matching `slint`/`slint-build` dependencies are **not yet implemented**. The existing CLI and daemon stay intact.
 
-The client must give a basic busy state and show IPC, provider and oversized-response errors. If it uses a GUI event loop, perform blocking IPC away from the UI thread and deliver the result back safely. A Zenity prototype can use process/window behavior appropriate to that tool. A reachable daemon and loaded local model are the only external runtime prerequisites for the full Ask acceptance check. Keep the current CLI runnable throughout.
+The GUI hosts input and model responses in the same window; no mandatory chat selector. Hiding it does not reset daemon memory. Call blocking `ipc::request` on a worker instead of the Slint event-loop thread.
+
+### Window behavior contract — Mint/Cinnamon/X11
+
+| Requirement | Approach | Meaning |
+| --- | --- | --- |
+| Borderless custom popup | Slint `Window` with `no-frame` | No system title bar |
+| Drag by header | Slint `WindowMoveArea` | Text field and buttons remain interactive |
+| Corner placement | Slint Rust `Window::set_position()` plus screen/work-area calculation | X11-first; platform must allow positioning |
+| Pin / unpin | Slint `always-on-top` | Above other windows, not necessarily every workspace |
+| Sticky / unsticky | Thin X11/Cinnamon window-manager adapter | On all virtual workspaces, not necessarily on top |
+| Dismiss / reopen | Cinnamon shortcut + single-instance client behavior | No daemon context reset |
+
+Pin and Sticky are **independent** and both off by default. Never claim all-workspaces Sticky is a portable Slint property or promise programmatic positioning under Wayland. Verify on Cinnamon/X11 and isolate platform code from inference.
+
+Docs: [Slint Window](https://docs.slint.dev/latest/docs/slint/reference/window/window/), [WindowMoveArea](https://docs.slint.dev/latest/docs/slint/reference/window/windowmovearea/), [Rust positioning](https://docs.slint.dev/latest/docs/rust/slint/struct.Window), [Slint Rust integration](https://docs.slint.dev/latest/docs/rust/slint/).
+
+A reachable daemon and local model are required for live Ask. Keep existing CLI behavior, show provider/IPC/oversize errors, and never freeze the GUI while waiting on HTTP.
 
 ## Subsequent MVP boundaries
 
