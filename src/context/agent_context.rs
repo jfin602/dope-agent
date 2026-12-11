@@ -55,18 +55,18 @@ impl AgentContext {
         let mut remaining = available - required_tokens;
         let mut selected = Vec::new();
 
-        for exchange in self.messages[1..].chunks_exact(2).rev() {
+        for exchange in self.messages[1..].as_chunks::<2>().0.iter().rev() {
             let user_message = &exchange[0];
             let assistant_message = &exchange[1];
 
             let user_tokens =
                 ContextBudget::estimate_message_tokens(&user_message.role, &user_message.content);
-            let assitant_tokens = ContextBudget::estimate_message_tokens(
+            let assistant_tokens = ContextBudget::estimate_message_tokens(
                 &assistant_message.role,
                 &assistant_message.content,
             );
 
-            let exchange_tokens = user_tokens.saturating_add(assitant_tokens);
+            let exchange_tokens = user_tokens.saturating_add(assistant_tokens);
 
             if exchange_tokens > remaining {
                 break;
@@ -77,8 +77,10 @@ impl AgentContext {
         }
         selected.reverse();
 
-        // Build the prompt from existing history
-        let mut messages = self.messages.clone();
+        let mut messages = vec![self.messages[0].clone()];
+        for exchange in selected {
+            messages.extend_from_slice(exchange);
+        }
 
         messages.push(ChatMessage {
             role: "user".into(),
@@ -139,6 +141,95 @@ mod tests {
         assert_eq!(messages[1].content, "hello");
         // actual messages remains 1
         assert_eq!(cv.messages.len(), 1);
+    }
+
+    #[test]
+    fn build_prompt_rejects_oversized_required_messages() {
+        let cv = AgentContext::new();
+        let system_cost = ContextBudget::estimate_message_tokens("system", SYSTEM_PROMPT);
+        let user_cost = ContextBudget::estimate_message_tokens("user", "Latest");
+
+        for available in [system_cost - 1, system_cost + user_cost - 1] {
+            let error = cv
+                .build_prompt("Latest", &ContextBudget::new(available, 0, 0))
+                .err()
+                .unwrap();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        }
+    }
+
+    #[test]
+    fn build_prompt_selects_newest_consecutive_exchanges_in_order() {
+        let mut cv = AgentContext::new();
+        cv.append_exchange("Question 1", "Answer 1");
+        cv.append_exchange(&format!("Question 2 {}", "long ".repeat(30)), "Answer 2");
+        cv.append_exchange("Question 3", "Answer 3");
+        cv.append_exchange("Question 4", "Answer 4");
+
+        let original: Vec<_> = cv
+            .messages
+            .iter()
+            .map(|message| message.content.clone())
+            .collect();
+        let cost = |role, content| ContextBudget::estimate_message_tokens(role, content);
+        let available = cost("system", SYSTEM_PROMPT)
+            + cost("user", "Latest")
+            + cost("user", "Question 3")
+            + cost("assistant", "Answer 3")
+            + cost("user", "Question 4")
+            + cost("assistant", "Answer 4")
+            + cost("user", "Question 1")
+            + cost("assistant", "Answer 1");
+
+        let messages = cv
+            .build_prompt("Latest", &ContextBudget::new(available, 0, 0))
+            .unwrap();
+        let contents: Vec<_> = messages
+            .iter()
+            .map(|message| message.content.as_str())
+            .collect();
+        assert_eq!(
+            contents,
+            [
+                SYSTEM_PROMPT,
+                "Question 3",
+                "Answer 3",
+                "Question 4",
+                "Answer 4",
+                "Latest"
+            ]
+        );
+        assert_eq!(
+            messages
+                .iter()
+                .map(|message| message.role.as_str())
+                .collect::<Vec<_>>(),
+            ["system", "user", "assistant", "user", "assistant", "user"]
+        );
+        assert_eq!(
+            cv.messages
+                .iter()
+                .map(|message| message.content.clone())
+                .collect::<Vec<_>>(),
+            original
+        );
+    }
+
+    #[test]
+    fn build_prompt_keeps_unicode_latest_message_without_history() {
+        let mut cv = AgentContext::new();
+        cv.append_exchange("Question 1", "Answer 1");
+        let latest = "こんにちは 🌍";
+        let available = ContextBudget::estimate_message_tokens("system", SYSTEM_PROMPT)
+            + ContextBudget::estimate_message_tokens("user", latest);
+
+        let messages = cv
+            .build_prompt(latest, &ContextBudget::new(available, 0, 0))
+            .unwrap();
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0].content, SYSTEM_PROMPT);
+        assert_eq!(messages[1].content, latest);
+        assert_eq!(cv.messages.len(), 3);
     }
 
     #[test]

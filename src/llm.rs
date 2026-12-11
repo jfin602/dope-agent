@@ -70,3 +70,24 @@ static CONVERSATION: OnceLock<Mutex<AgentContext>> = OnceLock::new();
 fn conversation() -> &'static Mutex<AgentContext> {
     CONVERSATION.get_or_init(|| Mutex::new(AgentContext::new()))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::context::context_budget::ContextBudget;
+
+    #[test]
+    fn ask_propagates_context_budget_error_before_request() {
+        let config = AgentConfig {
+            model: "test-model".into(),
+            endpoint: "http://127.0.0.1:1/v1/chat/completions".into(),
+            budget: ContextBudget::new(1, 0, 0),
+        };
+
+        let error = ask(&config, "Latest").err().unwrap();
+        assert_eq!(
+            error.downcast_ref::<io::Error>().unwrap().kind(),
+            io::ErrorKind::InvalidInput
+        );
+    }
+}

@@ -60,5 +60,18 @@ mod tests {
     #[test]
     fn estimates_message_tokens() {
         assert_eq!(ContextBudget::estimate_message_tokens("user", "Hello"), 25);
+        assert_eq!(ContextBudget::estimate_message_tokens("user", "🌍"), 24);
+    }
+
+    #[test]
+    fn budget_arithmetic_handles_usize_limits() {
+        assert_eq!(
+            ContextBudget::new(usize::MAX, usize::MAX, 1).available_input(),
+            Err("Invalid safety_headroom")
+        );
+        assert_eq!(
+            ContextBudget::new(usize::MAX, usize::MAX - 1, 1).available_input(),
+            Ok(0)
+        );
     }
 }
