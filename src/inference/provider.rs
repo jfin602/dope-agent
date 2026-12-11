@@ -36,6 +36,16 @@ pub(super) struct FunctionCall {
     arguments: String,
 }
 
+impl ToolCall {
+    pub(super) fn has_valid_shape(&self) -> bool {
+        self.kind == "function"
+            && !self.id.trim().is_empty()
+            && !self.function.name.trim().is_empty()
+            && serde_json::from_str::<Value>(&self.function.arguments)
+                .is_ok_and(|args| args.is_object())
+    }
+}
+
 #[derive(Deserialize)]
 pub(super) enum ProviderReply {
     Text(String),

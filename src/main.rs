@@ -7,6 +7,7 @@ mod inference;
 mod ipc;
 mod logging;
 mod protocol;
+mod tools;
 
 use agent::Agent;
 use std::env;

@@ -23,10 +23,18 @@ pub(crate) fn ask(
         provider::ProviderReply::Text(text) => text,
 
         provider::ProviderReply::ToolCalls(calls) => {
+            if !calls.iter().all(|call| call.has_valid_shape()) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Model returned malformed tool calls",
+                )
+                .into());
+            }
+
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 format!(
-                    "Model requested {} tool call(s), but tool execution is not implemented yet.",
+                    "Model requested {} tool call(s), but execution is not implemented yet.",
                     calls.len()
                 ),
             )
