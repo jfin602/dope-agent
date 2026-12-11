@@ -1,0 +1,16 @@
+import { LineEdit, VerticalBox } from "std-widgets.slint";
+
+export component AssistantWindow inherits Window {
+    width: 420px;
+    height: 240px;
+
+    VerticalBox {
+        Text {
+            text: "Dope Agent";
+        }
+
+        LineEdit {
+            placeholder-text: "Ask anything...";
+        }
+    }
+}

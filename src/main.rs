@@ -2,6 +2,7 @@ mod agent;
 mod commands;
 mod config;
 mod context;
+mod desktop;
 mod inference;
 mod ipc;
 mod logging;
@@ -36,6 +37,15 @@ fn main() -> ExitCode {
         Some("ping") => commands::ipc_action(Request::Ping),
 
         Some("uptime") => commands::ipc_action(Request::Uptime),
+
+        Some("desktop") => match desktop::run() {
+            Ok(()) => ExitCode::SUCCESS,
+
+            Err(error) => {
+                error!(%error, "Desktop failed to launch");
+                ExitCode::FAILURE
+            }
+        },
 
         Some("ask") => {
             let prompt = env::args().skip(2).collect::<Vec<_>>().join(" ");
