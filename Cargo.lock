@@ -1001,6 +1001,7 @@ dependencies = [
  "slint-build",
  "tracing",
  "tracing-subscriber",
+ "x11rb",
 ]
 
 [[package]]

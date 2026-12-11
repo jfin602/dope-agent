@@ -2,6 +2,8 @@ use slint::ComponentHandle;
 
 use crate::protocol::{Request, Response};
 
+mod x11_position;
+
 slint::include_modules!();
 
 pub(crate) fn run() -> Result<(), slint::PlatformError> {
@@ -9,10 +11,10 @@ pub(crate) fn run() -> Result<(), slint::PlatformError> {
 
     let close_window = window.as_weak();
     window.on_close_window(move || {
-        if let Some(ui) = close_window.upgrade() {
-            if let Err(error) = ui.window().hide() {
-                eprintln!("Could not close desktop window: {error}");
-            }
+        if let Some(ui) = close_window.upgrade()
+            && let Err(error) = ui.window().hide()
+        {
+            eprintln!("Could not close desktop window: {error}");
         }
     });
 
@@ -65,7 +67,16 @@ pub(crate) fn run() -> Result<(), slint::PlatformError> {
         });
     });
 
-    window.run()?;
+    window.show()?;
+    if std::env::var_os("WAYLAND_DISPLAY").is_none() {
+        let size = window.window().size();
+        match x11_position::initial_position(size.width, size.height) {
+            Ok(position) => window.window().set_position(position),
+            Err(error) => eprintln!("Could not position desktop window: {error}"),
+        }
+    }
+    slint::run_event_loop()?;
+    window.hide()?;
 
     Ok(())
 }

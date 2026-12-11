@@ -6,11 +6,11 @@ The next target is a usable Linux Mint/X11 desktop assistant built using **Slint
 
 ## Current state
 
-The source has a CLI, long-running daemon, JSON-over-Unix-socket IPC, bounded worker threads, structured logging, and blocking local chat-completion requests. The five most recent successful exchanges are kept in process memory, and prompt assembly enforces a conservative configured budget while preserving the latest request. Restarting the daemon loses that history. A `config.env` reader and agent-home path derivation exist. Persistent recall, topic routing, hotkey, Slint popup, voice and desktop actions are not implemented. Slint is **selected in planning**, but GUI code and dependencies have not been added. The mock HTTP provider test still needs verification; a live model and desktop acceptance run are separate from source inspection.
+The source has a CLI, long-running daemon, JSON-over-Unix-socket IPC, bounded worker threads, structured logging, blocking local chat-completion requests, and a Slint desktop window with Ask, reply display, drag header, Pin and one-time bottom-left X11 placement. The five most recent successful exchanges are kept in process memory, and prompt assembly enforces a conservative configured budget while preserving the latest request. Restarting the daemon loses that history. A `config.env` reader and agent-home path derivation exist. Persistent recall, topic routing, hotkey, Sticky, voice and desktop actions are not implemented. The mock HTTP provider test still needs verification; a live model response and full desktop acceptance are separate from source checks.
 
 ## Desktop GUI decision
 
-[Slint](https://slint.dev/) is the locked UI toolkit for the desktop client; the earlier Zenity prototype is dropped. First learner exercise: create `src/desktop/mod.rs`, `ui/assistant.slint`, `build.rs`, and add compatible Slint dependencies. The GUI remains a client of the existing IPC/daemon. Pin (always-on-top) and Sticky (all X11 workspaces) are independent; Sticky requires a small Cinnamon/X11 adapter and live verification. See the [roadmap](docs/ROADMAP.md), [course](docs/COURSE.md), and [architecture](docs/ARCHITECTURE.md).
+[Slint](https://slint.dev/) is the locked UI toolkit for the desktop client. The GUI remains a client of the existing IPC/daemon. X11 positioning uses a small `x11rb` adapter and places the window flush with the bottom-left usable corner on launch. Pin (always-on-top) is implemented; Sticky (all X11 workspaces) remains a separate learner exercise. See the [roadmap](docs/ROADMAP.md), [course](docs/COURSE.md), and [architecture](docs/ARCHITECTURE.md).
 
 ## Locked agent home
 

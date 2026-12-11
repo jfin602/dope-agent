@@ -12,9 +12,9 @@ Build one local-first assistant for Linux Mint/X11. A configurable global shortc
 
 | Status for the first slice | Requirements |
 | --- | --- |
-| Implemented in source | Ask CLI, daemon IPC, local HTTP provider path, five-exchange working history, bounded prompt assembly |
+| Implemented in source | Ask CLI, daemon IPC, local HTTP provider path, five-exchange working history, bounded prompt assembly, Slint desktop Ask/reply, borderless drag header, Pin, one-time bottom-left X11 placement |
 | Partial or unverified | Config loading exists without file creation/permission hardening; mock HTTP provider test needs verification; live local-model response has not been checked here |
-| To build for MVP 1 | Slint client, frameless movable popup, corner placement, independent Pin and Sticky toggles, in-window input/reply/busy/error states, Cinnamon shortcut, predictable dismiss/reopen behavior |
+| To build for MVP 1 | Sticky toggle, Cinnamon shortcut, predictable dismiss/reopen behavior, and refined busy/error states; live desktop and model acceptance remain open |
 | Deferred from MVP 1 | SQLite, action execution, voice, topic routing, summaries, embeddings, environment observation and speculative GUI frameworks |
 
 ## MVP milestones
@@ -30,8 +30,8 @@ Voice, speech synthesis, topic routing, summaries, semantic facts, embeddings, p
 
 ## MVP 1 implementation decisions — Slint is locked
 
-- **Toolkit:** Slint, not Zenity. Planned first-lesson structure: `src/desktop/mod.rs` (Rust client/window behavior), `ui/assistant.slint` (presentation), `build.rs` (Slint compile step), and matched `slint` and `slint-build` dependencies in `Cargo.toml`. Nothing is added until MVP 1.1, which the learner implements. Keep the existing CLI, daemon and IPC.
-- **Single custom popup:** small frameless window, text entry and response in the same UI, no chat selector. Slint `no-frame` removes the system frame and `WindowMoveArea` provides a draggable custom header. Default launch is near a corner of the active monitor's usable area where supported; later remember window position and size.
+- **Toolkit:** Slint, not Zenity. The desktop client is in `src/desktop/mod.rs`, presentation in `ui/assistant.slint`, and Slint compile step in `build.rs`. Keep the existing CLI, daemon and IPC.
+- **Single custom popup:** small frameless window, text entry and response in the same UI, no chat selector. Slint `no-frame` removes the system frame and `WindowMoveArea` provides a draggable custom header. On X11, default launch is flush with the bottom-left corner of the pointer monitor's usable area; later remember window position and size.
 - **Independent Pin and Sticky:** Pin = `always-on-top` above other windows; Sticky = visible on every virtual workspace. Pin uses Slint's window property with window-manager support. Sticky requires a small **X11/Cinnamon-specific adapter**; Slint has no cross-platform sticky property. The two toggles must work independently and default to off. Neither means persistent memory or a separate chat.
 - **Target platform:** Mint/Cinnamon/X11 first. Rust's Slint `Window::set_position()` supports programmatic placement where the platform allows; do not promise the same behavior on Wayland. Verify drag, Pin, and Sticky behavior on the actual X11 desktop rather than assuming X11 window-manager hints always work.
 - **IPC:** reuse `src/ipc.rs::request`, `Request::Ask` and `Response`. The daemon alone owns conversation context; hiding or closing the popup must not clear it. No protocol redesign for the first desktop slice.

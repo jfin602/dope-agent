@@ -25,18 +25,18 @@ The IPC frame cap is 4096 bytes in both directions. Model HTTP timeout is 120 se
 ```text
 Cinnamon shortcut
         |
-Rust desktop client (planned src/desktop/mod.rs)
+Rust desktop client (src/desktop/mod.rs)
         |
-Slint UI (planned ui/assistant.slint) ---- X11/Cinnamon adapter (planned)
- input / busy / reply / error               | workspace Sticky
- frameless / drag / Pin                     | window placement as needed
+Slint UI (ui/assistant.slint) ---- X11 positioning (src/desktop/x11_position.rs)
+ input / reply / error                       | one-time window placement
+ frameless / drag / Pin
         |
 existing ipc::request(Request::Ask)
         |
 existing daemon ---- bounded context ---- local model provider
 ```
 
-Slint is the chosen desktop GUI toolkit, **not** a disposable dialog or webview. Slint owns rendering and the event loop; Rust owns callbacks, client lifecycle, existing IPC and narrow native window behavior. Planned additions `src/desktop/mod.rs`, `ui/assistant.slint`, `build.rs` and matching `slint`/`slint-build` dependencies are **not yet implemented**. The existing CLI and daemon stay intact.
+Slint owns rendering and the event loop; Rust owns callbacks, client lifecycle, IPC and narrow native window behavior. The desktop client, Slint markup and build integration are implemented. The existing CLI and daemon stay intact.
 
 The GUI hosts input and model responses in the same window; no mandatory chat selector. Hiding it does not reset daemon memory. Call blocking `ipc::request` on a worker instead of the Slint event-loop thread.
 
@@ -46,12 +46,14 @@ The GUI hosts input and model responses in the same window; no mandatory chat se
 | --- | --- | --- |
 | Borderless custom popup | Slint `Window` with `no-frame` | No system title bar |
 | Drag by header | Slint `WindowMoveArea` | Text field and buttons remain interactive |
-| Corner placement | Slint Rust `Window::set_position()` plus screen/work-area calculation | X11-first; platform must allow positioning |
+| Corner placement | Slint `Window::set_position()` plus X11 RandR monitors and EWMH work area | Once at launch, flush with the bottom-left usable corner; X11-first |
 | Pin / unpin | Slint `always-on-top` | Above other windows, not necessarily every workspace |
 | Sticky / unsticky | Thin X11/Cinnamon window-manager adapter | On all virtual workspaces, not necessarily on top |
 | Dismiss / reopen | Cinnamon shortcut + single-instance client behavior | No daemon context reset |
 
 Pin and Sticky are **independent** and both off by default. Never claim all-workspaces Sticky is a portable Slint property or promise programmatic positioning under Wayland. Verify on Cinnamon/X11 and isolate platform code from inference.
+
+Positioning uses `x11rb` because Slint 1.19 exposes physical window size and placement but not monitor geometry or Cinnamon's usable area. The pointer monitor is preferred, then the primary monitor. The current desktop's `_NET_WORKAREA` is intersected with that monitor; if absent, the full monitor is used. EWMH work areas span the whole desktop, so panel reservations on one monitor may also inset another. If geometry is unavailable or the window cannot fit, the error is logged and Cinnamon chooses placement. This feature was checked on one 1920×1200 X11 monitor at (0, 860); drag, Pin, live model response and multi-monitor behavior remain unverified.
 
 Docs: [Slint Window](https://docs.slint.dev/latest/docs/slint/reference/window/window/), [WindowMoveArea](https://docs.slint.dev/latest/docs/slint/reference/window/windowmovearea/), [Rust positioning](https://docs.slint.dev/latest/docs/rust/slint/struct.Window), [Slint Rust integration](https://docs.slint.dev/latest/docs/rust/slint/).
 
