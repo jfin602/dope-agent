@@ -2,15 +2,15 @@
 
 A local-first, general-purpose Linux computer assistant written in Rust, and a hands-on course in building it yourself.
 
-The next target is a usable Linux Mint/X11 desktop assistant built using **Slint + Rust**: summon a custom frameless popup with a configurable shortcut, type a request, see the model response in the same window, then dismiss/reopen without resetting the daemon's working context. The window will be draggable, corner-positioned, and offer independent always-on-top Pin and all-workspaces Sticky controls. Safe native actions, basic restart-safe memory, and later refinements follow. Voice and advanced context management are deferred. There is no mandatory chat selection.
+The first target is a Linux Mint/Cinnamon/X11 desktop assistant built with **Slint + Rust**. It has a frameless popup, text requests and replies, a drag header, bottom-left placement, independent Pin and Sticky controls, and a single-instance activation socket for a Cinnamon shortcut. Safe native actions and restart-safe memory follow in later MVPs. Voice and advanced context management are deferred. There is no mandatory chat selection.
 
 ## Current state
 
-The source has a CLI, long-running daemon, JSON-over-Unix-socket IPC, bounded worker threads, structured logging, blocking local chat-completion requests, and a Slint desktop window with Ask, reply display, drag header, Pin and one-time bottom-left X11 placement. The five most recent successful exchanges are kept in process memory, and prompt assembly enforces a conservative configured budget while preserving the latest request. Restarting the daemon loses that history. A `config.env` reader and agent-home path derivation exist. Persistent recall, topic routing, hotkey, Sticky, voice and desktop actions are not implemented. The mock HTTP provider test still needs verification; a live model response and full desktop acceptance are separate from source checks.
+The source has a CLI, long-running daemon, JSON-over-Unix-socket IPC, bounded worker threads, structured logging, blocking local chat-completion requests, and a Slint desktop client. The desktop has Ask/reply/error states, a drag header, Pin, X11 Sticky, one-time bottom-left placement, and close-to-hide with single-instance activation. The user's installed executable, Cinnamon shortcut, and crash recovery were confirmed before this pass; this source build has not replaced that installation. The five most recent successful exchanges remain in daemon memory, and restarting the daemon loses them. Persistent recall, topic routing, voice and native actions are not implemented. Source tests pass; live model acceptance and a complete installed-desktop run remain separate checks.
 
 ## Desktop GUI decision
 
-[Slint](https://slint.dev/) is the locked UI toolkit for the desktop client. The GUI remains a client of the existing IPC/daemon. X11 positioning uses a small `x11rb` adapter and places the window flush with the bottom-left usable corner on launch. Pin (always-on-top) is implemented; Sticky (all X11 workspaces) remains a separate learner exercise. See the [roadmap](docs/ROADMAP.md), [course](docs/COURSE.md), and [architecture](docs/ARCHITECTURE.md).
+[Slint](https://slint.dev/) is the locked UI toolkit. The GUI remains a client of the existing IPC/daemon. X11 positioning and Sticky use small `x11rb` adapters. Sticky is available only when the Slint backend exposes an X11 window handle. Pin and Sticky default off and work independently. See the [roadmap](docs/ROADMAP.md), [course](docs/COURSE.md), and [architecture](docs/ARCHITECTURE.md).
 
 ## Locked agent home
 
@@ -36,7 +36,7 @@ cargo run -- ask "Hello"
 
 The CLI also supports `help` and `version`. Stop a foreground daemon with Ctrl-C. Service management remains available through the existing Makefile targets when a user service is installed.
 
-If you have already installed your own `dope-agent.service`, `make status` inspects it and `make logs` follows its journal. `make deploy` builds and restarts that user service, so use it only when you intend to replace a running instance. The service unit is not shipped in this repository.
+`make install` builds and copies the executable to `~/.local/bin/dope-agent`; `make deploy` also restarts the user daemon service. Neither target changes Cinnamon shortcuts or service configuration. The service unit is not shipped here. Installing a new executable does not replace an already-running desktop process: close that process and summon the assistant again to use the new desktop build. Use `make status` and `make logs` to inspect an existing service.
 
 ```sh
 make verify
