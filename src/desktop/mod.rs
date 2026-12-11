@@ -75,7 +75,7 @@ pub(crate) fn run() -> Result<(), slint::PlatformError> {
             Err(error) => eprintln!("Could not position desktop window: {error}"),
         }
     }
-    slint::run_event_loop()?;
+    slint::run_event_loop_until_quit()?;
     window.hide()?;
 
     Ok(())
