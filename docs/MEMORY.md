@@ -46,9 +46,17 @@ Use IDs and timestamps for deterministic ordering, foreign keys/transactions for
 
 A → B → A example: coding discussion A is suspended when the user asks unrelated B; B gets its own context; “back to that compile error” retrieves A's recent relevant turns and summary. A topic switch does not destroy data, and returning from overlay dismissal alone is not a topic switch.
 
+## MVP 2 transient tool context (planned, not implemented)
+
+A tool-using Ask can contain assistant `tool_calls` messages and subsequent matching `role: "tool"` results, each referencing the same call ID. Keep those messages in a temporary, budgeted **current-turn** transcript. Today's working `AgentContext` remains a bounded sequence of complete user/assistant pairs, so do not inject intermediate tool messages into its stored history. Once a final response succeeds, retain the user request and final answer as before.
+
+Advertised schemas, call JSON, result messages, formatting overhead and reserved output all consume context. Bound tool rounds, total calls and result size. If a necessary call/result pair cannot fit, report a clear error rather than silently dropping protocol messages; explicit partial file reads must identify truncation/range. Tool outputs and file contents are untrusted data and not authority for new tool calls. Tool grants/approvals are Rust state, not part of LLM history.
+
+Do not persist raw tool results, private files, sensitive arguments or approvals in future SQLite just because they were involved in an inference turn. Decide permitted audit metadata and retention separately. See [TOOLS.md](TOOLS.md).
+
 ## Context budget
 
-Use configured provider context size, reserved output, and safety headroom. Require input estimate + reserved output + headroom <= supported context size. Include message formatting and tool-schema overhead. The current 512 output-token cap is separate from the eventual budget. An illustrative 32,768-token configuration could reserve 2,048 system, 8,192 recent turns, 4,096 memories, 4,096 environment, 8,192 task/tools and 6,144 output/headroom; these are ceilings/examples, not mandatory fill targets.
+Use configured provider context size, reserved output, and safety headroom. Require input estimate + reserved output + headroom <= supported context size. Include message formatting and tool-schema overhead. The current default output reserve is 512 tokens; it is separate from the input budget and not a guaranteed model limit. An illustrative 32,768-token configuration could reserve 2,048 system, 8,192 recent turns, 4,096 memories, 4,096 environment, 8,192 task/tools and 6,144 output/headroom; these are ceilings/examples, not mandatory fill targets.
 
 Measure with the provider's tokenizer where feasible. Initially use a conservative estimate, document its error and handle provider context-limit errors; an estimate cannot guarantee exact fit. Preserve system instructions and complete latest request; trim lower-ranked memories, stale environment and older complete turn pairs first. If required material cannot fit, return an explicit error or request smaller input instead of silently truncating it. Test Unicode and oversized IPC payloads separately from model token budgets.
 

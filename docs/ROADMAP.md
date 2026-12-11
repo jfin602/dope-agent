@@ -23,11 +23,11 @@ Build one local-first assistant for Linux Mint/X11. A configurable global shortc
 | Milestone | Build | Acceptance |
 | --- | --- | --- |
 | **MVP 1 — interactive desktop assistant** | Slint frameless popup, corner placement and drag handle, independent always-on-top Pin and workspace-sticky toggles (X11/Cinnamon-specific for Sticky), Cinnamon shortcut, text entry, daemon IPC, in-window reply, dismiss/reopen, busy/error states | Summon, ask, see a response in the Slint window, dismiss/reopen retaining daemon context; verify corner/drag and independent Pin/Sticky behavior on Mint/Cinnamon/X11 |
-| **MVP 2 — useful native actions** | Typed proposals for read-only system information, an approved website, and an approved desktop application; deterministic Rust validation and explicit confirmation for external launches or state changes | Propose, authorize when required, execute, and report a result; denial and malformed proposals cause no side effect |
+| **MVP 2 — Rust-native Pi-style tool agent** | Structured tool calls/results, a bounded model → tool → model loop, a real authorized `read` tool, then `inspect`, `open` and `write` under Rust policy | Given an explicitly authorized project README, the model requests `read`; Rust returns actual bounded file contents; the model answers accurately. Unauthorized calls fail closed and approved actions report observed results. |
 | **MVP 3 — basic persistent memory** | SQLite `~/.config/dope-agent/memory.db`, successful-exchange transactions, recent-history restore, existing prompt budget, inspect and delete controls | A synthetic fact from a successful exchange is available after daemon restart, while the model prompt remains bounded |
 | **MVP 4 — refine the experience** | Better popup usability, clear loading/error/cancellation states, policy-bound multi-step actions, permission-controlled active-app context, and measured responsiveness | Everyday Mint/X11 tasks remain usable; cancellation and failures are clear and resource use stays bounded |
 
-Voice, speech synthesis, topic routing, summaries, semantic facts, embeddings, passive observation, other desktops, and release packaging follow measured need after these milestones. No model-generated shell execution is allowed at any stage. Model output can propose an action but cannot authorize it; Rust validates and executes a small typed set.
+Voice, speech synthesis, topic routing, summaries, semantic facts, embeddings, passive observation, other desktops, and release packaging follow measured need after these milestones. No unrestricted model-generated shell execution in the default assistant. A future separately enabled coding mode is an open decision, not an MVP 2 commitment. Model output may propose tools, but Rust checks scopes/permissions and approves side effects. [TOOLS.md](TOOLS.md) is authoritative.
 
 ## MVP 1 implementation decisions — Slint is locked
 
@@ -38,11 +38,23 @@ Voice, speech synthesis, topic routing, summaries, semantic facts, embeddings, p
 - **IPC:** reuse `src/ipc.rs::request`, `Request::Ask` and `Response`. The daemon alone owns conversation context; hiding or closing the popup must not clear it. No protocol redesign for the first desktop slice.
 - **Activation:** an existing Cinnamon custom shortcut runs `dope-agent desktop`; a second invocation toggles the existing process through its activation socket. Installing a new executable does not replace that running desktop process.
 - **Responsiveness:** block-free Slint UI event loop. Run the existing synchronous IPC Ask on a worker thread, then deliver the result through a UI-safe mechanism; surface busy/connection/provider/oversize errors. Ask can wait up to 150 seconds.
-- **Build order:** MVP 1 source features are present. Finish the remaining live and installed-desktop acceptance checks, then start the learner's MVP 2.1 typed, read-only native action exercise. MVP 1 manual acceptance does not block learning MVP 2.1.
+- **Build order:** MVP 1 source features are present. Finish the remaining live and installed-desktop acceptance separately. Start manual MVP 2.1 with **structured provider tool-call parsing**, not a standalone CPU/system-information action. MVP 1 acceptance does not block MVP 2 learning.
 
 Reference docs: [Window properties](https://docs.slint.dev/latest/docs/slint/reference/window/window/), [WindowMoveArea](https://docs.slint.dev/latest/docs/slint/reference/window/windowmovearea/), [Rust window positioning](https://docs.slint.dev/latest/docs/rust/slint/struct.Window).
 
 The CLI-to-provider path exists but needs a live acceptance check. Existing IPC frames are capped at 4096 bytes and inference holds the conversation mutex during HTTP; fix either only if it blocks ordinary MVP usage.
+
+## MVP 2 — small Rust-native tool loop (planned)
+
+- **Model-facing tools:** planned `read`, `inspect`, `open` and `write`. Expose only relevant enabled tool schemas and keep their parameters concise. Internal Rust helpers need not be separate model tools. Begin with the real `read` feature.
+- **Protocol:** OpenAI-compatible `tools` definitions, assistant `tool_calls` with IDs and JSON argument strings, and matching `role: "tool"` responses. Never scrape command syntax from free-form assistant text.
+- **Cycle:** within an Ask, build budgeted context, request a model response, validate calls and grants, run permitted operations sequentially, append compact matched results *to the current turn*, and repeat until a final text response or explicit limit/error. Keep historical working context as bounded user/final-answer pairs.
+- **Limits:** proposed first defaults are four tool rounds and eight calls per request, plus bounded tool output and budget accounting for schema bytes, calls, results and reserved output. These are design values, not implemented config. No silent truncation of required call/result messages.
+- **Permissions:** a model-proposed file path does not grant read permission. First `read` requires an explicit file selection/grant. `open` and `write` require explicit, scoped user confirmation; approval cannot come from the model itself. No arbitrary shell tool.
+- **Course order:** 2.1 parse structured provider responses; 2.2 real authorized `read`; 2.3 bounded read-enabled loop; 2.4 `inspect`; 2.5 `open` and `write` with approval; 2.6 multi-tool qualification.
+- **Ownership:** keep `Request::Ask`, Slint, daemon and config intact. Address the history mutex held during HTTP before long-running tool rounds or approval waits; use a minimal turn-ownership mechanism, not an async framework.
+
+See [TOOLS.md](TOOLS.md) for the canonical model/tool contract and [COURSE.md](COURSE.md) for hands-on lessons.
 
 ## Locked local filesystem decision
 

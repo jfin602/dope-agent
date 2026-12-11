@@ -2,15 +2,19 @@
 
 A local-first, general-purpose Linux computer assistant written in Rust, and a hands-on course in building it yourself.
 
-The first target is a Linux Mint/Cinnamon/X11 desktop assistant built with **Slint + Rust**. It has a frameless popup, text requests and replies, a drag header, bottom-left placement, independent Pin and Sticky controls, and a single-instance activation socket for a Cinnamon shortcut. Safe native actions and restart-safe memory follow in later MVPs. Voice and advanced context management are deferred. There is no mandatory chat selection.
+The first target is a Linux Mint/Cinnamon/X11 desktop assistant built with **Slint + Rust**. It has a frameless popup, text requests and replies, a drag header, bottom-left placement, independent Pin and Sticky controls, and a single-instance activation socket for a Cinnamon shortcut. A small Rust-native Pi-style tool loop and restart-safe memory follow in later MVPs. Voice and advanced context management are deferred. There is no mandatory chat selection.
 
 ## Current state
 
-The source has a CLI, long-running daemon, JSON-over-Unix-socket IPC, bounded worker threads, structured logging, blocking local chat-completion requests, and a Slint desktop client. The desktop has Ask/reply/error states, a drag header, Pin, X11 Sticky, one-time bottom-left placement, and close-to-hide with single-instance activation. The user's installed executable, Cinnamon shortcut, and crash recovery were confirmed before this pass; this source build has not replaced that installation. The five most recent successful exchanges remain in daemon memory, and restarting the daemon loses them. Persistent recall, topic routing, voice and native actions are not implemented. Source tests pass; live model acceptance and a complete installed-desktop run remain separate checks.
+The source has a CLI, long-running daemon, JSON-over-Unix-socket IPC, bounded worker threads, structured logging, blocking local chat-completion requests, and a Slint desktop client. The desktop has Ask/reply/error states, a drag header, Pin, X11 Sticky, one-time bottom-left placement, and close-to-hide with single-instance activation. The user's installed executable, Cinnamon shortcut, and crash recovery were confirmed before this pass; this source build has not replaced that installation. The five most recent successful exchanges remain in daemon memory, and restarting the daemon loses them. Persistent recall, topic routing, voice, structured model tool calls, agent-loop execution and native actions are not implemented. Source tests pass; live model acceptance and a complete installed-desktop run remain separate checks.
 
 ## Desktop GUI decision
 
 [Slint](https://slint.dev/) is the locked UI toolkit. The GUI remains a client of the existing IPC/daemon. X11 positioning and Sticky use small `x11rb` adapters. Sticky is available only when the Slint backend exposes an X11 window handle. Pin and Sticky default off and work independently. See the [roadmap](docs/ROADMAP.md), [course](docs/COURSE.md), and [architecture](docs/ARCHITECTURE.md).
+
+## Planned MVP 2 — Rust-native tool agent
+
+Dope Agent will adopt Pi's *small, composable tool* idea, not Pi's TypeScript runtime. Proposed model-facing tools are `read` (user-authorized files), `inspect` (permitted Linux/desktop state), `open` (approved URLs/apps) and `write` (approved notes/files). The model sends structured OpenAI-compatible tool calls; Rust validates permissions, executes allowed calls and returns bounded results. No unrestricted shell execution. This functionality is **planned, not implemented**. [TOOLS.md](docs/TOOLS.md) defines the contract; [COURSE.md](docs/COURSE.md) starts with the response protocol.
 
 ## Locked agent home
 
@@ -50,6 +54,7 @@ This formats source, checks and lints all targets, and runs tests. Use `cargo fm
 - [System architecture](docs/ARCHITECTURE.md): current code and proposed component boundaries.
 - [Filesystem and configuration contract](docs/CONFIG.md): locked single agent-home layout, env-file design and implementation milestones.
 - [Memory and context](docs/MEMORY.md): basic transcript persistence versus later memory features.
+- [Tool contracts and agent loop](docs/TOOLS.md): planned Rust-native tool protocol, authorization, limits and implementation stages.
 - [Rust course](docs/COURSE.md): feature-first exercises, historical checkpoint and post-MVP backlog.
 - [Instructor contract](AGENTS.md): how AI assistance supports the learner without doing the exercises for them.
 

@@ -63,7 +63,29 @@ A reachable daemon and local model are required for live Ask. Keep existing CLI 
 
 ## Subsequent MVP boundaries
 
-**MVP 2 actions:** introduce a narrow typed proposal and Rust policy for read-only system information, an approved website, and an approved application. Require explicit confirmation for external launches or state changes. A model suggestion and an IPC request are untrusted data, never authorization. No arbitrary model-generated shell execution.
+**MVP 2 — Rust-native Pi-style agent loop (planned, not implemented):** use a small composable tool surface, not Pi's runtime. Model-facing tools (`read`, `inspect`, `open`, `write`), internal Rust helpers, and IPC messages are distinct interfaces; no IPC variant per tool. Keep `Request::Ask` as the normal entry point.
+
+```text
+Slint / CLI  -- Request::Ask -->  daemon
+                                     |
+                             budgeted model request
+                                     |
+                        final text OR tool_calls (IDs)
+                                     |
+                         Rust validates name/args/grant
+                                     |
+                        sequential permitted tool call
+                                     |
+                        bounded role=tool result + ID
+                                     |
+                              model continues
+```
+
+**Wire contract:** OpenAI-compatible `tools` schema, assistant `tool_calls` array (call ID, name and raw argument JSON), and matching `role: "tool"` result messages. No instruction parsing from ordinary assistant prose. Keep a temporary per-turn tool transcript, account for schema/calls/results in the context budget, then append only the user request and final answer to today's five-exchange `AgentContext` history. Do not inject intermediate calls/results into `AgentContext::messages` because it assumes complete user/assistant pairs. Start with sequential execution, at most four tool rounds/eight calls (planned bounds), and capped outputs. Unsupported tools, malformed requests or authorization failures must fail closed and be explicit.
+
+**Source evolution:** `src/inference/provider.rs` currently returns only optional text; add structured tool-call decoding first (lesson 2.1). Then implement an authorized `read` handler (2.2); add tool schemas and a bounded loop in `request.rs`/`inference/mod.rs` (2.3), without replacing the daemon. `inspect`, approved `open` and `write` follow later. The current `inference::ask` holds `Mutex<AgentContext>` across HTTP; implement minimal turn ownership without holding the history mutex across multiple network rounds or user approval waits before expanding the loop. No speculative async coordinator.
+
+**Policy:** read grants must come from explicit user selection or narrowly scoped authorization, not a model-proposed path; tool/file text is untrusted. `open`/`write` require scoped user confirmation with expiration/replay protection; model output never approves an action. Unrestricted shell is not part of the default tool set. The concrete contracts are in [TOOLS.md](TOOLS.md).
 
 **MVP 3 persistence:** add SQLite at `~/.config/dope-agent/memory.db`, atomically save successful exchanges, load recent authorized history on startup, and expose inspect/delete controls. Keep bounded model context distinct from stored records. See [MEMORY.md](MEMORY.md) and [CONFIG.md](CONFIG.md).
 
