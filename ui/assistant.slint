@@ -6,19 +6,21 @@ export component AssistantWindow inherits Window {
     height: 340px;
     no-frame: true;
     background: #171a20;
+    always-on-top: root.pinned;
 
     callback submit(string);
     callback close-window();
+    private property <bool> pinned: false;
     in-out property <string> reply: "";
     in-out property <string> user-message: "";
 
     changed reply => { response-scroll.content-y = 0px; }
 
-    // The drag area stops before the close button so the control stays clickable.
+    // The drag area stops before the header controls so they stay clickable.
     WindowMoveArea {
         x: 0px;
         y: 0px;
-        width: root.width - 52px;
+        width: root.width - 92px;
         height: 52px;
 
         Rectangle {
@@ -53,6 +55,30 @@ export component AssistantWindow inherits Window {
             text: "Local assistant";
             color: #929eaf;
             font-size: 11px;
+        }
+    }
+
+    Rectangle {
+        x: root.width - 84px;
+        y: 10px;
+        width: 32px;
+        height: 32px;
+        border-radius: 7px;
+        background: root.pinned ? (pin-touch.has-hover ? #8ea3e9 : #7189d8) : (pin-touch.has-hover ? #363d49 : #232833);
+        accessible-role: button;
+        accessible-label: root.pinned ? "Unpin window" : "Pin window";
+        accessible-action-default => { root.pinned = !root.pinned; }
+
+        Text {
+            text: "📌";
+            color: root.pinned ? #f2f4f8 : #929eaf;
+            font-size: 16px;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+
+        pin-touch := TouchArea {
+            clicked => { root.pinned = !root.pinned; }
         }
     }
 
