@@ -1,14 +1,52 @@
 use slint::ComponentHandle;
+
 use std::env;
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Duration;
 
+// The activation command sent by subsequent desktop invocations.
+const TOGGLE: &[u8; 7] = b"toggle\n";
+
 pub(super) enum Startup {
-    FirstInstance,
+    FirstInstance(ActivationGuard),
     AlreadyRunning,
+}
+
+// Owns the desktop lock and removes our socket on normal shutdown.
+pub(super) struct ActivationGuard {
+    _lock: File,
+    socket_path: PathBuf,
+    socket_id: (u64, u64),
+}
+
+impl Drop for ActivationGuard {
+    fn drop(&mut self) {
+        match fs::symlink_metadata(&self.socket_path) {
+            Ok(metadata)
+                if metadata.file_type().is_socket()
+                    && (metadata.dev(), metadata.ino()) == self.socket_id =>
+            {
+                if let Err(error) = fs::remove_file(&self.socket_path) {
+                    eprintln!("Could not remove desktop socket: {error}");
+                }
+            }
+
+            Ok(_) => {
+                // Another file replaced our socket. Do not remove it.
+            }
+
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+
+            Err(error) => {
+                eprintln!("Could not inspect desktop socket: {error}");
+            }
+        }
+    }
 }
 
 fn socket_path() -> io::Result<PathBuf> {
@@ -18,43 +56,109 @@ fn socket_path() -> io::Result<PathBuf> {
     Ok(PathBuf::from(runtime).join("dope-agent-desktop.sock"))
 }
 
+// Send a toggle request to an already-running desktop process.
+fn send_toggle(path: &Path) -> io::Result<()> {
+    let mut stream = UnixStream::connect(path)?;
+
+    stream.set_write_timeout(Some(Duration::from_secs(1)))?;
+    stream.write_all(TOGGLE)
+}
+
 pub(super) fn start(window: slint::Weak<super::AssistantWindow>) -> io::Result<Startup> {
     let path = socket_path()?;
+    let lock_path = path.with_extension("lock");
 
-    // First, check whether a desktop client is already running.
-    match UnixStream::connect(&path) {
-        Ok(mut stream) => {
-            // Tell the existing process we want to toggle the window.
-            stream.write_all(b"toggle\n")?;
+    // Open the lockfile without truncating or removing it.
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(lock_path)?;
 
-            return Ok(Startup::AlreadyRunning);
+    // Only one process can own this lock at a time.
+    match lock.try_lock().map_err(io::Error::from) {
+        Ok(()) => {
+            // We own the lock and may become the desktop server.
         }
 
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            // No activation socket exists yet.
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+            // Another desktop process owns the lock.
+            // It might still be initializing its socket.
+            for attempt in 0..20 {
+                match send_toggle(&path) {
+                    Ok(()) => return Ok(Startup::AlreadyRunning),
+
+                    Err(error)
+                        if attempt < 19
+                            && matches!(
+                                error.kind(),
+                                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                            ) =>
+                    {
+                        thread::sleep(Duration::from_millis(25));
+                    }
+
+                    Err(error) => return Err(error),
+                }
+            }
+
+            unreachable!("Toggle retry loop always returns");
         }
 
-        Err(error) => {
-            // Don't remove an existing socket blindly.
-            return Err(error);
-        }
+        Err(error) => return Err(error),
     }
 
-    // Become the desktop activation server.
+    // We hold the lock. Check whether a socket was left behind.
+    match fs::symlink_metadata(&path) {
+        Ok(metadata) if metadata.file_type().is_socket() => {
+            // Also accommodate an older running desktop
+            // that does not use our lockfile.
+            match send_toggle(&path) {
+                Ok(()) => return Ok(Startup::AlreadyRunning),
+
+                Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => {
+                    // No listener exists. Remove the stale socket.
+                    fs::remove_file(&path)?;
+                }
+
+                Err(error) => return Err(error),
+            }
+        }
+
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "Desktop socket path contains another file",
+            ));
+        }
+
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+
+        Err(error) => return Err(error),
+    }
+
+    // Start listening for future desktop activations.
     let listener = UnixListener::bind(&path)?;
+    let metadata = fs::metadata(&path)?;
+
+    let guard = ActivationGuard {
+        _lock: lock,
+        socket_path: path,
+        socket_id: (metadata.dev(), metadata.ino()),
+    };
 
     thread::spawn(move || {
         for connection in listener.incoming() {
             match connection {
                 Ok(mut stream) => {
-                    // Prevent malformed clients from blocking indefinitely.
                     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
 
-                    // "toggle\n" is exactly 7 bytes.
                     let mut command = [0_u8; 7];
 
                     match stream.read_exact(&mut command) {
-                        Ok(()) if &command == b"toggle\n" => {
+                        Ok(()) if &command == TOGGLE => {
                             if let Err(error) = window.upgrade_in_event_loop(|ui| {
                                 let result = if ui.window().is_visible() {
                                     ui.window().hide()
@@ -63,15 +167,15 @@ pub(super) fn start(window: slint::Weak<super::AssistantWindow>) -> io::Result<S
                                 };
 
                                 if let Err(error) = result {
-                                    eprintln!("Failed to toggle desktop window: {error}");
+                                    eprintln!("Failed to toggle desktop: {error}");
                                 }
                             }) {
-                                eprintln!("Failed to schedule desktop toggle: {error}");
+                                eprintln!("Could not schedule desktop toggle: {error}");
                             }
                         }
 
                         Ok(()) => {
-                            eprintln!("Unknown desktop command");
+                            eprintln!("Unknown desktop activation command");
                         }
 
                         Err(error) => {
@@ -87,5 +191,5 @@ pub(super) fn start(window: slint::Weak<super::AssistantWindow>) -> io::Result<S
         }
     });
 
-    Ok(Startup::FirstInstance)
+    Ok(Startup::FirstInstance(guard))
 }

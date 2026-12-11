@@ -10,15 +10,16 @@ slint::include_modules!();
 pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
     let window = AssistantWindow::new()?;
 
-    match activation::start(window.as_weak())? {
+    let _activation_guard = match activation::start(window.as_weak())? {
         activation::Startup::AlreadyRunning => {
             return Ok(());
         }
 
-        activation::Startup::FirstInstance => {
+        activation::Startup::FirstInstance(guard) => {
             println!("Starting desktop client");
+            guard
         }
-    }
+    };
 
     let close_window = window.as_weak();
     window.on_close_window(move || {

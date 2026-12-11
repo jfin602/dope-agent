@@ -1,4 +1,4 @@
-.PHONY: verify build deploy run start stop status logs
+.PHONY: verify build install deploy run start stop status logs
 
 verify:
 	cargo fmt --all
@@ -9,8 +9,10 @@ verify:
 build:
 	cargo build
 
-deploy:
-	cargo build
+install:
+	cargo install --path . --root "$(HOME)/.local" --force
+
+deploy: install
 	systemctl --user restart dope-agent
 
 run:
