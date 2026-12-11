@@ -10,7 +10,14 @@ export component AssistantWindow inherits Window {
 
     callback submit(string);
     callback close-window();
-    private property <bool> pinned: false;
+    callback toggle-sticky();
+    callback focus-input();
+    focus-input => { input.focus(); }
+    in-out property <bool> pinned: false;
+    in-out property <bool> sticky: false;
+    in-out property <bool> sticky-available: false;
+    in-out property <bool> sticky-pending: false;
+    in-out property <string> status: "";
     in-out property <string> reply: "";
     in-out property <string> user-message: "";
 
@@ -20,7 +27,7 @@ export component AssistantWindow inherits Window {
     WindowMoveArea {
         x: 0px;
         y: 0px;
-        width: root.width - 92px;
+        width: root.width - 132px;
         height: 52px;
 
         Rectangle {
@@ -59,7 +66,7 @@ export component AssistantWindow inherits Window {
     }
 
     Rectangle {
-        x: root.width - 84px;
+        x: root.width - 124px;
         y: 10px;
         width: 32px;
         height: 32px;
@@ -79,6 +86,31 @@ export component AssistantWindow inherits Window {
 
         pin-touch := TouchArea {
             clicked => { root.pinned = !root.pinned; }
+        }
+    }
+
+    Rectangle {
+        x: root.width - 84px;
+        y: 10px;
+        width: 32px;
+        height: 32px;
+        border-radius: 7px;
+        background: root.sticky ? (sticky-touch.has-hover ? #8ea3e9 : #7189d8) : (sticky-touch.has-hover && root.sticky-available ? #363d49 : #232833);
+        accessible-role: button;
+        accessible-label: !root.sticky-available ? "Sticky unavailable: requires X11" : (root.sticky ? "Disable all workspaces" : "Enable all workspaces");
+        accessible-action-default => { if (root.sticky-available && !root.sticky-pending) { root.toggle-sticky(); } }
+
+        Text {
+            text: "▣";
+            color: root.sticky-available ? #f2f4f8 : #687282;
+            font-size: 17px;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+
+        sticky-touch := TouchArea {
+            enabled: root.sticky-available && !root.sticky-pending;
+            clicked => { root.toggle-sticky(); }
         }
     }
 
@@ -109,7 +141,7 @@ export component AssistantWindow inherits Window {
         x: 14px;
         y: 58px;
         width: root.width - 28px;
-        height: root.height - 130px;
+        height: root.height - 154px;
         background: #232833;
         border-color: #363d49;
         border-width: 1px;
@@ -184,6 +216,18 @@ export component AssistantWindow inherits Window {
                 }
             }
         }
+    }
+
+    Text {
+        x: 18px;
+        y: root.height - 84px;
+        width: root.width - 36px;
+        height: 19px;
+        text: root.status;
+        color: #929eaf;
+        font-size: 11px;
+        vertical-alignment: center;
+        overflow: elide;
     }
 
     Rectangle {

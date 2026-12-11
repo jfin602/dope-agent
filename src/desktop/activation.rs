@@ -119,7 +119,16 @@ pub(super) fn start(window: slint::Weak<super::AssistantWindow>) -> io::Result<S
                 Ok(()) => return Ok(Startup::AlreadyRunning),
 
                 Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => {
-                    // No listener exists. Remove the stale socket.
+                    // Only remove the same stale socket we inspected above.
+                    let current = fs::symlink_metadata(&path)?;
+                    if !current.file_type().is_socket()
+                        || (current.dev(), current.ino()) != (metadata.dev(), metadata.ino())
+                    {
+                        return Err(io::Error::new(
+                            io::ErrorKind::AlreadyExists,
+                            "Desktop socket changed during recovery",
+                        ));
+                    }
                     fs::remove_file(&path)?;
                 }
 
@@ -163,7 +172,42 @@ pub(super) fn start(window: slint::Weak<super::AssistantWindow>) -> io::Result<S
                                 let result = if ui.window().is_visible() {
                                     ui.window().hide()
                                 } else {
-                                    ui.window().show()
+                                    let shown = ui.window().show();
+                                    if shown.is_ok() {
+                                        ui.invoke_focus_input();
+                                        slint::Timer::single_shot(
+                                            Duration::from_millis(100),
+                                            move || {
+                                                if let Ok(window_id) =
+                                                    super::x11_sticky::window_id(ui.window())
+                                                    && let Err(error) =
+                                                        super::x11_sticky::activate(window_id)
+                                                {
+                                                    eprintln!(
+                                                        "Could not focus desktop window: {error}"
+                                                    );
+                                                }
+                                                if ui.get_pinned() {
+                                                    ui.set_pinned(false);
+                                                    let restore_pin = ui.as_weak();
+                                                    slint::Timer::single_shot(
+                                                        Duration::from_millis(50),
+                                                        move || {
+                                                            if let Some(ui) = restore_pin.upgrade()
+                                                            {
+                                                                ui.set_pinned(true);
+                                                            }
+                                                        },
+                                                    );
+                                                }
+                                                if ui.get_sticky() {
+                                                    ui.set_sticky(false);
+                                                    ui.invoke_toggle_sticky();
+                                                }
+                                            },
+                                        );
+                                    }
+                                    shown
                                 };
 
                                 if let Err(error) = result {

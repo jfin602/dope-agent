@@ -4,6 +4,7 @@ use crate::protocol::{Request, Response};
 
 mod activation;
 mod x11_position;
+mod x11_sticky;
 
 slint::include_modules!();
 
@@ -80,6 +81,58 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
     });
 
     window.show()?;
+    window.invoke_focus_input();
+    let setup_window = window.as_weak();
+    slint::Timer::single_shot(std::time::Duration::from_millis(100), move || {
+        let Some(window) = setup_window.upgrade() else {
+            return;
+        };
+        match x11_sticky::window_id(window.window()) {
+            Ok(window_id) => {
+                window.set_sticky_available(true);
+                if let Err(error) = x11_sticky::activate(window_id) {
+                    eprintln!("Could not focus desktop window: {error}");
+                }
+                let sticky_window = window.as_weak();
+                window.on_toggle_sticky(move || {
+                    if let Some(ui) = sticky_window.upgrade() {
+                        if ui.get_sticky_pending() {
+                            return;
+                        }
+                        let window_id = match x11_sticky::window_id(ui.window()) {
+                            Ok(id) => id,
+                            Err(error) => {
+                                ui.set_status(format!("Sticky unavailable: {error}").into());
+                                return;
+                            }
+                        };
+                        let enabled = !ui.get_sticky();
+                        ui.set_sticky_pending(true);
+                        ui.set_status("Changing workspace visibility...".into());
+                        let result_window = sticky_window.clone();
+                        std::thread::spawn(move || {
+                            let result = x11_sticky::set(window_id, enabled);
+                            if let Err(error) = result_window.upgrade_in_event_loop(move |ui| {
+                                ui.set_sticky_pending(false);
+                                match result {
+                                    Ok(()) => {
+                                        ui.set_sticky(enabled);
+                                        ui.set_status("".into());
+                                    }
+                                    Err(error) => {
+                                        ui.set_status(format!("Sticky failed: {error}").into())
+                                    }
+                                }
+                            }) {
+                                eprintln!("Could not update Sticky status: {error}");
+                            }
+                        });
+                    }
+                });
+            }
+            Err(error) => window.set_status(format!("Sticky unavailable: {error}").into()),
+        }
+    });
     if std::env::var_os("WAYLAND_DISPLAY").is_none() {
         let size = window.window().size();
         match x11_position::initial_position(size.width, size.height) {
