@@ -1,6 +1,6 @@
 # System architecture
 
-Status: proposed target architecture, grounded in the 3.3 source baseline. Current behavior and planned design are distinguished below.
+Status: proposed target architecture. Current source behavior and planned design are distinguished below.
 
 ## Source baseline
 
@@ -11,11 +11,13 @@ Status: proposed target architecture, grounded in the 3.3 source baseline. Curre
 | src/ipc.rs | Unix socket in XDG_RUNTIME_DIR, single-instance lock, newline JSON framing, up to eight worker threads, cleanup and tests |
 | src/protocol.rs | Serde request/response enums and round-trip tests |
 | src/commands.rs | CLI response display, help and version output |
-| src/llm.rs | Blocking reqwest HTTP to 127.0.0.1:1234/v1/chat/completions; shared OnceLock/Mutex conversation |
+| src/context/ | In-memory conversation, prompt selection and context budget |
+| src/inference/ | Request JSON, blocking reqwest provider call, response validation and shared OnceLock/Mutex conversation lock |
+| src/config.rs | Agent home paths and daemon-startup model, endpoint and budget configuration |
 | src/logging.rs | tracing and environment-filtered log output |
 | Makefile | Build, verify, deploy and service/journal commands |
 
-The LLM history is a Vec of messages seeded with a system prompt; each request clones it, appends the user message, holds the lock during HTTP inference, and adds the user/assistant pair only after a nonempty successful response. It is lost on process exit. There is no database, context budget, topic routing or async runtime. The existing worker cap is eight, IPC frame cap is 4096 bytes (both directions), model HTTP timeout is 120 seconds, and Ask client read timeout is 150 seconds. These are current limits, not future targets. A blocking inference may serialize other asks or delay shutdown. A large response may fail IPC after the model exchange has already been recorded. No unit file is tracked. These are follow-up lesson items, not edits to implementation here.
+The working history is a Vec of messages seeded with a system prompt. Each request builds a bounded prompt containing the system message, complete latest user message and newest consecutive historical exchanges that fit. Prompt construction does not mutate stored history. Inference holds the shared conversation lock during blocking HTTP, then adds the user/assistant pair only after a nonempty successful response. History is lost on process exit; there is no database, topic routing or async runtime. Configuration is loaded once at daemon startup and shared with IPC workers. The existing worker cap is eight, IPC frame cap is 4096 bytes (both directions), model HTTP timeout is 120 seconds, and Ask client read timeout is 150 seconds. A blocking inference may serialize other asks or delay shutdown. A large response may fail IPC after the model exchange has already been recorded. No unit file is tracked. These are follow-up lesson items, not edits to implementation here.
 
 ## Target boundaries
 
@@ -45,7 +47,7 @@ Keep existing working modules until a lesson needs to split them. A possible eve
 ```text
 src/
   main.rs, agent.rs, commands.rs, ipc.rs, protocol.rs
-  llm.rs (or inference/ for provider adapters)
+  inference/ (request, provider and orchestration)
   memory/    (types, store, retrieval, consolidation)
   context/   (builder, budget, topics)
   actions/   (typed requests, policy, executor)

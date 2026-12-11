@@ -1,26 +1,16 @@
-use serde::Deserialize;
+mod provider;
+mod request;
+
 use std::sync::{Mutex, OnceLock};
-use std::{error::Error, io, time::Duration};
+use std::{error::Error, io};
 
 use crate::config::AgentConfig;
 use crate::context::agent_context::AgentContext;
 
-#[derive(Deserialize)]
-struct Completion {
-    choices: Vec<Choice>,
-}
-
-#[derive(Deserialize)]
-struct Choice {
-    message: Message,
-}
-
-#[derive(Deserialize)]
-struct Message {
-    content: Option<String>,
-}
-
-pub fn ask(config: &AgentConfig, prompt: &str) -> Result<String, Box<dyn Error + Send + Sync>> {
+pub(crate) fn ask(
+    config: &AgentConfig,
+    prompt: &str,
+) -> Result<String, Box<dyn Error + Send + Sync>> {
     // Get access to our shared conversation
     let mut history = conversation()
         .lock()
@@ -28,28 +18,8 @@ pub fn ask(config: &AgentConfig, prompt: &str) -> Result<String, Box<dyn Error +
 
     // Prepare previous messages plus the new prompt
     let messages = history.build_prompt(prompt, &config.budget)?;
-
-    let client = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(120))
-        .build()?;
-
-    let response: Completion = client
-        .post(&config.endpoint)
-        .json(&serde_json::json!({
-            "model": &config.model,
-            "messages": messages,
-            "max_tokens": config.budget.reserved_output,
-            "stream": false
-        }))
-        .send()?
-        .error_for_status()?
-        .json()?;
-
-    let answer = response
-        .choices
-        .into_iter()
-        .next()
-        .and_then(|choice| choice.message.content)
+    let body = request::build(&config.model, &messages, config.budget.reserved_output);
+    let answer = provider::complete(&config.endpoint, &body)?
         .filter(|text| !text.trim().is_empty())
         .ok_or_else(|| {
             io::Error::new(

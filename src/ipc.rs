@@ -227,7 +227,7 @@ fn handle_client(
                 }
             }
 
-            Ok(Request::Ask { prompt }) => match crate::llm::ask(config.as_ref(), &prompt) {
+            Ok(Request::Ask { prompt }) => match crate::inference::ask(config.as_ref(), &prompt) {
                 Ok(text) => Response::Message { text },
 
                 Err(error) => Response::Error {

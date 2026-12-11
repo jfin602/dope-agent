@@ -2,8 +2,8 @@ mod agent;
 mod commands;
 mod config;
 mod context;
+mod inference;
 mod ipc;
-mod llm;
 mod logging;
 mod protocol;
 
