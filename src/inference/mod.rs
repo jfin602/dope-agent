@@ -19,14 +19,20 @@ pub(crate) fn ask(
     // Prepare previous messages plus the new prompt
     let messages = history.build_prompt(prompt, &config.budget)?;
     let body = request::build(&config.model, &messages, config.budget.reserved_output);
-    let answer = provider::complete(&config.endpoint, &body)?
-        .filter(|text| !text.trim().is_empty())
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                "Model returned no assistant text.",
+    let answer = match provider::complete(&config.endpoint, &body)? {
+        provider::ProviderReply::Text(text) => text,
+
+        provider::ProviderReply::ToolCalls(calls) => {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!(
+                    "Model requested {} tool call(s), but tool execution is not implemented yet.",
+                    calls.len()
+                ),
             )
-        })?;
+            .into());
+        }
+    };
 
     // Store the successful exchange in conversation memory
     history.append_exchange(prompt, &answer);

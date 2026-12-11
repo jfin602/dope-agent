@@ -3,21 +3,49 @@ use serde_json::Value;
 use std::time::Duration;
 
 #[derive(Deserialize)]
-struct Completion {
+pub(super) struct Completion {
     choices: Vec<Choice>,
 }
 
 #[derive(Deserialize)]
-struct Choice {
+pub(super) struct Choice {
     message: Message,
 }
 
 #[derive(Deserialize)]
-struct Message {
+pub(super) struct Message {
     content: Option<String>,
+
+    #[serde(default)]
+    tool_calls: Vec<ToolCall>,
 }
 
-pub(super) fn complete(endpoint: &str, body: &Value) -> Result<Option<String>, reqwest::Error> {
+#[derive(Deserialize)]
+pub(super) struct ToolCall {
+    id: String,
+
+    #[serde(rename = "type")]
+    kind: String,
+
+    function: FunctionCall,
+}
+
+#[derive(Deserialize)]
+pub(super) struct FunctionCall {
+    name: String,
+    arguments: String,
+}
+
+#[derive(Deserialize)]
+pub(super) enum ProviderReply {
+    Text(String),
+    ToolCalls(Vec<ToolCall>),
+}
+
+pub(super) fn complete(
+    endpoint: &str,
+    body: &Value,
+) -> Result<ProviderReply, Box<dyn std::error::Error + Send + Sync>> {
     let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(120))
         .build()?;
@@ -29,11 +57,23 @@ pub(super) fn complete(endpoint: &str, body: &Value) -> Result<Option<String>, r
         .error_for_status()?
         .json()?;
 
-    Ok(response
+    let choice = response
         .choices
         .into_iter()
         .next()
-        .and_then(|choice| choice.message.content))
+        .ok_or("Model returned no choices")?;
+
+    let message = choice.message;
+
+    if !message.tool_calls.is_empty() {
+        Ok(ProviderReply::ToolCalls(message.tool_calls))
+    } else {
+        match message.content {
+            Some(text) if !text.trim().is_empty() => Ok(ProviderReply::Text(text)),
+
+            _ => Err("Model returned no text or tool calls".into()),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -42,6 +82,55 @@ mod tests {
     use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::thread;
+
+    #[test]
+    fn parses_model_tool_call() {
+        let json = r#"
+    {
+        "choices": [
+            {
+                "message": {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [
+                        {
+                            "id": "call_001",
+                            "type": "function",
+                            "function": {
+                                "name": "read",
+                                "arguments": "{\"path\":\"README.md\"}"
+                            }
+                        }
+                    ]
+                },
+                "finish_reason": "tool_calls"
+            }
+        ]
+    }
+    "#;
+
+        // Convert the JSON into our Rust structs.
+        let completion: Completion = serde_json::from_str(json).unwrap();
+
+        // Get the first assistant response.
+        let message = &completion.choices[0].message;
+
+        // This response contains no ordinary text.
+        assert_eq!(message.content, None);
+
+        // The model requested exactly one tool.
+        assert_eq!(message.tool_calls.len(), 1);
+
+        // Inspect that tool request.
+        let tool = &message.tool_calls[0];
+
+        assert_eq!(tool.id, "call_001");
+        assert_eq!(tool.kind, "function");
+        assert_eq!(tool.function.name, "read");
+
+        // Arguments are still a JSON-encoded String.
+        assert_eq!(tool.function.arguments, r#"{"path":"README.md"}"#);
+    }
 
     #[test]
     fn receieves_mock_provider_response() {
@@ -104,7 +193,15 @@ mod tests {
         let result = complete(&endpoint, &request_body).unwrap();
 
         // Verify the assistant response was extracted
-        assert_eq!(result.as_deref(), Some("Hello from the mock provider!"));
+        match result {
+            ProviderReply::Text(text) => {
+                assert_eq!(text, "Hello from the mock provider!");
+            }
+
+            ProviderReply::ToolCalls(_) => {
+                panic!("Expected a text response, but received tool calls");
+            }
+        }
         server.join().unwrap();
     }
 }
