@@ -1,32 +1,227 @@
-import { LineEdit, VerticalBox, Button } from "std-widgets.slint";
+import { ScrollView } from "std-widgets.slint";
 
 export component AssistantWindow inherits Window {
-    width: 420px;
-    height: 240px;
+    title: "Dope Agent";
+    width: 460px;
+    height: 340px;
+    no-frame: true;
+    background: #171a20;
+
     callback submit(string);
+    callback close-window();
     in-out property <string> reply: "";
+    in-out property <string> user-message: "";
 
-    VerticalBox {
-        Text {
-            text: "Dope Agent";
-        }
+    changed reply => { response-scroll.content-y = 0px; }
 
-        input := LineEdit {
-            placeholder-text: "Ask anything...";
-        }
+    // The drag area stops before the close button so the control stays clickable.
+    WindowMoveArea {
+        x: 0px;
+        y: 0px;
+        width: root.width - 52px;
+        height: 52px;
 
-        Button {
-            text: "Send";
+        Rectangle {
+            x: 16px;
+            y: 13px;
+            width: 26px;
+            height: 26px;
+            background: #7189d8;
+            border-radius: 7px;
 
-            clicked => {
-                root.submit(input.text);
+            Text {
+                text: "✦";
+                color: #f2f4f8;
+                font-size: 16px;
+                horizontal-alignment: center;
+                vertical-alignment: center;
             }
         }
 
         Text {
-            text: root.reply;
-            wrap: word-wrap;
+            x: 52px;
+            y: 9px;
+            text: "Dope Agent";
+            color: #f2f4f8;
+            font-size: 14px;
+            font-weight: 700;
+        }
+
+        Text {
+            x: 52px;
+            y: 28px;
+            text: "Local assistant";
+            color: #929eaf;
+            font-size: 11px;
         }
     }
 
+    Rectangle {
+        x: root.width - 44px;
+        y: 10px;
+        width: 32px;
+        height: 32px;
+        border-radius: 7px;
+        background: close-touch.has-hover ? #363d49 : #232833;
+        accessible-role: button;
+        accessible-label: "Close Dope Agent";
+
+        Text {
+            text: "×";
+            color: #929eaf;
+            font-size: 20px;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+
+        close-touch := TouchArea {
+            clicked => { root.close-window(); }
+        }
+    }
+
+    Rectangle {
+        x: 14px;
+        y: 58px;
+        width: root.width - 28px;
+        height: root.height - 130px;
+        background: #232833;
+        border-color: #363d49;
+        border-width: 1px;
+        border-radius: 10px;
+        clip: true;
+
+        if root.reply == "" && root.user-message == "": VerticalLayout {
+            padding: 20px;
+            spacing: 7px;
+            alignment: center;
+
+            Text {
+                text: "Ready when you are.";
+                color: #f2f4f8;
+                font-size: 17px;
+                font-weight: 600;
+            }
+
+            Text {
+                text: "Ask a question or get help with your computer.";
+                color: #929eaf;
+                font-size: 12px;
+                wrap: word-wrap;
+            }
+        }
+
+        response-scroll := ScrollView {
+            x: 12px;
+            y: 12px;
+            width: parent.width - 24px;
+            height: parent.height - 24px;
+            visible: root.reply != "" || root.user-message != "";
+
+            VerticalLayout {
+                width: parent.width - 12px;
+                height: self.preferred-height;
+                spacing: 8px;
+
+                if root.user-message != "": Text {
+                    text: "YOU";
+                    color: #929eaf;
+                    font-size: 10px;
+                    font-weight: 700;
+                }
+
+                if root.user-message != "": Text {
+                    text: root.user-message;
+                    color: #f2f4f8;
+                    font-size: 13px;
+                    wrap: word-wrap;
+                    vertical-alignment: top;
+                }
+
+                if root.user-message != "": Rectangle {
+                    height: 1px;
+                    background: #363d49;
+                }
+
+                if root.reply != "": Text {
+                    text: "DOPE AGENT";
+                    color: #929eaf;
+                    font-size: 10px;
+                    font-weight: 700;
+                }
+
+                if root.reply != "": Text {
+                    text: root.reply;
+                    color: #f2f4f8;
+                    font-size: 13px;
+                    wrap: word-wrap;
+                    vertical-alignment: top;
+                }
+            }
+        }
+    }
+
+    Rectangle {
+        x: 14px;
+        y: root.height - 60px;
+        width: root.width - 28px;
+        height: 46px;
+        background: #272c36;
+        border-color: #363d49;
+        border-width: 1px;
+        border-radius: 9px;
+
+        if input.text == "": Text {
+            x: 14px;
+            width: parent.width - 72px;
+            height: parent.height;
+            text: "Ask anything...";
+            color: #929eaf;
+            font-size: 13px;
+            vertical-alignment: center;
+        }
+
+        input := TextInput {
+            x: 14px;
+            width: parent.width - 72px;
+            height: parent.height;
+            color: #f2f4f8;
+            font-size: 13px;
+            single-line: true;
+            vertical-alignment: center;
+            accepted => {
+                if (self.text != "") {
+                    root.submit(self.text);
+                    self.text = "";
+                }
+            }
+        }
+
+        Rectangle {
+            x: parent.width - 42px;
+            y: 7px;
+            width: 32px;
+            height: 32px;
+            border-radius: 7px;
+            background: send-touch.has-hover ? #8ea3e9 : #7189d8;
+            accessible-role: button;
+            accessible-label: "Send message";
+
+            Text {
+                text: "↑";
+                color: #f2f4f8;
+                font-size: 19px;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+
+            send-touch := TouchArea {
+                clicked => {
+                    if (input.text != "") {
+                        root.submit(input.text);
+                        input.text = "";
+                    }
+                }
+            }
+        }
+    }
 }

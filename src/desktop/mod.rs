@@ -7,6 +7,15 @@ slint::include_modules!();
 pub(crate) fn run() -> Result<(), slint::PlatformError> {
     let window = AssistantWindow::new()?;
 
+    let close_window = window.as_weak();
+    window.on_close_window(move || {
+        if let Some(ui) = close_window.upgrade() {
+            if let Err(error) = ui.window().hide() {
+                eprintln!("Could not close desktop window: {error}");
+            }
+        }
+    });
+
     // Weak reference to the GUI window.
     let weak_window = window.as_weak();
 
@@ -20,6 +29,7 @@ pub(crate) fn run() -> Result<(), slint::PlatformError> {
 
         // Show immediate feedback on the GUI thread.
         if let Some(ui) = weak_window.upgrade() {
+            ui.set_user_message(prompt.clone().into());
             ui.set_reply("Thinking...".into());
         }
 
