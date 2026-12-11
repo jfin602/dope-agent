@@ -60,7 +60,9 @@ mod tests {
 
             // Receive the incoming HTTP request
             let mut buffer = [0_u8; 4096];
-            stream.read_exact(&mut buffer).unwrap();
+            let bytes_read = stream.read(&mut buffer).unwrap();
+
+            assert!(bytes_read > 0);
 
             let body = r#"{
                     "choices": [
@@ -94,7 +96,7 @@ mod tests {
 
         let request_body = serde_json::json!({
             "model": "test-model",
-            "message": {},
+            "messages": {},
             "max_tokens": 128,
             "stream": false
         });
@@ -102,8 +104,7 @@ mod tests {
         let result = complete(&endpoint, &request_body).unwrap();
 
         // Verify the assistant response was extracted
-        assert_eq!(result.as_deref(), Some("Hello world!"));
-
+        assert_eq!(result.as_deref(), Some("Hello from the mock provider!"));
         server.join().unwrap();
     }
 }

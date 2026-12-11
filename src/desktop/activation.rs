@@ -11,9 +11,8 @@ pub(super) enum Startup {
 }
 
 fn socket_path() -> io::Result<PathBuf> {
-    let runtime = env::var_os("XDG_RUNTIME_DIR").ok_or_else(|| {
-        io::Error::new(io::ErrorKind::NotFound, "XDG_RUNTIME_DIR is missing");
-    })?;
+    let runtime = env::var_os("XDG_RUNTIME_DIR")
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "XDG_RUNTIME_DIR is missing"))?;
 
     Ok(PathBuf::from(runtime).join("dope-agent-desktop.sock"))
 }

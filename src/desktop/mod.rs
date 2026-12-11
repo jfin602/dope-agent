@@ -2,11 +2,22 @@ use slint::ComponentHandle;
 
 use crate::protocol::{Request, Response};
 
+mod activation;
 mod x11_position;
 
 slint::include_modules!();
 
-pub(crate) fn run() -> Result<(), slint::PlatformError> {
+pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
+    match activation::start()? {
+        activation::Startup::AlreadyRunning => {
+            return Ok(());
+        }
+
+        activation::Startup::FirstInstance => {
+            println!("Starting desktop client");
+        }
+    }
+
     let window = AssistantWindow::new()?;
 
     let close_window = window.as_weak();
