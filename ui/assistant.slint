@@ -18,6 +18,7 @@ export component AssistantWindow inherits Window {
     in-out property <bool> sticky-available: false;
     in-out property <bool> sticky-pending: false;
     in-out property <string> status: "";
+    in-out property <string> inference-state: "idle";
     in-out property <string> reply: "";
     in-out property <string> user-message: "";
 
@@ -223,8 +224,8 @@ export component AssistantWindow inherits Window {
         y: root.height - 84px;
         width: root.width - 36px;
         height: 19px;
-        text: root.status;
-        color: #929eaf;
+        text: root.inference-state == "processing" ? "Thinking..." : root.status;
+        color: root.inference-state == "error" ? #f1a5a5 : #929eaf;
         font-size: 11px;
         vertical-alignment: center;
         overflow: elide;
@@ -259,7 +260,7 @@ export component AssistantWindow inherits Window {
             single-line: true;
             vertical-alignment: center;
             accepted => {
-                if (self.text != "") {
+                if (self.text != "" && root.inference-state != "processing") {
                     root.submit(self.text);
                     self.text = "";
                 }
@@ -272,9 +273,9 @@ export component AssistantWindow inherits Window {
             width: 32px;
             height: 32px;
             border-radius: 7px;
-            background: send-touch.has-hover ? #8ea3e9 : #7189d8;
+            background: root.inference-state == "processing" ? #363d49 : (send-touch.has-hover ? #8ea3e9 : #7189d8);
             accessible-role: button;
-            accessible-label: "Send message";
+            accessible-label: root.inference-state == "processing" ? "Waiting for response" : "Send message";
 
             Text {
                 text: "↑";
@@ -285,6 +286,7 @@ export component AssistantWindow inherits Window {
             }
 
             send-touch := TouchArea {
+                enabled: root.inference-state != "processing";
                 clicked => {
                     if (input.text != "") {
                         root.submit(input.text);
