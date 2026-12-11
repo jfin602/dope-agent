@@ -14,8 +14,8 @@ Build one local-first assistant for Linux Mint/X11. A configurable global shortc
 | --- | --- |
 | Implemented in source | Ask CLI, daemon IPC, local HTTP provider path, five-exchange working history, bounded prompt assembly, Slint desktop Ask/reply/error states, borderless drag header, Pin, X11 Sticky, one-time bottom-left placement, close-to-hide and single-instance activation |
 | Verified by automated checks | Formatting, all-target compile, strict Clippy, and 31 tests passed in the MVP 1 completion pass; the mock provider test now passes |
-| Verified on Cinnamon/X11 in this source build | Corner placement, independent Pin/Sticky X11 states, visible Sticky window on Workspace 2, normal workspace behavior after disabling Sticky, and hide/reopen of the same desktop process with Pin/Sticky restored |
-| Still awaiting acceptance | A live local-model response in this desktop build, slow-request and failure interactions, reliable drag interaction, installed-binary requalification, and the user's actual Cinnamon shortcut with this build |
+| Verified on Cinnamon/X11 in this source build | Corner placement, header drag, independent Pin/Sticky X11 states, visible Sticky window on Workspace 2, normal workspace behavior after disabling Sticky, and hide/reopen of the same desktop process with Pin/Sticky restored |
+| Still awaiting acceptance | A live local-model response in this desktop build, slow-request and failure interactions, installed-binary requalification, and the user's actual Cinnamon shortcut with this build |
 | Deferred from MVP 1 | SQLite, action execution, voice, topic routing, summaries, embeddings, environment observation and speculative GUI frameworks |
 
 ## MVP milestones
