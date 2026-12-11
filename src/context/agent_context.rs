@@ -1,5 +1,8 @@
 use serde::Serialize;
 
+use crate::context::context_budget::ContextBudget;
+use std::io;
+
 const SYSTEM_PROMPT: &str = "You are Dope Agent, a helpful Linux AI assistant.";
 const MAX_RECENT_EXCHANGES: usize = 5;
 
@@ -24,7 +27,57 @@ impl AgentContext {
     }
 
     // Build the complete WorkingContext including the latest prompt
-    pub(crate) fn build_prompt(&self, prompt: &str) -> Vec<ChatMessage> {
+    pub(crate) fn build_prompt(
+        &self,
+        prompt: &str,
+        budget: &ContextBudget,
+    ) -> io::Result<Vec<ChatMessage>> {
+        // Calculate available input capacity
+        let available = budget
+            .available_input()
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+
+        // Calculate the required system message cost
+        let system_tokens = ContextBudget::estimate_message_tokens("system", SYSTEM_PROMPT);
+        // Calculate the latest user message cost
+        let user_tokens = ContextBudget::estimate_message_tokens("user", prompt);
+        // Combine required token estimates
+        let required_tokens = system_tokens.saturating_add(user_tokens);
+
+        // Reject requests that cannot fit
+        if required_tokens > available {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "System prompt and user message exceed context budget",
+            ));
+        }
+
+        let mut remaining = available - required_tokens;
+        let mut selected = Vec::new();
+
+        for exchange in self.messages[1..].chunks_exact(2).rev() {
+            let user_message = &exchange[0];
+            let assistant_message = &exchange[1];
+
+            let user_tokens =
+                ContextBudget::estimate_message_tokens(&user_message.role, &user_message.content);
+            let assitant_tokens = ContextBudget::estimate_message_tokens(
+                &assistant_message.role,
+                &assistant_message.content,
+            );
+
+            let exchange_tokens = user_tokens.saturating_add(assitant_tokens);
+
+            if exchange_tokens > remaining {
+                break;
+            }
+
+            remaining -= exchange_tokens;
+            selected.push(exchange);
+        }
+        selected.reverse();
+
+        // Build the prompt from existing history
         let mut messages = self.messages.clone();
 
         messages.push(ChatMessage {
@@ -32,7 +85,7 @@ impl AgentContext {
             content: prompt.into(),
         });
 
-        messages
+        Ok(messages)
     }
 
     // Save the user prompt and assistant response
@@ -73,7 +126,8 @@ mod tests {
     #[test]
     fn build_prompt_does_not_modify_history() {
         let cv = AgentContext::new();
-        let messages = cv.build_prompt("hello");
+        let budget = ContextBudget::new(8192, 512, 512);
+        let messages = cv.build_prompt("hello", &budget).unwrap();
 
         // at least 1 message
         assert_eq!(cv.messages.len(), 1);

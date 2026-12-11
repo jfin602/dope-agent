@@ -27,7 +27,7 @@ pub fn ask(config: &AgentConfig, prompt: &str) -> Result<String, Box<dyn Error +
         .map_err(|_| io::Error::other("AgentContext lock poisoned"))?;
 
     // Prepare previous messages plus the new prompt
-    let messages = history.build_prompt(prompt);
+    let messages = history.build_prompt(prompt, &config.budget)?;
 
     let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(120))

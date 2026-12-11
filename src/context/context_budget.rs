@@ -25,6 +25,14 @@ impl ContextBudget {
 
         Ok(input_budget)
     }
+
+    pub(crate) fn estimate_message_tokens(role: &str, content: &str) -> usize {
+        const MESSAGE_OVERHEAD: usize = 16;
+
+        role.len()
+            .saturating_add(content.len())
+            .saturating_add(MESSAGE_OVERHEAD)
+    }
 }
 
 #[cfg(test)]
@@ -47,5 +55,10 @@ mod tests {
         let budget = ContextBudget::new(8192, 8000, 500);
         // Should be Err("Invalid reserved_output")
         assert_eq!(budget.available_input(), Err("Invalid safety_headroom"));
+    }
+
+    #[test]
+    fn estimates_message_tokens() {
+        assert_eq!(ContextBudget::estimate_message_tokens("user", "Hello"), 25);
     }
 }
