@@ -1,3 +1,4 @@
+use super::provider::ToolCall;
 use serde_json::{Value, json};
 
 use crate::context::agent_context::ChatMessage;
@@ -40,6 +41,14 @@ pub(super) fn build(
     }
 
     body
+}
+
+pub(super) fn assistant_tool_calls(calls: &[ToolCall]) -> Value {
+    json!({
+        "role": "assistant",
+        "content": null,
+        "tool_calls": calls
+    })
 }
 
 pub(super) fn tool_result(call_id: &str, content: &str) -> Value {
@@ -106,5 +115,27 @@ mod tests {
             enabled["tools"][0]["function"]["parameters"]["required"][0],
             "path"
         );
+    }
+
+    #[test]
+    fn builds_assistant_tool_call_message() {
+        let calls: Vec<ToolCall> = serde_json::from_value(json!([
+            {
+                "id": "call_001",
+                "type": "function",
+                "function": {
+                    "name": "read",
+                    "arguments": "{\"path\":\"README.md\"}"
+                }
+            }
+        ]))
+        .unwrap();
+
+        let message = assistant_tool_calls(&calls);
+
+        assert_eq!(message["role"], "assistant");
+        assert!(message["content"].is_null());
+        assert_eq!(message["tool_calls"][0]["id"], "call_001");
+        assert_eq!(message["tool_calls"][0]["function"]["name"], "read");
     }
 }

@@ -1,4 +1,4 @@
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::time::Duration;
 
@@ -20,7 +20,7 @@ pub(super) struct Message {
     tool_calls: Vec<ToolCall>,
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub(super) struct ToolCall {
     id: String,
 
@@ -30,7 +30,7 @@ pub(super) struct ToolCall {
     function: FunctionCall,
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub(super) struct FunctionCall {
     name: String,
     arguments: String,
