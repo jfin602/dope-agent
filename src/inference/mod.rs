@@ -158,6 +158,24 @@ mod tests {
         assert_eq!(result["tool_call_id"], "call_001");
         assert_eq!(result["content"], "Hello from the Rust tool!");
 
+        // Execute one complete tool round.
+        let messages = execute_read_round(std::slice::from_ref(&call), &mut grant).unwrap();
+
+        // We expect the assistant request and tool result.
+        assert_eq!(messages.len(), 2);
+
+        assert_eq!(messages[0]["role"], "assistant");
+        assert_eq!(messages[0]["tool_calls"][0]["id"], "call_001");
+
+        assert_eq!(messages[1]["role"], "tool");
+        assert_eq!(messages[1]["tool_call_id"], "call_001");
+        assert_eq!(messages[1]["content"], "Hello from the Rust tool!");
+
+        // An empty batch must be rejected.
+        let error = execute_read_round(&[], &mut grant).unwrap_err();
+
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+
         fs::remove_file(path).unwrap();
     }
 }
