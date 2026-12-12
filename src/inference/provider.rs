@@ -38,6 +38,17 @@ pub(super) struct FunctionCall {
 }
 
 impl ToolCall {
+    fn from_gemma(id: String, name: &str, arguments: String) -> Self {
+        Self {
+            id,
+            kind: "function".to_owned(),
+            function: FunctionCall {
+                name: name.to_owned(),
+                arguments,
+            },
+        }
+    }
+
     pub(super) fn has_valid_shape(&self) -> bool {
         self.kind == "function"
             && !self.id.trim().is_empty()
@@ -70,6 +81,7 @@ pub(super) enum ProviderReply {
 pub(super) fn complete(
     endpoint: &str,
     body: &Value,
+    round: usize,
 ) -> Result<ProviderReply, Box<dyn std::error::Error + Send + Sync>> {
     let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(120))
@@ -125,11 +137,116 @@ pub(super) fn complete(
         Ok(ProviderReply::ToolCalls(message.tool_calls))
     } else {
         match message.content {
-            Some(text) if !text.trim().is_empty() => Ok(ProviderReply::Text(text)),
+            Some(text) if !text.trim().is_empty() => {
+                let gemma = body["model"].as_str().is_some_and(|model| {
+                    let model = model.to_ascii_lowercase();
+                    model.contains("gemma-4") || model.contains("gemma4")
+                });
+                if gemma && let Some(calls) = parse_gemma_calls(&text, round)? {
+                    if body["tools"].as_array().is_none_or(Vec::is_empty) {
+                        return Err("Gemma requested a tool when none was enabled".into());
+                    }
+                    return Ok(ProviderReply::ToolCalls(calls));
+                }
+                Ok(ProviderReply::Text(text))
+            }
 
             _ => Err("Model returned no text or tool calls".into()),
         }
     }
+}
+
+fn parse_gemma_calls(text: &str, round: usize) -> Result<Option<Vec<ToolCall>>, &'static str> {
+    const START: &str = "<|tool_call>call:";
+    const END: &str = "<tool_call|>";
+    let mut rest = text.trim();
+    if !rest.starts_with(START) {
+        return if rest.contains("<|tool_call>") || rest.contains(END) {
+            Err("Malformed Gemma tool call")
+        } else {
+            Ok(None)
+        };
+    }
+    let mut calls = Vec::new();
+    while let Some(after_start) = rest.strip_prefix(START) {
+        let (call, tail) = after_start
+            .split_once(END)
+            .ok_or("Malformed Gemma tool call")?;
+        let open = call.find('{').ok_or("Malformed Gemma tool call")?;
+        let name = &call[..open];
+        if name.is_empty()
+            || name.len() > 32
+            || !name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+            || !call.ends_with('}')
+        {
+            return Err("Malformed Gemma tool call");
+        }
+        let args = &call[open..];
+        let arguments = match serde_json::from_str::<Value>(args) {
+            Ok(Value::Object(_)) => args.to_owned(),
+            Ok(_) => return Err("Malformed Gemma tool arguments"),
+            Err(_) => parse_gemma_native_args(args)?.to_string(),
+        };
+        calls.push(ToolCall::from_gemma(
+            format!("gemma_{round}_{}", calls.len()),
+            name,
+            arguments,
+        ));
+        rest = tail.trim_start();
+    }
+    if !rest.is_empty() && rest != "<|tool_response>" && rest != "<turn|>" {
+        return Err("Malformed Gemma tool call");
+    }
+    Ok(Some(calls))
+}
+
+fn parse_gemma_native_args(args: &str) -> Result<Value, &'static str> {
+    let mut rest = args
+        .strip_prefix('{')
+        .and_then(|args| args.strip_suffix('}'))
+        .ok_or("Malformed Gemma tool arguments")?
+        .trim();
+    let mut values = serde_json::Map::new();
+    while !rest.is_empty() {
+        let (key, value) = rest
+            .split_once(':')
+            .ok_or("Malformed Gemma tool arguments")?;
+        let key = key.trim();
+        if key.is_empty()
+            || !key
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+        {
+            return Err("Malformed Gemma tool arguments");
+        }
+        let value = value.trim_start();
+        let value = value
+            .strip_prefix("<|\"|>")
+            .ok_or("Malformed Gemma tool arguments")?;
+        let (content, tail) = value
+            .split_once("<|\"|>")
+            .ok_or("Malformed Gemma tool arguments")?;
+        if values
+            .insert(key.to_owned(), Value::String(content.to_owned()))
+            .is_some()
+        {
+            return Err("Malformed Gemma tool arguments");
+        }
+        rest = tail.trim_start();
+        if rest.is_empty() {
+            break;
+        }
+        rest = rest
+            .strip_prefix(',')
+            .ok_or("Malformed Gemma tool arguments")?
+            .trim_start();
+        if rest.is_empty() {
+            return Err("Malformed Gemma tool arguments");
+        }
+    }
+    Ok(Value::Object(values))
 }
 
 #[cfg(test)]
@@ -246,7 +363,7 @@ mod tests {
             "stream": false
         });
 
-        let result = complete(&endpoint, &request_body).unwrap();
+        let result = complete(&endpoint, &request_body, 0).unwrap();
 
         // Verify the assistant response was extracted
         match result {
@@ -259,5 +376,33 @@ mod tests {
             }
         }
         server.join().unwrap();
+    }
+
+    #[test]
+    fn parses_gemma_json_and_native_calls() {
+        let screenshot = "<|tool_call>call:read{\"path\":\"/tmp/example.txt\"}<tool_call|>";
+        let calls = parse_gemma_calls(screenshot, 0).unwrap().unwrap();
+        assert_eq!(calls[0].id(), "gemma_0_0");
+        assert_eq!(calls[0].name(), "read");
+        assert_eq!(calls[0].arguments(), r#"{"path":"/tmp/example.txt"}"#);
+
+        let native =
+            "<|tool_call>call:inspect{topic:<|\"|>uptime<|\"|>}<tool_call|><|tool_response>";
+        let calls = parse_gemma_calls(native, 1).unwrap().unwrap();
+        assert_eq!(calls[0].id(), "gemma_1_0");
+        assert_eq!(calls[0].arguments(), r#"{"topic":"uptime"}"#);
+    }
+
+    #[test]
+    fn rejects_malformed_gemma_calls_and_leaves_prose_alone() {
+        assert!(parse_gemma_calls("Hello", 0).unwrap().is_none());
+        for text in [
+            "I might use <|tool_call>call:read{}<tool_call|>",
+            "<|tool_call>call:read{path:<|\"|>x<|\"|>} missing end",
+            "<|tool_call>call:read{path:<|\"|>x<|\"|>,path:<|\"|>y<|\"|>}<tool_call|>",
+            "<|tool_call>call:read{path:<|\"|>x<|\"|>}<tool_call|>extra text",
+        ] {
+            assert!(parse_gemma_calls(text, 0).is_err(), "{text}");
+        }
     }
 }

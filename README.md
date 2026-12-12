@@ -16,7 +16,7 @@ Automated source checks pass. An isolated daemon using the configured LM Studio 
 
 ## MVP 2 — Rust-native tool agent
 
-The source implements four model-facing tools: `read` for one user-selected UTF-8 file (first 4096 bytes, explicitly marked if truncated), `inspect` for Linux system facts, `open` for validated websites and installed desktop application IDs, and `write` for up to 2048 bytes at a user-selected `.txt` or `.md` destination. Open and write require an exact-action, expiring one-use confirmation from the CLI or Slint client. The loop validates structured calls, executes sequentially, returns matched results, and keeps tool traffic transient. No unrestricted shell execution. [TOOLS.md](docs/TOOLS.md) defines the contract; [COURSE.md](docs/COURSE.md) starts the next hands-on phase at MVP 3.1.
+The source implements four model-facing tools: `read` for one user-selected UTF-8 file (first 4096 bytes, explicitly marked if truncated), `inspect` for Linux system facts, `open` for validated websites and installed desktop application IDs, and `write` for up to 2048 bytes at a user-selected `.txt` or `.md` destination. Open and write require an exact-action, expiring one-use confirmation from the CLI or Slint client. The loop validates structured calls and Gemma 4 native call markup, executes sequentially, returns matched results, and keeps tool traffic transient. The transcript messages can be selected and copied. No unrestricted shell execution. [TOOLS.md](docs/TOOLS.md) defines the contract; [COURSE.md](docs/COURSE.md) starts the next hands-on phase at MVP 3.1.
 
 ## Locked agent home
 

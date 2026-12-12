@@ -2,9 +2,7 @@ use serde::Deserialize;
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::os::unix::fs::MetadataExt;
-use std::path::Path;
-#[cfg(test)]
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub(crate) fn parse_arguments(raw: &str) -> io::Result<ReadArgs> {
     let args: ReadArgs = serde_json::from_str(raw)
@@ -27,9 +25,8 @@ pub(crate) struct ReadArgs {
 }
 pub(crate) struct ReadGrant {
     permitted_name: String,
+    selected_path: PathBuf,
     file: File,
-    #[cfg(test)]
-    path: PathBuf,
 }
 
 impl ReadGrant {
@@ -68,26 +65,27 @@ impl ReadGrant {
 
         Ok(Self {
             permitted_name,
+            selected_path: path.to_path_buf(),
             file,
-            #[cfg(test)]
-            path: path.to_path_buf(),
         })
     }
 
     #[cfg(test)]
     pub(crate) fn path(&self) -> &Path {
-        &self.path
+        &self.selected_path
     }
 
     pub(crate) fn authorize(&self, raw: &str) -> io::Result<String> {
         let args = parse_arguments(raw)?;
-        if args.path != self.permitted_name {
+        if args.path != self.permitted_name
+            && self.selected_path.to_str() != Some(args.path.as_str())
+        {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "File was not authorized",
             ));
         }
-        Ok(args.path)
+        Ok(self.permitted_name.clone())
     }
 }
 
@@ -264,6 +262,16 @@ mod tests {
         let mut grant = ReadGrant::from_user_selection(&path).unwrap();
 
         let arguments = format!(r#"{{"path":"{filename}"}}"#);
+
+        assert_eq!(grant.authorize(&arguments).unwrap(), filename);
+        let absolute = serde_json::json!({"path": path}).to_string();
+        assert_eq!(grant.authorize(&absolute).unwrap(), filename);
+        let other_absolute =
+            serde_json::json!({"path": path.with_file_name("secret.txt")}).to_string();
+        assert_eq!(
+            grant.authorize(&other_absolute).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
 
         let result = execute_read(&mut grant, &arguments, 1024).unwrap();
         assert_eq!(result, "Hello from Dope Agent!");

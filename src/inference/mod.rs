@@ -173,7 +173,7 @@ fn run_agent(
                 )
                 .into());
             }
-            match provider::complete(&config.endpoint, &body)? {
+            match provider::complete(&config.endpoint, &body, rounds)? {
                 provider::ProviderReply::Text(text) => {
                     if grant.is_some() && !read_succeeded {
                         return Err(io::Error::new(
@@ -435,6 +435,53 @@ mod tests {
             ),
             budget: ContextBudget::new(65536, 512, 512),
         }
+    }
+
+    #[test]
+    fn gemma_text_tool_call_completes_read_round_trip() {
+        let filename = format!("dope-agent-gemma-{}.txt", std::process::id());
+        let path = std::env::temp_dir().join(&filename);
+        fs::write(&path, "Gemma read evidence").unwrap();
+        let mut grant = crate::tools::read::ReadGrant::from_user_selection(&path).unwrap();
+        let server_path = path.to_str().unwrap().to_owned();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut config = test_config(&listener);
+        config.model = "google/gemma-4-26b-a4b-qat".into();
+        let server = thread::spawn(move || {
+            for round in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let body = mock_request(&mut stream);
+                let reply = if round == 0 {
+                    assert_eq!(body["tools"][0]["function"]["name"], "read");
+                    text_reply(&format!(
+                        "<|tool_call>call:read{{path:<|\"|>{server_path}<|\"|>}}<tool_call|><|tool_response>"
+                    ))
+                } else {
+                    let messages = body["messages"].as_array().unwrap();
+                    let assistant = &messages[messages.len() - 2];
+                    let result = &messages[messages.len() - 1];
+                    assert_eq!(assistant["tool_calls"][0]["id"], "gemma_0_0");
+                    assert_eq!(result["tool_call_id"], "gemma_0_0");
+                    assert_eq!(
+                        serde_json::from_str::<serde_json::Value>(
+                            result["content"].as_str().unwrap()
+                        )
+                        .unwrap()["text"],
+                        "Gemma read evidence"
+                    );
+                    text_reply("The selected file says Gemma read evidence.")
+                };
+                mock_response(&mut stream, "200 OK", &reply.to_string());
+            }
+        });
+        let context = AgentContext::new();
+        let messages = context
+            .build_prompt("Read the selected file", &config.budget)
+            .unwrap();
+        let answer = run_read_agent(&config, &messages, &mut grant).unwrap();
+        assert_eq!(answer, "The selected file says Gemma read evidence.");
+        server.join().unwrap();
+        fs::remove_file(path).unwrap();
     }
 
     #[test]

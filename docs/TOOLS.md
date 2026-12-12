@@ -19,9 +19,11 @@ Keep distinct: (a) the few model-facing function schemas, (b) private internal R
 
 Advertise only relevant enabled schemas. A file selection enables `read`; prompt terms enable `inspect` or `open`; a selected output path enables `write`. A required read happens before any other tool in that turn. One model-facing tool can invoke many internal Rust functions. Add `edit` or constrained `bash` only in a separately authorized future coding mode if warranted; no unrestricted model-generated shell execution in the default assistant.
 
-## OpenAI-compatible structured protocol
+## OpenAI-compatible structured protocol and Gemma 4 fallback
 
-The provider receives concise enabled schemas and returns `message.tool_calls`. Each function call has an ID, a name and a **JSON-encoded arguments string**. A normal reply can contain text only; a tool reply may have `content: null` and `tool_calls`. Do not treat free-form prose as executable commands.
+The provider receives concise enabled schemas and normally returns `message.tool_calls`. Each function call has an ID, a name and a **JSON-encoded arguments string**. A normal reply can contain text only; a tool reply may have `content: null` and `tool_calls`. Structured calls remain the first path for Qwen and for Gemma when LM Studio parses them.
+
+Gemma 4 can instead return native `<|tool_call>call:name{...}<tool_call|>` markup in `message.content`. For configured Gemma 4 models only, Rust accepts a reply made entirely of well-formed native calls, optionally followed by `<|tool_response>`. Arguments may be JSON objects or Gemma's flat `key:<|"|>value<|"|>` form for the current string-valued tool schemas. Rust assigns per-round IDs, then applies the same enabled-tool, selected-path, approval and size checks as structured calls. The `read` argument may be the selected basename or the exact user-selected path; another path remains unauthorized. Malformed markup fails closed; free-form prose is never treated as an action. The continuation sent to LM Studio uses the existing OpenAI-compatible assistant call and matched `role: "tool"` result, which the loaded Gemma 4 model accepted in an isolated direct API check.
 
 Illustrative tool-call response:
 

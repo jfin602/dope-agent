@@ -26,6 +26,10 @@ export component AssistantWindow inherits Window {
     in-out property <string> read-path: "";
     in-out property <string> write-path: "";
     in-out property <string> approval-summary: "";
+    private property <string> transcript-text:
+        (root.approval-summary == "" ? "" : "ACTION APPROVAL\n" + root.approval-summary + "\n\n")
+        + (root.user-message == "" ? "" : "YOU\n" + root.user-message + "\n\n")
+        + (root.reply == "" ? "" : "DOPE AGENT\n" + root.reply);
 
     changed reply => { response-scroll.content-y = 0px; }
 
@@ -181,59 +185,16 @@ export component AssistantWindow inherits Window {
             height: parent.height - 24px;
             visible: root.reply != "" || root.user-message != "" || root.approval-summary != "";
 
-            VerticalLayout {
+            transcript-input := TextInput {
                 width: parent.width - 12px;
                 height: self.preferred-height;
-                spacing: 8px;
-
-                if root.approval-summary != "": Text {
-                    text: "ACTION APPROVAL";
-                    color: #f1c57e;
-                    font-size: 11px;
-                    font-weight: 700;
-                }
-
-                if root.approval-summary != "": Text {
-                    text: root.approval-summary;
-                    color: #f2f4f8;
-                    font-size: 12px;
-                    wrap: word-wrap;
-                }
-
-                if root.user-message != "": Text {
-                    text: "YOU";
-                    color: #929eaf;
-                    font-size: 10px;
-                    font-weight: 700;
-                }
-
-                if root.user-message != "": Text {
-                    text: root.user-message;
-                    color: #f2f4f8;
-                    font-size: 13px;
-                    wrap: word-wrap;
-                    vertical-alignment: top;
-                }
-
-                if root.user-message != "": Rectangle {
-                    height: 1px;
-                    background: #363d49;
-                }
-
-                if root.reply != "": Text {
-                    text: "DOPE AGENT";
-                    color: #929eaf;
-                    font-size: 10px;
-                    font-weight: 700;
-                }
-
-                if root.reply != "": Text {
-                    text: root.reply;
-                    color: #f2f4f8;
-                    font-size: 13px;
-                    wrap: word-wrap;
-                    vertical-alignment: top;
-                }
+                text: root.transcript-text;
+                color: #f2f4f8;
+                font-size: 13px;
+                read-only: true;
+                single-line: false;
+                wrap: word-wrap;
+                vertical-alignment: top;
             }
         }
     }
