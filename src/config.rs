@@ -5,6 +5,7 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
+use crate::context::agent_context::AgentContext;
 use crate::context::context_budget::ContextBudget;
 use crate::memory::MemoryStore;
 
@@ -14,6 +15,7 @@ pub(crate) struct AgentConfig {
     pub(crate) budget: ContextBudget,
     pub(crate) memory_enabled: bool,
     pub(crate) memory: Option<Arc<Mutex<MemoryStore>>>,
+    pub(crate) conversation: Arc<Mutex<AgentContext>>,
 }
 
 impl AgentConfig {
@@ -135,7 +137,33 @@ impl AgentConfig {
             budget,
             memory_enabled,
             memory: None,
+            conversation: Arc::new(Mutex::new(AgentContext::new())),
         })
+    }
+
+    /// Restore a fresh working window once, before the daemon accepts requests.
+    pub(crate) fn start_memory(&mut self, paths: &AgentPaths) -> io::Result<()> {
+        if !self.memory_enabled {
+            return Ok(());
+        }
+        if self.memory.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "Memory was already started",
+            ));
+        }
+        let store = MemoryStore::open_for_paths(paths)?;
+        let mut context = AgentContext::new();
+        for exchange in store.recent_exchanges()? {
+            if exchange.tool_backed {
+                context.append_tool_exchange(&exchange.user_message, &exchange.final_answer);
+            } else {
+                context.append_exchange(&exchange.user_message, &exchange.final_answer);
+            }
+        }
+        self.conversation = Arc::new(Mutex::new(context));
+        self.memory = Some(Arc::new(Mutex::new(store)));
+        Ok(())
     }
 }
 
@@ -185,6 +213,22 @@ impl AgentPaths {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn isolated_paths() -> (tempfile::TempDir, AgentPaths) {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().join(".config");
+        fs::create_dir(&parent).unwrap();
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+        let root = parent.join("dope-agent");
+        let paths = AgentPaths {
+            config: root.join("config.env"),
+            memory: root.join("memory.db"),
+            logs: root.join("logs"),
+            root,
+        };
+        (dir, paths)
+    }
 
     #[test]
     fn builds_agent_paths() {
@@ -254,8 +298,6 @@ mod tests {
 
     #[test]
     fn enabled_store_creates_only_the_isolated_private_agent_home() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = tempfile::tempdir().unwrap();
         let config_parent = dir.path().join(".config");
         fs::create_dir(&config_parent).unwrap();
@@ -274,5 +316,148 @@ mod tests {
             0o600
         );
         assert!(!paths.root.join("logs").exists());
+    }
+
+    #[test]
+    fn startup_restores_newest_five_pairs_once_with_tool_markers() {
+        let (_dir, paths) = isolated_paths();
+        let mut store = MemoryStore::open_for_paths(&paths).unwrap();
+        for n in 1..=7 {
+            let answer = if n == 5 {
+                "OLD_MARKER".to_string()
+            } else {
+                format!("answer {n}")
+            };
+            store
+                .save_exchange(&format!("turn {n}"), &answer, n == 5)
+                .unwrap();
+        }
+        drop(store);
+        fs::write(&paths.config, "DOPE_MEMORY_ENABLED=true\n").unwrap();
+
+        for _ in 0..2 {
+            let mut settings = AgentConfig::load(&paths).unwrap();
+            settings.start_memory(&paths).unwrap();
+            let prompt = settings
+                .conversation
+                .lock()
+                .unwrap()
+                .build_prompt("latest request", &settings.budget)
+                .unwrap();
+            let values = serde_json::to_value(prompt).unwrap();
+            let messages = values.as_array().unwrap();
+            assert_eq!(messages.len(), 12);
+            assert_eq!(messages[0]["role"], "system");
+            assert_eq!(messages.iter().filter(|m| m["role"] == "system").count(), 1);
+            assert_eq!(
+                messages[1..]
+                    .iter()
+                    .map(|message| message["content"].as_str().unwrap())
+                    .collect::<Vec<_>>(),
+                [
+                    "turn 3",
+                    "answer 3",
+                    "turn 4",
+                    "answer 4",
+                    "turn 5",
+                    "OLD_MARKER",
+                    "turn 6",
+                    "answer 6",
+                    "turn 7",
+                    "answer 7",
+                    "latest request",
+                ]
+            );
+            assert!(!values.to_string().contains("turn 1"));
+            assert!(!values.to_string().contains("turn 2"));
+            assert!(values.to_string().contains("OLD_MARKER"));
+            let tool_prompt = settings
+                .conversation
+                .lock()
+                .unwrap()
+                .build_tool_prompt("next action", &settings.budget)
+                .unwrap();
+            let tool_text = serde_json::to_string(&tool_prompt).unwrap();
+            assert!(!tool_text.contains("OLD_MARKER"));
+            assert!(!tool_text.contains("turn 5"));
+            assert!(tool_text.contains("turn 6"));
+            assert!(tool_text.contains("answer 6"));
+            assert_eq!(
+                settings.start_memory(&paths).unwrap_err().kind(),
+                io::ErrorKind::AlreadyExists
+            );
+        }
+    }
+
+    #[test]
+    fn disabled_empty_and_corrupt_startup_are_distinct() {
+        let (_dir, paths) = isolated_paths();
+        let mut disabled = AgentConfig::load(&paths).unwrap();
+        disabled.start_memory(&paths).unwrap();
+        assert!(!paths.root.exists());
+        assert!(disabled.memory.is_none());
+
+        let store = MemoryStore::open_for_paths(&paths).unwrap();
+        drop(store);
+        fs::write(&paths.config, "DOPE_MEMORY_ENABLED=true\n").unwrap();
+        let mut empty = AgentConfig::load(&paths).unwrap();
+        empty.start_memory(&paths).unwrap();
+        assert_eq!(
+            empty
+                .conversation
+                .lock()
+                .unwrap()
+                .build_prompt("latest", &empty.budget)
+                .unwrap()
+                .len(),
+            2
+        );
+        drop(empty);
+
+        fs::write(paths.memory_db(), "corrupt database").unwrap();
+        let mut corrupt = AgentConfig::load(&paths).unwrap();
+        assert!(corrupt.start_memory(&paths).is_err());
+        assert!(corrupt.memory.is_none());
+    }
+
+    #[test]
+    fn oversized_old_exchange_is_dropped_from_prompt_without_truncating_latest() {
+        let (_dir, paths) = isolated_paths();
+        drop(MemoryStore::open_for_paths(&paths).unwrap());
+        let connection = rusqlite::Connection::open(paths.memory_db()).unwrap();
+        connection
+            .execute(
+                "INSERT INTO exchanges (user_message, final_answer, tool_backed) VALUES (?1, ?2, 0)",
+                ("old oversized", "OLD_MARKER".repeat(5000)),
+            )
+            .unwrap();
+        drop(connection);
+        let mut store = MemoryStore::open_for_paths(&paths).unwrap();
+        store
+            .save_exchange("recent fact", "known answer", false)
+            .unwrap();
+        drop(store);
+        fs::write(&paths.config, "DOPE_MEMORY_ENABLED=true\n").unwrap();
+        let mut settings = AgentConfig::load(&paths).unwrap();
+        settings.start_memory(&paths).unwrap();
+        let latest = "latest request stays complete 🌍";
+        let prompt = settings
+            .conversation
+            .lock()
+            .unwrap()
+            .build_prompt(latest, &ContextBudget::new(1024, 0, 0))
+            .unwrap();
+        let text = serde_json::to_string(&prompt).unwrap();
+        assert!(text.contains("recent fact"));
+        assert!(!text.contains("OLD_MARKER"));
+        assert_eq!(
+            serde_json::to_value(prompt)
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .last()
+                .unwrap()["content"],
+            latest
+        );
     }
 }

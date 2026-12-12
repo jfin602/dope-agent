@@ -44,14 +44,14 @@ Current resolution: built-in defaults are overridden by values in `config.env`; 
 
 - The program does not create `config.env` or `logs/`. When memory is disabled, it does not create the application directory or `memory.db`; when enabled, it creates/opens the private store at startup. An existing `~/.config` parent is required.
 - Restrict the persistent home and logs directory to the current user (target mode `0700`) and private files to the current user (target mode `0600`); validate ownership and unsafe filesystem substitutions at appropriate boundaries.
-- The database holds up to 500 completed user/final-answer pairs. It rejects prompts over 4096 bytes and final answers over 32 KiB instead of truncating them. Bounded *working context* is distinct and may discard old in-memory exchanges without deleting persisted history. Startup restore is not implemented yet.
+- The database holds up to 500 completed user/final-answer pairs. It rejects prompts over 4096 bytes and final answers over 32 KiB instead of truncating them. On enabled startup, the newest five complete pairs are restored into bounded working context before IPC starts. Prompt budgeting can omit older pairs without deleting persisted history; an invalid database stops startup.
 - Never commit live `config.env`, `memory.db`, or log data. Provide an example config without secrets when implementing this feature, plus suitable ignore rules and a migration/backup story before supporting moves.
 - MVP 3 includes basic inspect/delete and bounded restore. Add correction, private-mode policy and richer retention before offering stronger memory guarantees. SQLite itself is not encryption.
 
 ## Course integration and verification
 
 - **MVP 1:** use existing configuration and IPC while building the visible desktop slice. A model-server context limit still needs a real-model check.
-- **MVP 3:** `MemoryStore::open_at` opens an existing private parent; when enabled, `open_for_paths` creates only the application directory at daemon startup. The store checks ownership, modes, path types, corruption and schema version without data loss. Completed successful exchanges are inserted and old complete rows pruned in one transaction. Restore, inspection and deletion controls remain future work.
+- **MVP 3:** `MemoryStore::open_at` opens an existing private parent; when enabled, `open_for_paths` creates only the application directory at daemon startup. The store checks ownership, modes, path types, corruption and schema version without data loss. Completed successful exchanges are inserted and old complete rows pruned in one transaction. Startup restores the newest five complete pairs; inspection and deletion controls remain future work.
 - **Later:** decide whether environment overrides are needed; verify service startup from any working directory and harden file ownership/permissions.
 
 This stage creates no real agent-home files. See [ARCHITECTURE.md](ARCHITECTURE.md), [MEMORY.md](MEMORY.md), [ROADMAP.md](ROADMAP.md), [COURSE.md](COURSE.md), [../AGENTS.md](../AGENTS.md), and [../README.md](../README.md).

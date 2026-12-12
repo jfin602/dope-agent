@@ -14,7 +14,7 @@ This document separates observed source behavior, the immediate desktop MVP, and
 | `src/tools/read.rs` | Exact selected-file grant, bounded UTF-8 prefix read and model-argument validation |
 | `src/tools/inspect.rs`, `src/tools/open.rs`, `src/tools/write.rs` | Read-only Linux facts, validated launch targets and scoped text writes |
 | `src/config.rs` | Agent-home path derivation; optional `config.env` reading; defaults, validation and startup configuration |
-| `src/memory.rs` | Opt-in private SQLite v1 store; atomic completed-pair insert and retention, with no startup restore |
+| `src/memory.rs` | Opt-in private SQLite v1 store; atomic completed-pair insert and retention; newest-five startup query |
 | `src/logging.rs`, `Makefile` | Logging, build/verify, and locally installed user-service control targets |
 | `src/desktop/mod.rs`, `ui/assistant.slint` | Single in-flight desktop Ask, per-turn path fields, exact-action approval/denial, explicit request states, Pin and close-to-hide |
 | `src/desktop/activation.rs`, `src/desktop/x11_position.rs`, `src/desktop/x11_sticky.rs` | Single-instance activation, X11 corner placement, native-handle Sticky and focus requests |
@@ -89,7 +89,7 @@ Slint / CLI -- typed Ask and optional selected paths --> daemon
 
 **Approvals:** `src/ipc.rs` exchanges a random one-use approval ID and exact action summary over the same authenticated Unix stream. The daemon checks the peer UID, restricts the socket to 0600 and waits at most 60 seconds. Denial, disconnect, expiry or ID mismatch performs no launch/write. The Slint event loop remains responsive while its worker awaits the user; the CLI asks explicitly. `open` accepts HTTP(S) URLs or validated installed `.desktop` IDs and invokes fixed launchers without a shell. `write` accepts up to 2048 bytes at a selected `.txt`/`.md` path and checks the pre-approval file identity before atomic same-directory replacement. A same-user concurrent swap between check and rename remains a narrow race. See [TOOLS.md](TOOLS.md) for exact limits and acceptance evidence.
 
-**MVP 3 persistence:** opt-in atomic saving of completed successful exchanges at `~/.config/dope-agent/memory.db` is implemented. Later exercises load recent authorized history on startup and expose inspect/delete controls. Keep bounded model context distinct from stored records. See [MEMORY.md](MEMORY.md) and [CONFIG.md](CONFIG.md).
+**MVP 3 persistence:** opt-in atomic saving of completed successful exchanges at `~/.config/dope-agent/memory.db` and newest-five restoration before IPC are implemented. Each daemon start constructs a fresh working context; the database remains separate from prompt selection. Inspect/delete controls are a later exercise. See [MEMORY.md](MEMORY.md) and [CONFIG.md](CONFIG.md).
 
 **MVP 4 refinement:** improve loading, error and cancellation feedback, support practical policy-bound multi-step actions, and add opt-in active-app context. Observation is permissioned and off by default. If inference cannot be interrupted, cancellation must not claim that the provider stopped.
 

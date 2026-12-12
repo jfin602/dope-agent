@@ -24,6 +24,12 @@ pub(crate) struct MemoryStore {
     connection: Connection,
 }
 
+pub(crate) struct StoredExchange {
+    pub(crate) user_message: String,
+    pub(crate) final_answer: String,
+    pub(crate) tool_backed: bool,
+}
+
 impl MemoryStore {
     /// Open only an existing private parent. Tests supply an isolated directory.
     pub(crate) fn open_at(path: &Path) -> io::Result<Self> {
@@ -173,6 +179,42 @@ impl MemoryStore {
             .map_err(db_error)?;
         transaction.commit().map_err(db_error)?;
         Ok(())
+    }
+
+    /// Return at most five complete pairs in chronological ID order.
+    pub(crate) fn recent_exchanges(&self) -> io::Result<Vec<StoredExchange>> {
+        let mut statement = self
+            .connection
+            .prepare("SELECT user_message, final_answer, tool_backed FROM exchanges ORDER BY id DESC LIMIT 5")
+            .map_err(db_error)?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            })
+            .map_err(db_error)?;
+        let mut exchanges = Vec::new();
+        for row in rows {
+            let (user_message, final_answer, tool_backed) = row.map_err(db_error)?;
+            if user_message.trim().is_empty() || final_answer.trim().is_empty() {
+                return Err(invalid("Stored exchange is incomplete"));
+            }
+            let tool_backed = match tool_backed {
+                0 => false,
+                1 => true,
+                _ => return Err(invalid("Stored exchange has an invalid tool marker")),
+            };
+            exchanges.push(StoredExchange {
+                user_message,
+                final_answer,
+                tool_backed,
+            });
+        }
+        exchanges.reverse();
+        Ok(exchanges)
     }
 }
 

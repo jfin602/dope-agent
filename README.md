@@ -2,11 +2,11 @@
 
 A local-first, general-purpose Linux computer assistant written in Rust, and a hands-on course in building it yourself.
 
-The first target is a Linux Mint/Cinnamon/X11 desktop assistant built with **Slint + Rust**. It has a frameless popup, text requests and replies, a drag header, bottom-left placement, independent Pin and Sticky controls, and a single-instance activation socket for a Cinnamon shortcut. A bounded Rust-native tool loop supports read, inspect, open and write; restart-safe memory follows in MVP 3. Voice and advanced context management are deferred. There is no mandatory chat selection.
+The first target is a Linux Mint/Cinnamon/X11 desktop assistant built with **Slint + Rust**. It has a frameless popup, text requests and replies, a drag header, bottom-left placement, independent Pin and Sticky controls, and a single-instance activation socket for a Cinnamon shortcut. A bounded Rust-native tool loop supports read, inspect, open and write; opt-in recent-history restoration is implemented in MVP 3. Voice and advanced context management are deferred. There is no mandatory chat selection.
 
 ## Current state
 
-The source has a CLI, long-running daemon, JSON-over-Unix-socket IPC, bounded worker threads, structured logging, blocking local chat completions, and a Slint desktop client. The desktop has Ask/reply/error states, path fields for per-turn file selection, exact-action approval/denial, a drag header, Pin, X11 Sticky, bottom-left placement, and close-to-hide activation. The CLI supports `ask --file <path>`, `ask --output <path.txt|path.md>`, and both options together. The user’s installed executable and Cinnamon shortcut have **not** been replaced by this source build. The five most recent exchanges remain in daemon working memory; restarting the daemon loses that working context. Explicitly enabled SQLite stores completed successful pairs, but startup recall is not implemented; topic routing and voice remain future work.
+The source has a CLI, long-running daemon, JSON-over-Unix-socket IPC, bounded worker threads, structured logging, blocking local chat completions, and a Slint desktop client. The desktop has Ask/reply/error states, path fields for per-turn file selection, exact-action approval/denial, a drag header, Pin, X11 Sticky, bottom-left placement, and close-to-hide activation. The CLI supports `ask --file <path>`, `ask --output <path.txt|path.md>`, and both options together. The user’s installed executable and Cinnamon shortcut have **not** been replaced by this source build. The five most recent exchanges remain in daemon working memory; with SQLite enabled, restarting restores the newest five completed successful pairs. Topic routing and voice remain future work.
 
 Automated source checks pass. An isolated daemon using the configured LM Studio model completed a selected README read, system inspection, denied write, and approved temporary-file write; exact outcomes are in [TOOLS.md](docs/TOOLS.md). The current desktop approval flow and installed build still need graphical acceptance.
 
@@ -20,7 +20,7 @@ The source implements four model-facing tools: `read` for one user-selected UTF-
 
 ## Locked agent home
 
-Dope Agent uses one per-user home at `~/.config/dope-agent/`: an optional human-editable `config.env`, opt-in SQLite `memory.db`, and optional `logs/`. Add `DOPE_MEMORY_ENABLED=true` to `config.env` and restart the source-built daemon to save up to 500 completed successful exchanges. Memory defaults off, so normal startup does not create the database or application directory. Saved exchanges are not restored into working context yet. The existing IPC socket/lock remain in `$XDG_RUNTIME_DIR`, independent of the current working directory. See [Filesystem/configuration contract](docs/CONFIG.md).
+Dope Agent uses one per-user home at `~/.config/dope-agent/`: an optional human-editable `config.env`, opt-in SQLite `memory.db`, and optional `logs/`. Add `DOPE_MEMORY_ENABLED=true` to `config.env` and restart the source-built daemon to save up to 500 completed successful exchanges and restore the newest five on later starts. Memory defaults off, so normal startup does not create the database or application directory. The existing IPC socket/lock remain in `$XDG_RUNTIME_DIR`, independent of the current working directory. See [Filesystem/configuration contract](docs/CONFIG.md).
 
 ## Run the current program
 

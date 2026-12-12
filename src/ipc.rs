@@ -554,6 +554,9 @@ mod tests {
             budget: ContextBudget::new(8192, 512, 512),
             memory_enabled: false,
             memory: None,
+            conversation: std::sync::Arc::new(std::sync::Mutex::new(
+                crate::context::agent_context::AgentContext::new(),
+            )),
         })
     }
 

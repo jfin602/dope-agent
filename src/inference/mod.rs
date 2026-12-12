@@ -3,11 +3,11 @@ mod request;
 
 use std::collections::HashSet;
 use std::path::Path;
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
 use std::{error::Error, io};
 
 use crate::config::AgentConfig;
-use crate::context::agent_context::{AgentContext, ChatMessage};
+use crate::context::agent_context::ChatMessage;
 use crate::tools::read::ReadGrant;
 
 type AgentResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
@@ -59,7 +59,8 @@ pub(crate) fn ask_selected(
     let (inspect_enabled, open_enabled) = tool_relevance(prompt);
     let tool_turn = grant.is_some() || write_path.is_some() || inspect_enabled || open_enabled;
     let messages = {
-        let history = conversation()
+        let history = config
+            .conversation
             .lock()
             .map_err(|_| io::Error::other("AgentContext lock poisoned"))?;
         if tool_turn {
@@ -82,7 +83,8 @@ pub(crate) fn ask_selected(
             .save_exchange(prompt, &answer, tool_turn)
             .map_err(|error| io::Error::other(format!("Memory persistence failed: {error}")))?;
     }
-    let mut history = conversation()
+    let mut history = config
+        .conversation
         .lock()
         .map_err(|_| io::Error::other("AgentContext lock poisoned"))?;
     if tool_turn {
@@ -400,15 +402,11 @@ fn run_read_agent(
 }
 
 static TURN_LOCK: Mutex<()> = Mutex::new(());
-static CONVERSATION: OnceLock<Mutex<AgentContext>> = OnceLock::new();
-
-fn conversation() -> &'static Mutex<AgentContext> {
-    CONVERSATION.get_or_init(|| Mutex::new(AgentContext::new()))
-}
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::context::agent_context::AgentContext;
     use crate::context::context_budget::ContextBudget;
     use std::fs;
     use std::io::{BufRead, BufReader, Read, Write};
@@ -473,6 +471,7 @@ mod tests {
             budget: ContextBudget::new(65536, 512, 512),
             memory_enabled: false,
             memory: None,
+            conversation: std::sync::Arc::new(Mutex::new(AgentContext::new())),
         }
     }
 
@@ -548,7 +547,8 @@ mod tests {
         );
         server.join().unwrap();
         assert!(!path.exists());
-        let current = conversation()
+        let current = config
+            .conversation
             .lock()
             .unwrap()
             .build_prompt("next", &config.budget)
@@ -724,7 +724,8 @@ mod tests {
         assert_eq!(approvals, 1);
         assert_eq!(fs::read_to_string(&output).unwrap(), "approved bytes");
         assert!(stored_rows(&path).is_empty());
-        let history = conversation()
+        let history = config
+            .conversation
             .lock()
             .unwrap()
             .build_prompt("next", &config.budget)
@@ -975,6 +976,7 @@ mod tests {
             budget: ContextBudget::new(65536, 512, 512),
             memory_enabled: false,
             memory: None,
+            conversation: std::sync::Arc::new(Mutex::new(AgentContext::new())),
         };
 
         let context = AgentContext::new();
@@ -1158,6 +1160,7 @@ mod tests {
             budget: ContextBudget::new(1, 0, 0),
             memory_enabled: false,
             memory: None,
+            conversation: std::sync::Arc::new(Mutex::new(AgentContext::new())),
         };
 
         let error = ask(&config, "Latest").err().unwrap();
