@@ -14,14 +14,14 @@ This document separates observed source behavior, the immediate desktop MVP, and
 | `src/tools/read.rs` | Exact selected-file grant, bounded UTF-8 prefix read and model-argument validation |
 | `src/tools/inspect.rs`, `src/tools/open.rs`, `src/tools/write.rs` | Read-only Linux facts, validated launch targets and scoped text writes |
 | `src/config.rs` | Agent-home path derivation; optional `config.env` reading; defaults, validation and startup configuration |
-| `src/memory.rs` | Disconnected SQLite v1 schema/open foundation with private path checks; no production writes or restore |
+| `src/memory.rs` | Opt-in private SQLite v1 store; atomic completed-pair insert and retention, with no startup restore |
 | `src/logging.rs`, `Makefile` | Logging, build/verify, and locally installed user-service control targets |
 | `src/desktop/mod.rs`, `ui/assistant.slint` | Single in-flight desktop Ask, per-turn path fields, exact-action approval/denial, explicit request states, Pin and close-to-hide |
 | `src/desktop/activation.rs`, `src/desktop/x11_position.rs`, `src/desktop/x11_sticky.rs` | Single-instance activation, X11 corner placement, native-handle Sticky and focus requests |
 
 `src/ipc.rs::request_with_approval` sends typed requests, exchanges approval decisions on the same stream and receives a final `Response`; `src/commands.rs` prints model text or an error. The daemon's working history survives separate CLI calls and client exit but is lost on daemon restart. It retains only five successful exchanges. Tool-backed final answers are omitted from later tool-enabled prompts to avoid stale observations. Prompt selection adds the system message and complete latest user message, then newest consecutive pairs that fit a conservative estimate. That estimate is not a provider tokenizer guarantee.
 
-Configuration is loaded once at daemon startup. The `~/.config/dope-agent/config.env` loader is implemented and a missing file uses defaults. `AgentPaths` reserves the database path, and `MemoryStore` can initialize an isolated private SQLite database, but the daemon does not call it yet. Socket and lock remain under `$XDG_RUNTIME_DIR`. The source does not track a systemd unit.
+Configuration is loaded once at daemon startup. The `~/.config/dope-agent/config.env` loader is implemented and a missing file uses defaults. Memory defaults off. When `DOPE_MEMORY_ENABLED=true`, the daemon opens one private SQLite store and passes its shared handle through configuration to IPC workers; the database mutex is held only for the final insert/retention transaction. Socket and lock remain under `$XDG_RUNTIME_DIR`. The source does not track a systemd unit.
 
 The IPC frame cap is 4096 bytes in both directions. Model HTTP timeout is 120 seconds and each Ask client read timeout is 180 seconds; an approval wait is capped at 60 seconds. A separate turn lock serializes Ask calls; the conversation mutex is released during HTTP. An oversized reply can fail IPC delivery after the exchange was appended to working history. These are observed limits, not a reason to redesign the daemon for MVP 1.
 
@@ -89,7 +89,7 @@ Slint / CLI -- typed Ask and optional selected paths --> daemon
 
 **Approvals:** `src/ipc.rs` exchanges a random one-use approval ID and exact action summary over the same authenticated Unix stream. The daemon checks the peer UID, restricts the socket to 0600 and waits at most 60 seconds. Denial, disconnect, expiry or ID mismatch performs no launch/write. The Slint event loop remains responsive while its worker awaits the user; the CLI asks explicitly. `open` accepts HTTP(S) URLs or validated installed `.desktop` IDs and invokes fixed launchers without a shell. `write` accepts up to 2048 bytes at a selected `.txt`/`.md` path and checks the pre-approval file identity before atomic same-directory replacement. A same-user concurrent swap between check and rename remains a narrow race. See [TOOLS.md](TOOLS.md) for exact limits and acceptance evidence.
 
-**MVP 3 persistence:** the private SQLite schema/open foundation at `~/.config/dope-agent/memory.db` is present but disconnected. Later exercises atomically save successful exchanges, load recent authorized history on startup, and expose inspect/delete controls. Keep bounded model context distinct from stored records. See [MEMORY.md](MEMORY.md) and [CONFIG.md](CONFIG.md).
+**MVP 3 persistence:** opt-in atomic saving of completed successful exchanges at `~/.config/dope-agent/memory.db` is implemented. Later exercises load recent authorized history on startup and expose inspect/delete controls. Keep bounded model context distinct from stored records. See [MEMORY.md](MEMORY.md) and [CONFIG.md](CONFIG.md).
 
 **MVP 4 refinement:** improve loading, error and cancellation feedback, support practical policy-bound multi-step actions, and add opt-in active-app context. Observation is permissioned and off by default. If inference cannot be interrupted, cancellation must not claim that the provider stopped.
 

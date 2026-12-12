@@ -76,7 +76,7 @@ Keep IDs and ordering, including multiple calls in one response. Unknown functio
 - **inspect:** system facts can be read conservatively; app/screen/clipboard or other sensitive observation is opt-in, not blanket background recording.
 - **open/write:** each action must identify an exact validated target and require separate user confirmation; the daemon issues a random approval ID on the same authenticated socket, accepts one matching decision within 60 seconds, and treats denial, expiry, disconnect and mismatched IDs as no approval. No model self-approval or raw shell execution.
 - **Untrusted input:** model calls, file contents, tool responses and paths are data, not system instructions. Rust validates everything before side effects.
-- Never log raw conversation contents, private tool arguments, files or secrets by default. Do not persist raw tool outputs into SQLite without an explicit privacy/retention policy.
+- Never log raw conversation contents, private tool arguments, files or secrets by default. With explicit memory opt-in, persist only the original user prompt and completed final answer with a `tool_backed` marker after successful completion; tool calls/results, selected paths and approvals have no separate stored fields. A final answer can still mention a path or quote selected-file content. Denied/failed actions and failed continuations are not saved as successful durable exchanges.
 
 ## Context/history and source impact
 

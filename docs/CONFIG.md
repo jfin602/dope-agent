@@ -1,6 +1,6 @@
 # Agent home and configuration — locked decision
 
-Status: **Approved architectural decision (2026-12-10)**. `AgentPaths` and optional `config.env` parsing are implemented in `src/config.rs`. A private, versioned SQLite foundation exists in `src/memory.rs`, but the daemon does not open it or create the directory yet. Optional file logs are not implemented. A missing config file uses built-in defaults.
+Status: **Approved architectural decision (2026-12-10)**. `AgentPaths` and optional `config.env` parsing are implemented in `src/config.rs`. The daemon opens the private, versioned SQLite store only when memory is explicitly enabled. Optional file logs are not implemented. A missing config file uses built-in defaults, including memory disabled.
 
 ## One persistent agent home
 
@@ -9,7 +9,7 @@ Dope Agent uses **one default persistent home directory** on the supported Linux
 ```text
 ~/.config/dope-agent/
 ├── config.env       # Optional human-editable model and context-budget settings
-├── memory.db        # SQLite schema ready; created only when persistence is enabled later
+├── memory.db        # Created only when DOPE_MEMORY_ENABLED=true
 └── logs/            # Reserved for optional privacy-safe file logs
 ```
 
@@ -33,24 +33,25 @@ DOPE_AGENT_ENDPOINT=http://127.0.0.1:1234/v1/chat/completions
 DOPE_CONTEXT_TOKENS=8192
 DOPE_OUTPUT_TOKENS=512
 DOPE_HEADROOM_TOKENS=512
+DOPE_MEMORY_ENABLED=false
 ```
 
-Current resolution: built-in defaults are overridden by values in `config.env`; the loader does **not** apply process-environment overrides for these settings. It validates keys, numeric values and the local HTTP endpoint at daemon startup. The built-in `8192` context setting is an estimate, not a detected or guaranteed model-server limit. Future environment override precedence remains an open decision.
+Current resolution: built-in defaults are overridden by values in `config.env`; the loader does **not** apply process-environment overrides for these settings. `DOPE_MEMORY_ENABLED` accepts only `true` or `false` and defaults to `false`. To enable durable transcripts, put `DOPE_MEMORY_ENABLED=true` in `~/.config/dope-agent/config.env` and start a source-built daemon with that setting. The loader validates keys, numeric values and the local HTTP endpoint at daemon startup. The built-in `8192` context setting is an estimate, not a detected or guaranteed model-server limit. Future environment override precedence remains an open decision.
 
 `AgentPaths` in `src/config.rs` derives the persistent home and child paths from `HOME`; the runtime socket is resolved separately. Keep the simple parser unless a concrete feature needs more.
 
 ## Persistence and security
 
-- Create directories/files only when their feature is implemented; `config.env` may be supplied by the user, but the program does not create it. Documentation must not imply that `memory.db` or `logs/` exists.
+- The program does not create `config.env` or `logs/`. When memory is disabled, it does not create the application directory or `memory.db`; when enabled, it creates/opens the private store at startup. An existing `~/.config` parent is required.
 - Restrict the persistent home and logs directory to the current user (target mode `0700`) and private files to the current user (target mode `0600`); validate ownership and unsafe filesystem substitutions at appropriate boundaries.
-- The database will hold permitted durable transcripts and memory records; bounded *working context* is distinct and may discard old in-memory exchanges without deleting persisted history.
+- The database holds up to 500 completed user/final-answer pairs. It rejects prompts over 4096 bytes and final answers over 32 KiB instead of truncating them. Bounded *working context* is distinct and may discard old in-memory exchanges without deleting persisted history. Startup restore is not implemented yet.
 - Never commit live `config.env`, `memory.db`, or log data. Provide an example config without secrets when implementing this feature, plus suitable ignore rules and a migration/backup story before supporting moves.
 - MVP 3 includes basic inspect/delete and bounded restore. Add correction, private-mode policy and richer retention before offering stronger memory guarantees. SQLite itself is not encryption.
 
 ## Course integration and verification
 
 - **MVP 1:** use existing configuration and IPC while building the visible desktop slice. A model-server context limit still needs a real-model check.
-- **MVP 3:** `MemoryStore::open_at` opens an existing private parent, and `open_for_paths` can create only the application directory when later called. Both are currently disconnected from daemon startup. The store checks ownership, modes, path types, corruption and schema version without data loss.
+- **MVP 3:** `MemoryStore::open_at` opens an existing private parent; when enabled, `open_for_paths` creates only the application directory at daemon startup. The store checks ownership, modes, path types, corruption and schema version without data loss. Completed successful exchanges are inserted and old complete rows pruned in one transaction. Restore, inspection and deletion controls remain future work.
 - **Later:** decide whether environment overrides are needed; verify service startup from any working directory and harden file ownership/permissions.
 
 This stage creates no real agent-home files. See [ARCHITECTURE.md](ARCHITECTURE.md), [MEMORY.md](MEMORY.md), [ROADMAP.md](ROADMAP.md), [COURSE.md](COURSE.md), [../AGENTS.md](../AGENTS.md), and [../README.md](../README.md).

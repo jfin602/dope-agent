@@ -8,7 +8,7 @@ Build one local-first assistant for Linux Mint/X11. A configurable global shortc
 
 **UI decision:** Slint is selected for the real desktop interface from the first lesson; do not build a disposable Zenity dialog first. The .slint layer renders the GUI, Rust handles window logic/IPC, and the existing daemon handles inference. See [Slint's Rust integration guide](https://docs.slint.dev/latest/docs/rust/slint/).
 
-**First functional vertical slice:** Slint popup → existing IPC → local LLM → visible response in the same window. The window controls and activation path are implemented; full live model and installed-desktop acceptance is still open. A disconnected SQLite schema/open foundation is present; live persistence, voice and topic routing follow later milestones. Controlled actions are now in the source.
+**First functional vertical slice:** Slint popup → existing IPC → local LLM → visible response in the same window. The window controls and activation path are implemented; full live model and installed-desktop acceptance is still open. Opt-in completed-exchange SQLite writes are present; restart recall, voice and topic routing follow later milestones. Controlled actions are now in the source.
 
 | Status for the first slice | Requirements |
 | --- | --- |
@@ -16,7 +16,7 @@ Build one local-first assistant for Linux Mint/X11. A configurable global shortc
 | Verified by automated checks | Formatting, all-target compile, strict Clippy, and 31 tests passed in the MVP 1 completion pass; the mock provider test now passes |
 | Verified on Cinnamon/X11 in this source build | Corner placement, header drag, independent Pin/Sticky X11 states, visible Sticky window on Workspace 2, normal workspace behavior after disabling Sticky, and hide/reopen of the same desktop process with Pin/Sticky restored |
 | Still awaiting acceptance | A live local-model response in this desktop build, slow-request and failure interactions, installed-binary requalification, and the user's actual Cinnamon shortcut with this build |
-| Deferred from MVP 1 | Live SQLite persistence, voice, topic routing, summaries, embeddings, environment observation and speculative GUI frameworks |
+| Deferred from MVP 1 | Restart recall and memory controls, voice, topic routing, summaries, embeddings, environment observation and speculative GUI frameworks |
 
 ## MVP milestones
 
@@ -38,7 +38,7 @@ Voice, speech synthesis, topic routing, summaries, semantic facts, embeddings, p
 - **IPC:** reuse `src/ipc.rs::request`, `Request::Ask` and `Response`. The daemon alone owns conversation context; hiding or closing the popup must not clear it. No protocol redesign for the first desktop slice.
 - **Activation:** an existing Cinnamon custom shortcut runs `dope-agent desktop`; a second invocation toggles the existing process through its activation socket. Installing a new executable does not replace that running desktop process.
 - **Responsiveness:** block-free Slint UI event loop. Run the existing synchronous IPC Ask on a worker thread, then deliver the result through a UI-safe mechanism; surface busy/connection/provider/oversize errors. Ask can wait up to 150 seconds.
-- **Build order:** MVP 1 source features are present. Finish the remaining live and installed-desktop acceptance separately. MVP 2 source work was explicitly authorized as a complete Codex task; the MVP 3.1 SQLite schema/open foundation was separately authorized. The next hands-on learner checkpoint is wiring successful-exchange persistence. MVP 1 acceptance does not block MVP 2 learning.
+- **Build order:** MVP 1 source features are present. Finish the remaining live and installed-desktop acceptance separately. MVP 2 source work and the MVP 3.1 schema/open and opt-in write stages were explicitly authorized. The next hands-on learner checkpoint is restart recall. MVP 1 acceptance does not block MVP 2 learning.
 
 Reference docs: [Window properties](https://docs.slint.dev/latest/docs/slint/reference/window/window/), [WindowMoveArea](https://docs.slint.dev/latest/docs/slint/reference/window/windowmovearea/), [Rust window positioning](https://docs.slint.dev/latest/docs/rust/slint/struct.Window).
 
@@ -51,11 +51,11 @@ The CLI-to-provider path exists. Existing IPC frames are capped at 4096 bytes; a
 - **Limits:** four tool rounds, eight calls, 64 KiB provider reply, 8192-byte argument string/result, 4096-byte read prefix, 2048-byte write content and a conservative full-request budget check. Complete call/result pairs stay transient; previous tool-backed answers are omitted from later tool-enabled turns.
 - **Permissions:** selected paths come from an authenticated same-user IPC client, never from model text. `open` and `write` require precise one-use approval with a 60-second expiry. No arbitrary shell tool.
 - **Evidence:** all-target source checks and 60 tests passed. An isolated live LM Studio run completed selected README read and system inspection, denied a write without a file, and approved a temporary note whose bytes were verified. Approved launch and post-fix repeated graphical turns remain unqualified; source-build Slint path entry and write approval/denial were exercised on Cinnamon/X11; the installed daemon has not been replaced. See [TOOLS.md](TOOLS.md).
-- **Next course phase:** MVP 3.1 continues from the isolated SQLite schema/open foundation at the locked agent-home path. Production writes, restore and controls remain future exercises.
+- **Next course phase:** MVP 3.2 adds bounded startup restore from the opt-in SQLite store. Inspect/delete controls remain a later exercise.
 
 ## Locked local filesystem decision
 
-Use one persistent per-user home at `~/.config/dope-agent/` for `config.env`, future `memory.db`, and optional `logs/`. The IPC socket and lock stay under `$XDG_RUNTIME_DIR`. This is independent of the current working directory. `AgentPaths` and `config.env` reading are implemented; database and log-directory creation are not. See [CONFIG.md](CONFIG.md) and [MEMORY.md](MEMORY.md).
+Use one persistent per-user home at `~/.config/dope-agent/` for `config.env`, opt-in `memory.db`, and optional `logs/`. The IPC socket and lock stay under `$XDG_RUNTIME_DIR`. This is independent of the current working directory. `AgentPaths` and `config.env` reading are implemented; the database/application directory is created only on memory opt-in, and the log directory is not created. See [CONFIG.md](CONFIG.md) and [MEMORY.md](MEMORY.md).
 
 ## Development and evidence
 

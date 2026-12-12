@@ -68,9 +68,20 @@ pub(crate) fn ask_selected(
             history.build_prompt(&selected_prompt, &config.budget)?
         }
     };
-    let answer = run_agent(
+    let (answer, persistable) = run_agent_with_status(
         config, prompt, &messages, &mut grant, write_path, true, confirm,
     )?;
+    if persistable && config.memory_enabled {
+        let store = config
+            .memory
+            .as_ref()
+            .ok_or_else(|| io::Error::other("Memory is enabled but its store is unavailable"))?;
+        store
+            .lock()
+            .map_err(|_| io::Error::other("Memory store lock poisoned"))?
+            .save_exchange(prompt, &answer, tool_turn)
+            .map_err(|error| io::Error::other(format!("Memory persistence failed: {error}")))?;
+    }
     let mut history = conversation()
         .lock()
         .map_err(|_| io::Error::other("AgentContext lock poisoned"))?;
@@ -116,7 +127,7 @@ enum CheckedCall {
     WriteAlreadyDone,
 }
 
-fn run_agent(
+fn run_agent_with_status(
     config: &AgentConfig,
     prompt: &str,
     messages: &[ChatMessage],
@@ -124,7 +135,7 @@ fn run_agent(
     write_path: Option<&Path>,
     other_tools: bool,
     confirm: &mut dyn FnMut(&str) -> io::Result<bool>,
-) -> AgentResult<String> {
+) -> AgentResult<(String, bool)> {
     let (inspect_enabled, open_enabled) = if other_tools {
         tool_relevance(prompt)
     } else {
@@ -336,13 +347,38 @@ fn run_agent(
         }
     })();
     match run {
-        Ok(text) => Ok(text),
-        Err(error) if !action_outcomes.is_empty() => Ok(format!(
-            "Action outcomes: {}; agent continuation failed: {error}",
-            action_outcomes.join("; ")
+        Ok(text) => Ok((text, !action_failed)),
+        Err(error) if !action_outcomes.is_empty() => Ok((
+            format!(
+                "Action outcomes: {}; agent continuation failed: {error}",
+                action_outcomes.join("; ")
+            ),
+            false,
         )),
         Err(error) => Err(error),
     }
+}
+
+#[cfg(test)]
+fn run_agent(
+    config: &AgentConfig,
+    prompt: &str,
+    messages: &[ChatMessage],
+    grant: &mut Option<ReadGrant>,
+    write_path: Option<&Path>,
+    other_tools: bool,
+    confirm: &mut dyn FnMut(&str) -> io::Result<bool>,
+) -> AgentResult<String> {
+    run_agent_with_status(
+        config,
+        prompt,
+        messages,
+        grant,
+        write_path,
+        other_tools,
+        confirm,
+    )
+    .map(|(answer, _)| answer)
 }
 
 #[cfg(test)]
@@ -377,6 +413,7 @@ mod tests {
     use std::fs;
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::{TcpListener, TcpStream};
+    use std::os::unix::fs::PermissionsExt;
     use std::thread;
     use std::time::Duration;
 
@@ -434,7 +471,321 @@ mod tests {
                 listener.local_addr().unwrap()
             ),
             budget: ContextBudget::new(65536, 512, 512),
+            memory_enabled: false,
+            memory: None,
         }
+    }
+
+    fn enabled_config(listener: &TcpListener, path: &Path) -> AgentConfig {
+        let mut config = test_config(listener);
+        config.memory_enabled = true;
+        config.memory = Some(std::sync::Arc::new(Mutex::new(
+            crate::memory::MemoryStore::open_at(path).unwrap(),
+        )));
+        config
+    }
+
+    fn private_tempdir() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        dir
+    }
+
+    fn stored_rows(path: &Path) -> Vec<(String, String, i64)> {
+        let connection = rusqlite::Connection::open(path).unwrap();
+        let mut query = connection
+            .prepare("SELECT user_message, final_answer, tool_backed FROM exchanges ORDER BY id")
+            .unwrap();
+        query
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    }
+
+    #[test]
+    fn opted_in_normal_ask_saves_one_complete_pair() {
+        let dir = private_tempdir();
+        let path = dir.path().join("memory.db");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let config = enabled_config(&listener, &path);
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = mock_request(&mut stream);
+            mock_response(
+                &mut stream,
+                "200 OK",
+                &text_reply("final answer").to_string(),
+            );
+        });
+        let prompt = "normal durable question";
+        assert_eq!(ask(&config, prompt).unwrap(), "final answer");
+        server.join().unwrap();
+        assert_eq!(
+            stored_rows(&path),
+            vec![(prompt.into(), "final answer".into(), 0)]
+        );
+    }
+
+    #[test]
+    fn disabled_ask_keeps_working_history_without_creating_a_database() {
+        let dir = private_tempdir();
+        let path = dir.path().join("memory.db");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let config = test_config(&listener);
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = mock_request(&mut stream);
+            mock_response(
+                &mut stream,
+                "200 OK",
+                &text_reply("unsaved answer").to_string(),
+            );
+        });
+        assert_eq!(
+            ask(&config, "disabled memory question").unwrap(),
+            "unsaved answer"
+        );
+        server.join().unwrap();
+        assert!(!path.exists());
+        let current = conversation()
+            .lock()
+            .unwrap()
+            .build_prompt("next", &config.budget)
+            .unwrap();
+        assert!(
+            serde_json::to_string(&current)
+                .unwrap()
+                .contains("disabled memory question")
+        );
+    }
+
+    #[test]
+    fn tool_backed_ask_saves_only_original_prompt_and_final_answer() {
+        let dir = private_tempdir();
+        let path = dir.path().join("memory.db");
+        let selected = dir.path().join("selected.txt");
+        fs::write(&selected, "private tool result").unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let config = enabled_config(&listener, &path);
+        let server = thread::spawn(move || {
+            for round in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let request = mock_request(&mut stream);
+                let response = if round == 0 {
+                    tool_call("read", r#"{"path":"selected.txt"}"#)
+                } else {
+                    assert!(request.to_string().contains("private tool result"));
+                    text_reply("final summary")
+                };
+                mock_response(&mut stream, "200 OK", &response.to_string());
+            }
+        });
+        let prompt = "Summarize the selected file";
+        assert_eq!(
+            ask_with_file(&config, prompt, &selected).unwrap(),
+            "final summary"
+        );
+        server.join().unwrap();
+        assert_eq!(
+            stored_rows(&path),
+            vec![(prompt.into(), "final summary".into(), 1)]
+        );
+    }
+
+    #[test]
+    fn approved_selected_write_saves_only_the_completed_turn() {
+        let dir = private_tempdir();
+        let path = dir.path().join("memory.db");
+        let output = dir.path().join("note.txt");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let config = enabled_config(&listener, &path);
+        let server = thread::spawn(move || {
+            for round in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let _ = mock_request(&mut stream);
+                let response = if round == 0 {
+                    tool_call("write", r#"{"content":"approved note"}"#)
+                } else {
+                    text_reply("The note is saved")
+                };
+                mock_response(&mut stream, "200 OK", &response.to_string());
+            }
+        });
+        let prompt = "Write my selected note";
+        let answer = ask_selected(&config, prompt, None, Some(&output), &mut |_| Ok(true)).unwrap();
+        server.join().unwrap();
+        assert_eq!(fs::read_to_string(&output).unwrap(), "approved note");
+        assert_eq!(stored_rows(&path), vec![(prompt.into(), answer, 1)]);
+    }
+
+    #[test]
+    fn failed_or_denied_turns_do_not_save_successful_pairs() {
+        let dir = private_tempdir();
+        let path = dir.path().join("memory.db");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let config = enabled_config(&listener, &path);
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = mock_request(&mut stream);
+            mock_response(
+                &mut stream,
+                "200 OK",
+                r#"{"choices":[{"message":{"content":null}}]}"#,
+            );
+        });
+        assert!(ask(&config, "incomplete model response").is_err());
+        server.join().unwrap();
+        assert!(stored_rows(&path).is_empty());
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut denied_config = test_config(&listener);
+        denied_config.memory_enabled = true;
+        denied_config.memory = config.memory.clone();
+        let server = thread::spawn(move || {
+            for round in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let _ = mock_request(&mut stream);
+                let response = if round == 0 {
+                    tool_call("open", r#"{"kind":"url","url":"https://example.com"}"#)
+                } else {
+                    text_reply("I did not open it")
+                };
+                mock_response(&mut stream, "200 OK", &response.to_string());
+            }
+        });
+        let response = ask_selected(&denied_config, "Open the website", None, None, &mut |_| {
+            Ok(false)
+        })
+        .unwrap();
+        assert!(response.contains("User denied"));
+        server.join().unwrap();
+        assert!(stored_rows(&path).is_empty());
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut aborted_config = test_config(&listener);
+        aborted_config.memory_enabled = true;
+        aborted_config.memory = config.memory.clone();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = mock_request(&mut stream);
+            mock_response(
+                &mut stream,
+                "200 OK",
+                &tool_call("open", r#"{"kind":"url","url":"https://example.com"}"#).to_string(),
+            );
+        });
+        assert!(
+            ask_selected(&aborted_config, "Open the website", None, None, &mut |_| {
+                Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "approval timed out",
+                ))
+            })
+            .is_err()
+        );
+        server.join().unwrap();
+        assert!(stored_rows(&path).is_empty());
+    }
+
+    #[test]
+    fn database_failure_after_approved_write_reports_error_without_repeating_action() {
+        let dir = private_tempdir();
+        let path = dir.path().join("memory.db");
+        let output = dir.path().join("note.txt");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let config = enabled_config(&listener, &path);
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute_batch("CREATE TRIGGER reject_new BEFORE INSERT ON exchanges BEGIN SELECT RAISE(ABORT, 'test transaction failure'); END;")
+            .unwrap();
+        let server = thread::spawn(move || {
+            for round in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let _ = mock_request(&mut stream);
+                let response = if round == 0 {
+                    tool_call("write", r#"{"content":"approved bytes"}"#)
+                } else {
+                    text_reply("The note was written")
+                };
+                mock_response(&mut stream, "200 OK", &response.to_string());
+            }
+        });
+        let prompt = "Write the selected note";
+        let mut approvals = 0;
+        let error = ask_selected(&config, prompt, None, Some(&output), &mut |_| {
+            assert!(config.memory.as_ref().unwrap().try_lock().is_ok());
+            approvals += 1;
+            Ok(true)
+        })
+        .err()
+        .unwrap();
+        assert!(error.to_string().contains("Memory persistence failed"));
+        assert_eq!(approvals, 1);
+        assert_eq!(fs::read_to_string(&output).unwrap(), "approved bytes");
+        assert!(stored_rows(&path).is_empty());
+        let history = conversation()
+            .lock()
+            .unwrap()
+            .build_prompt("next", &config.budget)
+            .unwrap();
+        assert!(!serde_json::to_string(&history).unwrap().contains(prompt));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn serialized_turns_keep_order_without_holding_database_lock_during_http() {
+        use std::sync::mpsc;
+
+        let dir = private_tempdir();
+        let path = dir.path().join("memory.db");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let config = std::sync::Arc::new(enabled_config(&listener, &path));
+        let (first_seen_tx, first_seen_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let server = thread::spawn(move || {
+            let (mut first, _) = listener.accept().unwrap();
+            let body = mock_request(&mut first);
+            assert!(body.to_string().contains("first serialized question"));
+            first_seen_tx.send(()).unwrap();
+            release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            mock_response(
+                &mut first,
+                "200 OK",
+                &text_reply("first answer").to_string(),
+            );
+
+            let (mut second, _) = listener.accept().unwrap();
+            let body = mock_request(&mut second);
+            assert!(body.to_string().contains("second serialized question"));
+            mock_response(
+                &mut second,
+                "200 OK",
+                &text_reply("second answer").to_string(),
+            );
+        });
+        let first_config = std::sync::Arc::clone(&config);
+        let first = thread::spawn(move || ask(&first_config, "first serialized question").unwrap());
+        first_seen_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(config.memory.as_ref().unwrap().try_lock().is_ok());
+        let second_config = std::sync::Arc::clone(&config);
+        let second =
+            thread::spawn(move || ask(&second_config, "second serialized question").unwrap());
+        release_tx.send(()).unwrap();
+        assert_eq!(first.join().unwrap(), "first answer");
+        assert_eq!(second.join().unwrap(), "second answer");
+        server.join().unwrap();
+        assert_eq!(
+            stored_rows(&path),
+            vec![
+                ("first serialized question".into(), "first answer".into(), 0),
+                (
+                    "second serialized question".into(),
+                    "second answer".into(),
+                    0
+                ),
+            ]
+        );
     }
 
     #[test]
@@ -622,6 +973,8 @@ mod tests {
             model: "test-model".into(),
             endpoint: format!("http://{address}/v1/chat/completions"),
             budget: ContextBudget::new(65536, 512, 512),
+            memory_enabled: false,
+            memory: None,
         };
 
         let context = AgentContext::new();
@@ -803,6 +1156,8 @@ mod tests {
             model: "test-model".into(),
             endpoint: "http://127.0.0.1:1/v1/chat/completions".into(),
             budget: ContextBudget::new(1, 0, 0),
+            memory_enabled: false,
+            memory: None,
         };
 
         let error = ask(&config, "Latest").err().unwrap();

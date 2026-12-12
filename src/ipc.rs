@@ -552,6 +552,8 @@ mod tests {
             model: "test-model".into(),
             endpoint: "http://127.0.0.1:1234/v1/chat/completions".into(),
             budget: ContextBudget::new(8192, 512, 512),
+            memory_enabled: false,
+            memory: None,
         })
     }
 

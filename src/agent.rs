@@ -1,7 +1,7 @@
 use crate::config::{AgentConfig, AgentPaths};
 use std::io;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -10,6 +10,7 @@ use signal_hook::flag;
 use tracing::{debug, info};
 
 use crate::ipc::IpcServer;
+use crate::memory::MemoryStore;
 
 pub struct Agent {
     name: String,
@@ -33,7 +34,10 @@ impl Agent {
         // Start the IPC server
         // Load configuration once at daemon startup
         let paths = AgentPaths::new().map_err(io::Error::other)?;
-        let settings = AgentConfig::load(&paths)?;
+        let mut settings = AgentConfig::load(&paths)?;
+        if settings.memory_enabled {
+            settings.memory = Some(Arc::new(Mutex::new(MemoryStore::open_for_paths(&paths)?)));
+        }
         let config = Arc::new(settings);
 
         // Start the IPC server with shared configuration

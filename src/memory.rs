@@ -1,13 +1,11 @@
-//! Private SQLite foundation. The daemon does not open or write this store yet.
-
-#![allow(dead_code)] // The staged API is exercised by isolated tests until persistence is enabled.
+//! Private SQLite transcript store, opened only when memory is enabled.
 
 use std::fs::{self, OpenOptions};
 use std::io;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::Path;
 
-use rusqlite::{Connection, OpenFlags, OptionalExtension};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 
 use crate::config::AgentPaths;
 
@@ -18,6 +16,9 @@ const SCHEMA: &str = "CREATE TABLE exchanges (\
     final_answer TEXT NOT NULL, \
     tool_backed INTEGER NOT NULL CHECK (tool_backed IN (0, 1))\
 )";
+const MAX_EXCHANGES: i64 = 500;
+const MAX_PROMPT_BYTES: usize = 4096;
+const MAX_ANSWER_BYTES: usize = 32 * 1024;
 
 pub(crate) struct MemoryStore {
     connection: Connection,
@@ -117,7 +118,7 @@ impl MemoryStore {
         Ok(Self { connection })
     }
 
-    /// Reserved for the later opt-in persistence stage; never called at daemon startup today.
+    /// Called at daemon startup only when memory is explicitly enabled.
     pub(crate) fn open_for_paths(paths: &AgentPaths) -> io::Result<Self> {
         let parent = paths
             .memory_dir()
@@ -139,6 +140,39 @@ impl MemoryStore {
             }
         }
         Self::open_at(paths.memory_db())
+    }
+
+    pub(crate) fn save_exchange(
+        &mut self,
+        prompt: &str,
+        final_answer: &str,
+        tool_backed: bool,
+    ) -> io::Result<()> {
+        if prompt.trim().is_empty()
+            || final_answer.trim().is_empty()
+            || prompt.len() > MAX_PROMPT_BYTES
+            || final_answer.len() > MAX_ANSWER_BYTES
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Completed exchange is empty or exceeds the memory size limit",
+            ));
+        }
+        let transaction = self.connection.transaction().map_err(db_error)?;
+        transaction
+            .execute(
+                "INSERT INTO exchanges (user_message, final_answer, tool_backed) VALUES (?1, ?2, ?3)",
+                params![prompt, final_answer, i64::from(tool_backed)],
+            )
+            .map_err(db_error)?;
+        transaction
+            .execute(
+                "DELETE FROM exchanges WHERE id NOT IN (SELECT id FROM exchanges ORDER BY id DESC LIMIT ?1)",
+                [MAX_EXCHANGES],
+            )
+            .map_err(db_error)?;
+        transaction.commit().map_err(db_error)?;
+        Ok(())
     }
 }
 
@@ -303,5 +337,79 @@ mod tests {
         fs::write(&wal, "unexpected").unwrap();
         fs::set_permissions(&wal, fs::Permissions::from_mode(0o600)).unwrap();
         assert!(MemoryStore::open_at(&path).is_err());
+    }
+
+    #[test]
+    fn saves_complete_pairs_and_prunes_oldest_pairs() {
+        let dir = private_dir();
+        let path = dir.path().join("memory.db");
+        let mut store = MemoryStore::open_at(&path).unwrap();
+        store.save_exchange("first", "final", false).unwrap();
+        for n in 1..=MAX_EXCHANGES {
+            store
+                .save_exchange(&format!("user {n}"), "answer", true)
+                .unwrap();
+        }
+        drop(store);
+        let reopened = MemoryStore::open_at(&path).unwrap();
+        let (count, first_id, last_id): (i64, i64, i64) = reopened
+            .connection
+            .query_row(
+                "SELECT count(*), min(id), max(id) FROM exchanges",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!((count, first_id, last_id), (MAX_EXCHANGES, 2, 501));
+        let last: (String, String, i64) = reopened
+            .connection
+            .query_row(
+                "SELECT user_message, final_answer, tool_backed FROM exchanges WHERE id = ?1",
+                [last_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(last, ("user 500".into(), "answer".into(), 1));
+    }
+
+    #[test]
+    fn retention_failure_rolls_back_the_new_pair() {
+        let dir = private_dir();
+        let mut store = MemoryStore::open_at(&dir.path().join("memory.db")).unwrap();
+        store
+            .connection
+            .execute_batch(&format!(
+                "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n WHERE x < {MAX_EXCHANGES}) \
+                 INSERT INTO exchanges (user_message, final_answer, tool_backed) SELECT 'old', 'answer', 0 FROM n; \
+                 CREATE TRIGGER block_retention BEFORE DELETE ON exchanges BEGIN SELECT RAISE(ABORT, 'retention failure'); END;"
+            ))
+            .unwrap();
+        let error = store.save_exchange("new", "answer", false).unwrap_err();
+        assert!(error.to_string().contains("retention failure"));
+        let (count, new_count): (i64, i64) = store
+            .connection
+            .query_row(
+                "SELECT count(*), sum(user_message = 'new') FROM exchanges",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((count, new_count), (MAX_EXCHANGES, 0));
+    }
+
+    #[test]
+    fn rejects_oversized_exchange_without_truncation() {
+        let dir = private_dir();
+        let mut store = MemoryStore::open_at(&dir.path().join("memory.db")).unwrap();
+        assert!(
+            store
+                .save_exchange("prompt", &"a".repeat(MAX_ANSWER_BYTES + 1), false)
+                .is_err()
+        );
+        let count: i64 = store
+            .connection
+            .query_row("SELECT count(*) FROM exchanges", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 0);
     }
 }
