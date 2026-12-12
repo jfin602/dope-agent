@@ -4,7 +4,7 @@
 
 **MVP 3:** basic local transcript persistence follows the desktop and safe-action slices. Successful user/assistant pairs are saved atomically in SQLite at `~/.config/dope-agent/memory.db`; a recent, bounded window is restored at startup; simple inspect and delete controls are present. Failed or cancelled turns are not recorded as successful exchanges. The existing prompt budget still applies. The first retention limit is 500 complete pairs and storage failures surface clearly.
 
-**Later:** topic routing, automatic summaries, semantic facts, embeddings, consolidation, richer correction/forget and private-mode policy. The detailed sections below are design options for later work, not prerequisites for MVP 1 or basic transcript storage.
+**MVP 5 — intelligent memory (planned, core product):** topic routing, indexed retrieval, semantic facts, summaries, bounded consolidation, correction/forget and private-mode policy. The detailed sections below guide that phase; embeddings remain optional pending measured retrieval benefit. MVP 4 voice and text share the existing daemon and storage; do not create a voice transcript database.
 
 ## User experience and invariants
 
@@ -33,7 +33,7 @@ The original user prompt and final answer are saved only after the model finishe
 
 Deletion prevents a record from returning through live context or normal restart, but SQLite deletion is not cryptographic erasure. Rollback journals, backups and filesystem remnants may retain recoverable bytes. There is no automatic backup or schema migration beyond version 1. The inspector does not expose full transcripts by default; previews can still contain private text, and a saved final answer can quote selected-file content.
 
-MVP 3 persistence uses SQLite through `rusqlite`, transactions and the smallest schema needed for successful exchanges and deletion. Add indexed lookup, SQLite FTS5 and local embeddings only after a concrete retrieval need; derived indexes are rebuildable and not authoritative memory. No remote vector DB is needed.
+MVP 3 persistence uses SQLite through `rusqlite`, transactions and the smallest schema needed for successful exchanges and deletion. MVP 5 adds indexed lookup and SQLite FTS5 because relevance-based recall beyond the five recent exchanges is a core requirement; local embeddings are optional only after benchmark evidence. Derived indexes are rebuildable and not authoritative memory. No remote vector DB is needed.
 
 ## Later logical data model (not an MVP 3 schema)
 
@@ -85,3 +85,7 @@ After successful turns, enqueue bounded jobs to summarize older episodes, propos
 ## Later acceptance fixtures
 
 Use a fake provider that records input messages and returns deterministic responses. Test same-daemon and restarted recall; two independent topics and return to A; unrelated archives omitted; budget enforcement; stable ordering under concurrent requests; failed and cancelled turns; corrections and deletion including stale jobs; private-mode absence on disk and in later prompts; corrupted or unavailable storage; repeated consolidation; and interactive priority. Real model tests supplement these with subjective answer quality and measured latency.
+
+## Voice and long-term recall acceptance
+
+Finalized valid voice input is one ordinary Ask; only successfully completed eligible exchanges enter durable memory under existing opt-in policy. Partial transcripts, cancelled turns, reasoning, raw audio and queued playback are not durable exchanges. Interrupting playback alone does not delete an already completed answer; do not assume unplayed content was heard. MVP 5 must explicitly distinguish user-stated facts, observed tool evidence and assistant claims, rank with source IDs/timestamps, invalidate corrections/deletions and prevent stale jobs from resurrecting forgotten records. Revisit the 500-pair retention limit using bounded, user-configurable policy and migration evidence rather than removing it without limits. See [PRINCIPLES.md](PRINCIPLES.md) and [VOICE.md](VOICE.md).

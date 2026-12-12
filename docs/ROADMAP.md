@@ -1,14 +1,14 @@
-# Dope Agent: MVP-first roadmap — Slint desktop UI
+# Dope Agent: voice-first MVP roadmap
 
 ## Product goal and current baseline
 
-Build one local-first assistant for Linux Mint/X11. A configurable global shortcut summons a small popup; the user types a request, sees a local model response, and can dismiss and reopen the popup without resetting the daemon's working conversation. The daemon owns conversation state. Clients are replaceable; there is no mandatory chat or session selector.
+Build one local-first, general-purpose personal assistant for Linux Mint/Cinnamon/X11, not a coding agent. [Voice, Memory, Speed and Accuracy](PRINCIPLES.md) are the core product. A global shortcut summons the same persistent assistant for spoken interaction; text and the Slint popup remain useful fallbacks. The daemon owns conversation state. Clients are replaceable; there is no mandatory chat or session selector. A perpetual daemon does not imply a perpetually recording microphone.
 
 **Implemented in source:** the `run`, `ask`, `ask --file`, `memory list/delete`, `ping`, `uptime`, `help`, `version`, and `desktop` commands; one daemon with JSON-over-Unix-socket IPC; blocking requests to a configured local chat-completion endpoint; a five-exchange in-memory history; and bounded prompt selection that preserves the latest request. A selected-file command requires a successful authorized `read` before accepting a model answer; `inspect`, `open` and `write` are also implemented in source. `config.env` loading and path derivation exist, but config-file creation and a tracked service unit do not; the IPC socket is mode 0600 and checks the same-user peer. The user has an installed desktop executable and Cinnamon shortcut; this pass has not installed its new source build. See [ARCHITECTURE.md](ARCHITECTURE.md).
 
 **UI decision:** Slint is selected for the real desktop interface from the first lesson; do not build a disposable Zenity dialog first. The .slint layer renders the GUI, Rust handles window logic/IPC, and the existing daemon handles inference. See [Slint's Rust integration guide](https://docs.slint.dev/latest/docs/rust/slint/).
 
-**First functional vertical slice:** Slint popup → existing IPC → local LLM → visible response in the same window. The window controls and activation path are implemented; full live model and installed-desktop acceptance is still open. MVP 3 opt-in SQLite writes, bounded restart recall and user-controlled inspection/deletion are present; voice and topic routing follow later milestones. Controlled actions are now in the source.
+**First functional vertical slice:** Slint popup → existing IPC → local LLM → visible response in the same window. The window controls and activation path are implemented; full live model and installed-desktop acceptance is still open. MVP 3 opt-in SQLite writes, bounded restart recall and user-controlled inspection/deletion are present; voice follows immediately in MVP 4 and topic routing in MVP 5. Controlled actions are now in the source.
 
 | Status for the first slice | Requirements |
 | --- | --- |
@@ -25,9 +25,12 @@ Build one local-first assistant for Linux Mint/X11. A configurable global shortc
 | **MVP 1 — interactive desktop assistant** | Slint frameless popup, corner placement and drag handle, independent always-on-top Pin and workspace-sticky toggles (X11/Cinnamon-specific for Sticky), Cinnamon shortcut, text entry, daemon IPC, in-window reply, dismiss/reopen, busy/error states | Summon, ask, see a response in the Slint window, dismiss/reopen retaining daemon context; verify corner/drag and independent Pin/Sticky behavior on Mint/Cinnamon/X11 |
 | **MVP 2 — Rust-native Pi-style tool agent** | Structured tool calls/results, a bounded model → tool → model loop, a real authorized `read` tool, then `inspect`, `open` and `write` under Rust policy | Given an explicitly authorized project README, the model requests `read`; Rust returns actual bounded file contents; the model answers accurately. Unauthorized calls fail closed and approved actions report observed results. |
 | **MVP 3 — basic persistent memory** | SQLite `~/.config/dope-agent/memory.db`, successful-exchange transactions, recent-history restore, existing prompt budget, inspect and delete controls | A synthetic fact from a successful exchange is available after daemon restart, while the model prompt remains bounded |
-| **MVP 4 — refine the experience** | Better popup usability, clear loading/error/cancellation states, policy-bound multi-step actions, permission-controlled active-app context, and measured responsiveness | Everyday Mint/X11 tasks remain usable; cancellation and failures are clear and resource use stays bounded |
+| **MVP 4 — voice experience** | Configurable local Moonshine STT and Pocket TTS, push-to-talk, shared Ask path, streaming eligible answer phrases, exact-turn cancellation and hotkey integration | Real microphone-to-speaker interactions on Mint/X11; text fallback, no microphone outside capture, measured warm/cold latency and safe interruption; [VOICE.md](VOICE.md) |
+| **MVP 5 — intelligent memory** | Safe schema migration, FTS5, ranked retrieval, temporal queries, topics, provenance, corrections, retention, bounded consolidation and authorized document indexing | Old relevant facts retrieved, corrected/deleted facts absent, unrelated evidence excluded, restart and privacy fixtures pass |
+| **MVP 6 — assistant qualification** | Repeatable general-assistant benchmark: recognition, voice latency, grounded answers, recall, reliability, tools and resource use | Report reproducible accuracy and latency distributions with explicit failures; real everyday assistant tasks |
+| **MVP 7 — computer awareness** | Opt-in active-app and environmental context, bounded useful multi-step actions | Revocable permissions, no capture while disabled, evidence-backed outcomes |
 
-Voice, speech synthesis, topic routing, summaries, semantic facts, embeddings, passive observation, other desktops, and release packaging follow measured need after these milestones. No unrestricted model-generated shell execution in the default assistant. A future separately enabled coding mode is an open decision, not an MVP 2 commitment. Model output may propose tools, but Rust checks scopes/permissions and approves side effects. [TOOLS.md](TOOLS.md) is authoritative.
+Wake words, always-listening/full-duplex audio, embeddings without demonstrated benefit, other desktops and release packaging remain deferred. No unrestricted model-generated shell execution or coding-agent expansion. Model output may propose tools, but Rust checks scopes/permissions and approves side effects. [TOOLS.md](TOOLS.md) is authoritative.
 
 ## MVP 1 implementation decisions — Slint is locked
 
@@ -51,7 +54,7 @@ The CLI-to-provider path exists. Existing IPC frames are capped at 4096 bytes; a
 - **Limits:** four tool rounds, eight calls, 64 KiB provider reply, 8192-byte argument string/result, 4096-byte read prefix, 2048-byte write content and a conservative full-request budget check. Complete call/result pairs stay transient; previous tool-backed answers are omitted from later tool-enabled turns.
 - **Permissions:** selected paths come from an authenticated same-user IPC client, never from model text. `open` and `write` require precise one-use approval with a 60-second expiry. No arbitrary shell tool.
 - **Evidence:** all-target source checks and 60 tests passed. An isolated live LM Studio run completed selected README read and system inspection, denied a write without a file, and approved a temporary note whose bytes were verified. Approved launch and post-fix repeated graphical turns remain unqualified; source-build Slint path entry and write approval/denial were exercised on Cinnamon/X11; the installed daemon has not been replaced. See [TOOLS.md](TOOLS.md).
-- **Next course phase:** MVP 4.1 polishes status and cancellation. MVP 3 memory controls are user-initiated IPC operations, separate from the four model-facing tools.
+- **Next course phase:** MVP 4.1 verifies voice runtime connectivity and configuration; see [VOICE.md](VOICE.md) and [tasks/mvp4](tasks/mvp4/README.md). MVP 3 memory controls are user-initiated IPC operations, separate from the four model-facing tools.
 
 ## MVP 3 qualification (2026-12-12)
 

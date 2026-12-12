@@ -57,3 +57,28 @@ Current resolution: built-in defaults are overridden by values in `config.env`; 
 - **Later:** decide whether environment overrides are needed; verify service startup from any working directory and harden file ownership/permissions.
 
 Automated tests and isolated qualification use temporary agent homes; the installed service was not replaced. See [ARCHITECTURE.md](ARCHITECTURE.md), [MEMORY.md](MEMORY.md), [ROADMAP.md](ROADMAP.md), [COURSE.md](COURSE.md), [../AGENTS.md](../AGENTS.md), and [../README.md](../README.md).
+
+## MVP 4 voice configuration — planned, not yet supported
+
+Extend the existing KEY=VALUE parser (no shell interpolation or executable config). Independently select speech recognition and synthesis provider, model, endpoint and device, plus capture/playback device and push-to-talk behavior. Read-only startup configuration remains in the same agent home. The desktop client and daemon must use a consistent validated snapshot; speech failure must not disable text Ask.
+
+Illustrative proposed keys (actual model IDs and endpoint values must come from the installed runtime in P1; blank values are placeholders, not deployable defaults):
+
+~~~dotenv
+DOPE_VOICE_ENABLED=false
+DOPE_VOICE_MODE=push-to-talk
+DOPE_STT_PROVIDER=voice-lab
+DOPE_STT_MODEL=Moonshine English Small Streaming
+DOPE_STT_DEVICE=cpu
+DOPE_STT_ENDPOINT=
+DOPE_TTS_PROVIDER=pocket-tts
+DOPE_TTS_MODEL=
+DOPE_TTS_DEVICE=cpu
+DOPE_TTS_ENDPOINT=
+DOPE_TTS_VOICE=
+DOPE_TTS_SPEED=1.0
+DOPE_AUDIO_INPUT=default
+DOPE_AUDIO_OUTPUT=default
+~~~
+
+Voice is the product's primary interface but microphone activation is explicit; existing installations must retain text-only behavior when voice is unconfigured or disabled. Once explicitly configured and enabled, voice is the preferred interaction mode. Settings are requests, not proof of loaded model/device: expose actual verified identity and mismatch/unavailable states. No hardcoded ports, speculative IDs, automatic downloads, implicit remote fallback, or silent provider switches. Require exact approved loopback HTTP routes, explicit port, no credentials/query/fragment/redirect, bounded timeouts and payloads. Validate optional voice/speed only when the runtime supports them; do not silently ignore unsupported non-default values. Prefer CPU STT/TTS to preserve GPU resources, but measure on target hardware. Keep memory opt-in unchanged. [VOICE.md](VOICE.md) and [P1](tasks/mvp4/01-runtime-and-config.md) define the verification gate.
