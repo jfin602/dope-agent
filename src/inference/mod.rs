@@ -23,6 +23,7 @@ pub(crate) fn ask(
         &messages,
         config.budget.reserved_output,
         false,
+        &[],
     );
     let answer = match provider::complete(&config.endpoint, &body)? {
         provider::ProviderReply::Text(text) => text,

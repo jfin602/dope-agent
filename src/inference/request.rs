@@ -8,6 +8,7 @@ pub(super) fn build(
     messages: &[ChatMessage],
     reserved_output: usize,
     read_enabled: bool,
+    turn_messages: &[Value],
 ) -> Value {
     let mut body = json!({
         "model": model,
@@ -15,6 +16,11 @@ pub(super) fn build(
         "max_tokens": reserved_output,
         "stream": false
     });
+
+    body["messages"]
+        .as_array_mut()
+        .expect("Request messages must be a JSON array")
+        .extend_from_slice(turn_messages);
 
     // Only advertise read when Rust has enabled it.
     if read_enabled {
@@ -66,6 +72,39 @@ mod tests {
     use crate::context::context_budget::ContextBudget;
 
     #[test]
+    fn includes_temporary_tool_messages() {
+        let context = AgentContext::new();
+
+        let messages = context
+            .build_prompt("Read README.md", &ContextBudget::new(8192, 512, 512))
+            .unwrap();
+
+        let extra = vec![
+            json!({
+                "role": "assistant",
+                "content": null,
+                "tool_calls": [{
+                    "id": "call_001",
+                    "type": "function",
+                    "function": {
+                        "name": "read",
+                        "arguments": "{\"path\":\"README.md\"}"
+                    }
+                }]
+            }),
+            tool_result("call_001", "README contents"),
+        ];
+
+        let body = build("test-model", &messages, 512, true, &extra);
+
+        let result = body["messages"].as_array().unwrap();
+
+        assert_eq!(result.len(), messages.len() + extra.len());
+        assert_eq!(result[result.len() - 2], extra[0]);
+        assert_eq!(result[result.len() - 1], extra[1]);
+    }
+
+    #[test]
     fn builds_tool_result_message() {
         let message = tool_result("call_001", "Hello from Dope Agent!");
 
@@ -83,9 +122,9 @@ mod tests {
             .build_prompt("Latest question", &ContextBudget::new(8192, 512, 512))
             .unwrap();
 
-        // Verify ordinary chat still works without tools.
+        // Normal chat: no tools and no temporary messages.
         assert_eq!(
-            build("configured-model", &messages, 1024, false),
+            build("configured-model", &messages, 1024, false, &[]),
             json!({
                 "model": "configured-model",
                 "messages": [
@@ -101,13 +140,13 @@ mod tests {
 
         // Disabled tools must not appear in the request.
         assert!(
-            build("test-model", &messages, 512, false)
+            build("test-model", &messages, 512, false, &[])
                 .get("tools")
                 .is_none()
         );
 
         // When enabled, the read tool must be advertised.
-        let enabled = build("test-model", &messages, 512, true);
+        let enabled = build("test-model", &messages, 512, true, &[]);
 
         assert_eq!(enabled["tools"][0]["function"]["name"], "read");
 

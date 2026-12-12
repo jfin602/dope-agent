@@ -44,6 +44,18 @@ impl ToolCall {
             && serde_json::from_str::<Value>(&self.function.arguments)
                 .is_ok_and(|args| args.is_object())
     }
+
+    pub(super) fn id(&self) -> &str {
+        &self.id
+    }
+
+    pub(super) fn name(&self) -> &str {
+        &self.function.name
+    }
+
+    pub(super) fn arguments(&self) -> &str {
+        &self.function.arguments
+    }
 }
 
 #[derive(Deserialize)]
