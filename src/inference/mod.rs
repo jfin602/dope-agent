@@ -54,6 +54,61 @@ pub(crate) fn ask(
     Ok(answer)
 }
 
+const MAX_TOOL_ROUNDS: usize = 4;
+
+fn run_read_agent(
+    config: &AgentConfig,
+    messages: &[crate::context::agent_context::ChatMessage],
+    grant: &mut crate::tools::read::ReadGrant,
+) -> Result<String, Box<dyn Error + Send + Sync>> {
+    let mut turn_messages = Vec::<serde_json::Value>::new();
+    let mut completed_rounds = 0;
+
+    loop {
+        let body = request::build(
+            &config.model,
+            messages,
+            config.budget.reserved_output,
+            true,
+            &turn_messages,
+        );
+
+        let available = config
+            .budget
+            .available_input()
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+
+        if serde_json::to_vec(&body)?.len() > available {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Agent tool context exceeds input budget",
+            )
+            .into());
+        }
+
+        match provider::complete(&config.endpoint, &body)? {
+            provider::ProviderReply::Text(text) => {
+                return Ok(text);
+            }
+
+            provider::ProviderReply::ToolCalls(calls) => {
+                if completed_rounds >= MAX_TOOL_ROUNDS {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "Maximum tool rounds exceeded",
+                    )
+                    .into());
+                }
+
+                let results = execute_read_round(&calls, grant)?;
+
+                turn_messages.extend(results);
+                completed_rounds += 1;
+            }
+        }
+    }
+}
+
 fn execute_read_round(
     calls: &[provider::ToolCall],
     grant: &mut crate::tools::read::ReadGrant,
