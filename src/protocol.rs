@@ -6,6 +6,7 @@ pub enum Request {
     Ping,
     Uptime,
     Ask { prompt: String },
+    AskWithFile { prompt: String, path: String },
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -28,6 +29,10 @@ mod tests {
             Request::Uptime,
             Request::Ask {
                 prompt: "Hello".into(),
+            },
+            Request::AskWithFile {
+                prompt: "Explain this file".into(),
+                path: "/tmp/example.txt".into(),
             },
         ] {
             let json = serde_json::to_vec(&request).unwrap();

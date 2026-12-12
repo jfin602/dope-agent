@@ -235,6 +235,16 @@ fn handle_client(
                 },
             },
 
+            Ok(Request::AskWithFile { prompt, path }) => {
+                match crate::inference::ask_with_file(&config, &prompt, Path::new(&path)) {
+                    Ok(text) => Response::Message { text },
+
+                    Err(error) => Response::Error {
+                        message: format!("Agent request failed: {error}"),
+                    },
+                }
+            }
+
             Err(error) => Response::Error {
                 message: format!("Invalid request: {error}"),
             },
@@ -253,7 +263,7 @@ fn request_at(command: &Request, path: &Path) -> io::Result<Response> {
     let mut stream = UnixStream::connect(path)?;
 
     let timeout = match command {
-        Request::Ask { .. } => Duration::from_secs(150),
+        Request::Ask { .. } | Request::AskWithFile { .. } => Duration::from_secs(150),
         _ => Duration::from_secs(5),
     };
 
