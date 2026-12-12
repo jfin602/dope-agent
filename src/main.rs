@@ -6,6 +6,7 @@ mod desktop;
 mod inference;
 mod ipc;
 mod logging;
+mod memory;
 mod protocol;
 mod tools;
 

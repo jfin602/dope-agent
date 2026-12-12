@@ -14,6 +14,10 @@ slint = { version = "1.19.0", features = ["raw-window-handle-06"] }
 raw-window-handle = "0.6"
 x11rb = { version = "0.13.2", default-features = false, features = ["randr"] }
 libc = "0.2"
+rusqlite = { version = "0.44.0", default-features = false, features = ["bundled"] }
 
 [build-dependencies]
 slint-build = "1.19.0"
+
+[dev-dependencies]
+tempfile = "3.27.0"

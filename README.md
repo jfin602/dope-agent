@@ -6,7 +6,7 @@ The first target is a Linux Mint/Cinnamon/X11 desktop assistant built with **Sli
 
 ## Current state
 
-The source has a CLI, long-running daemon, JSON-over-Unix-socket IPC, bounded worker threads, structured logging, blocking local chat completions, and a Slint desktop client. The desktop has Ask/reply/error states, path fields for per-turn file selection, exact-action approval/denial, a drag header, Pin, X11 Sticky, bottom-left placement, and close-to-hide activation. The CLI supports `ask --file <path>`, `ask --output <path.txt|path.md>`, and both options together. The user’s installed executable and Cinnamon shortcut have **not** been replaced by this source build. The five most recent successful exchanges remain in daemon memory; restarting the daemon loses them. SQLite memory, topic routing, and voice remain future work.
+The source has a CLI, long-running daemon, JSON-over-Unix-socket IPC, bounded worker threads, structured logging, blocking local chat completions, and a Slint desktop client. The desktop has Ask/reply/error states, path fields for per-turn file selection, exact-action approval/denial, a drag header, Pin, X11 Sticky, bottom-left placement, and close-to-hide activation. The CLI supports `ask --file <path>`, `ask --output <path.txt|path.md>`, and both options together. The user’s installed executable and Cinnamon shortcut have **not** been replaced by this source build. The five most recent successful exchanges remain in daemon memory; restarting the daemon loses them. A private SQLite schema/open foundation exists but is not used by inference; topic routing and voice remain future work.
 
 Automated source checks pass. An isolated daemon using the configured LM Studio model completed a selected README read, system inspection, denied write, and approved temporary-file write; exact outcomes are in [TOOLS.md](docs/TOOLS.md). The current desktop approval flow and installed build still need graphical acceptance.
 
@@ -20,7 +20,7 @@ The source implements four model-facing tools: `read` for one user-selected UTF-
 
 ## Locked agent home
 
-Dope Agent uses one per-user home at `~/.config/dope-agent/`: an optional human-editable `config.env`, future SQLite `memory.db`, and optional `logs/`. `AgentPaths` and config-file reading are implemented, but the program does not create these files or the database. The existing IPC socket/lock remain in `$XDG_RUNTIME_DIR`, independent of the current working directory. See [Filesystem/configuration contract](docs/CONFIG.md).
+Dope Agent uses one per-user home at `~/.config/dope-agent/`: an optional human-editable `config.env`, SQLite `memory.db` when persistence is enabled later, and optional `logs/`. `AgentPaths`, config-file reading and an isolated database open API are implemented, but normal startup does not create the database or application directory. The existing IPC socket/lock remain in `$XDG_RUNTIME_DIR`, independent of the current working directory. See [Filesystem/configuration contract](docs/CONFIG.md).
 
 ## Run the current program
 

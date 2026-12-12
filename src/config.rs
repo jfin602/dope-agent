@@ -1,6 +1,7 @@
 use std::env;
 use std::fs;
 use std::io;
+use std::path::Path;
 use std::path::PathBuf;
 
 use crate::context::context_budget::ContextBudget;
@@ -128,10 +129,8 @@ fn parse_tokens(key: &str, value: &str) -> io::Result<usize> {
 }
 
 pub(crate) struct AgentPaths {
-    #[allow(dead_code)]
     root: PathBuf,
     config: PathBuf,
-    #[allow(dead_code)]
     memory: PathBuf,
     #[allow(dead_code)]
     logs: PathBuf,
@@ -152,6 +151,14 @@ impl AgentPaths {
 
     pub(crate) fn read_config(&self) -> io::Result<String> {
         fs::read_to_string(&self.config)
+    }
+
+    pub(crate) fn memory_dir(&self) -> &Path {
+        &self.root
+    }
+
+    pub(crate) fn memory_db(&self) -> &Path {
+        &self.memory
     }
 }
 

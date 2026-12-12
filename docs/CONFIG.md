@@ -1,6 +1,6 @@
 # Agent home and configuration — locked decision
 
-Status: **Approved architectural decision (2026-12-10)**. `AgentPaths` and optional `config.env` parsing are implemented in `src/config.rs`; directory/file creation, permission hardening, SQLite and optional file logs are not. A missing config file uses built-in defaults.
+Status: **Approved architectural decision (2026-12-10)**. `AgentPaths` and optional `config.env` parsing are implemented in `src/config.rs`. A private, versioned SQLite foundation exists in `src/memory.rs`, but the daemon does not open it or create the directory yet. Optional file logs are not implemented. A missing config file uses built-in defaults.
 
 ## One persistent agent home
 
@@ -9,7 +9,7 @@ Dope Agent uses **one default persistent home directory** on the supported Linux
 ```text
 ~/.config/dope-agent/
 ├── config.env       # Optional human-editable model and context-budget settings
-├── memory.db        # Future SQLite unified transcript and derived memories
+├── memory.db        # SQLite schema ready; created only when persistence is enabled later
 └── logs/            # Reserved for optional privacy-safe file logs
 ```
 
@@ -50,7 +50,7 @@ Current resolution: built-in defaults are overridden by values in `config.env`; 
 ## Course integration and verification
 
 - **MVP 1:** use existing configuration and IPC while building the visible desktop slice. A model-server context limit still needs a real-model check.
-- **MVP 3:** open `memory.db` at the locked path, handling permissions, schema creation and errors without data loss.
+- **MVP 3:** `MemoryStore::open_at` opens an existing private parent, and `open_for_paths` can create only the application directory when later called. Both are currently disconnected from daemon startup. The store checks ownership, modes, path types, corruption and schema version without data loss.
 - **Later:** decide whether environment overrides are needed; verify service startup from any working directory and harden file ownership/permissions.
 
-This documentation update creates no agent-home files. See [ARCHITECTURE.md](ARCHITECTURE.md), [MEMORY.md](MEMORY.md), [ROADMAP.md](ROADMAP.md), [COURSE.md](COURSE.md), [../AGENTS.md](../AGENTS.md), and [../README.md](../README.md).
+This stage creates no real agent-home files. See [ARCHITECTURE.md](ARCHITECTURE.md), [MEMORY.md](MEMORY.md), [ROADMAP.md](ROADMAP.md), [COURSE.md](COURSE.md), [../AGENTS.md](../AGENTS.md), and [../README.md](../README.md).

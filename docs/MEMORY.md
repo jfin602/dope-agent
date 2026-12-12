@@ -1,8 +1,8 @@
 # Memory and model context
 
-**Current source:** the daemon keeps at most five successful exchanges in memory, builds a bounded model prompt with the complete latest request, and loses history on restart. There is no SQLite store or inspection command. See [ARCHITECTURE.md](ARCHITECTURE.md).
+**Current source:** the daemon keeps at most five successful exchanges in memory, builds a bounded model prompt with the complete latest request, and loses history on restart. A disconnected SQLite schema/open foundation exists; there is no automatic write, restore or inspection command. See [ARCHITECTURE.md](ARCHITECTURE.md).
 
-**MVP 3:** add basic local transcript persistence only after the desktop and safe-action slices. Save successful user/assistant pairs atomically in SQLite at `~/.config/dope-agent/memory.db`; restore a recent, bounded window at startup; provide simple inspect and delete controls. Failed or cancelled turns must not be recorded as successful exchanges. Keep the existing prompt budget when restoring. A synthetic fact available after restart is the milestone gate. Decide schema and retention defaults during that lesson, and surface storage failures clearly.
+**MVP 3:** add basic local transcript persistence only after the desktop and safe-action slices. Save successful user/assistant pairs atomically in SQLite at `~/.config/dope-agent/memory.db`; restore a recent, bounded window at startup; provide simple inspect and delete controls. Failed or cancelled turns must not be recorded as successful exchanges. Keep the existing prompt budget when restoring. A synthetic fact available after restart is the milestone gate. Decide retention defaults during later lessons, and surface storage failures clearly.
 
 **Later:** topic routing, automatic summaries, semantic facts, embeddings, consolidation, richer correction/forget and private-mode policy. The detailed sections below are design options for later work, not prerequisites for MVP 1 or basic transcript storage.
 
@@ -21,9 +21,11 @@ Persistent data is not the model's context window. Rust builds a new bounded req
 | Semantic | User-stated facts/preferences, corrected facts, learned project knowledge with provenance | Durable until expiry, correction or deletion; inferred facts marked uncertain |
 | Environmental | Opt-in active app, user-selected text or explicitly provided context | Transient by default; no general desktop recording |
 
-Approved storage location: the future `memory.db` lives alongside `config.env` in the single persistent agent home at `~/.config/dope-agent/` (not in a separate `~/.local/share` tree). See [CONFIG.md](CONFIG.md). This path is a decided design and the database is **not yet implemented**.
+Approved storage location: `memory.db` lives alongside `config.env` in the single persistent agent home at `~/.config/dope-agent/` (not in a separate `~/.local/share` tree). See [CONFIG.md](CONFIG.md). The schema/open API is implemented, but no production database is created or used yet.
 
-MVP 3 persistence uses SQLite (consider rusqlite when implementing), transactions and the smallest schema needed for successful exchanges and deletion. Add indexed lookup, SQLite FTS5 and local embeddings only after a concrete retrieval need; derived indexes are rebuildable and not authoritative memory. No remote vector DB is needed.
+**Schema v1 foundation:** one `exchanges` row holds an integer `id`, UTC `created_at` text, the complete `user_message`, complete `final_answer`, and constrained integer Boolean `tool_backed` (0 or 1). A row represents one completed pair; ordering is by increasing `id`, including when timestamps tie. This shape makes a later single-row insert atomic and leaves intermediate tool calls/results out. `PRAGMA user_version` is 1. An unknown version or unexpected unversioned schema is rejected; no migration or reset is attempted. The store uses SQLite's rollback journal, not WAL. Retention and production writes remain future work.
+
+MVP 3 persistence uses SQLite through `rusqlite`, transactions and the smallest schema needed for successful exchanges and deletion. Add indexed lookup, SQLite FTS5 and local embeddings only after a concrete retrieval need; derived indexes are rebuildable and not authoritative memory. No remote vector DB is needed.
 
 ## Later logical data model (not an MVP 3 schema)
 
