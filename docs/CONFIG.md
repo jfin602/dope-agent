@@ -82,3 +82,22 @@ DOPE_AUDIO_OUTPUT=default
 ~~~
 
 Voice is the product's primary interface but microphone activation is explicit; existing installations must retain text-only behavior when voice is unconfigured or disabled. Once explicitly configured and enabled, voice is the preferred interaction mode. Settings are requests, not proof of loaded model/device: expose actual verified identity and mismatch/unavailable states. No hardcoded ports, speculative IDs, automatic downloads, implicit remote fallback, or silent provider switches. Require exact approved loopback HTTP routes, explicit port, no credentials/query/fragment/redirect, bounded timeouts and payloads. Validate optional voice/speed only when the runtime supports them; do not silently ignore unsupported non-default values. Prefer CPU STT/TTS to preserve GPU resources, but measure on target hardware. Keep memory opt-in unchanged. [VOICE.md](VOICE.md) and [P1](tasks/mvp4/01-runtime-and-config.md) define the verification gate.
+
+## Future companion settings (MVP 7–8; proposals only)
+
+Keep the single agent home and existing runtime socket. A future optional `~/.config/dope-agent/companions/` directory may hold deliberately installed local packs. Creating it must **never** create `memory.db` or turn on persistence. These are sample keys **not accepted by the current parser**:
+
+```dotenv
+DOPE_COMPANION_MODE=hotkey-only  # persistent | hotkey-only | background-only
+DOPE_COMPANION_PACK=builtin/default
+DOPE_COMPANION_SCALE=1.0
+DOPE_COMPANION_OPACITY=1.0
+DOPE_COMPANION_ANIMATION_RATE=1.0
+DOPE_COMPANION_MONITOR=pointer
+DOPE_COMPANION_POSITION=bottom-left
+DOPE_COMPANION_ALWAYS_ON_TOP=false
+DOPE_COMPANION_STICKY=false
+DOPE_COMPANION_CLICK_THROUGH=false
+```
+
+Companion summon, voice capture and full settings window remain separate user controls. Slint popup Pin and Sticky remain independent; qualify native overlay behavior and hotkey key-up/conflicts before locking config. Validate settings and pack IDs/paths before persistence; live reload versus restart is undecided. A manifest never supplies model credentials, prompts, script execution, network destinations, action grants or memory permissions. [COMPANIONS.md](COMPANIONS.md) details the planned security and authoring model.

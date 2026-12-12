@@ -95,8 +95,30 @@ Slint / CLI -- typed Ask and optional selected paths --> daemon
 
 **MVP 5 intelligent memory:** migrate the existing private SQLite store without losing data; indexed evidence retrieval and bounded context assembly in the daemon, with provenance and correction/deletion invalidation. **MVP 6** measures end-to-end usefulness; **MVP 7** adds permissioned active-app context and useful bounded actions.
 
+## Future companion presentation architecture (MVP 7–9; planned)
+
+```text
+                   one Rust daemon
+             memory / inference / tools
+                         |
+                  same-user IPC
+           +-------------+-------------+
+           |             |             |
+       full Slint GUI    pet overlay   CLI
+       settings, grants  appearance    text
+           |
+       MVP 4 voice coordinator
+       owns microphone and playback
+           |
+       verified turn-scoped state -> animation adapter
+```
+
+The existing `src/desktop/mod.rs` / `ui/assistant.slint` is a real **popup**, not an implemented animated pet. Preserve it as a full settings/memory/approval client. The future overlay must not create a second agent loop, duplicate persistent memory, capture an independent microphone stream or authorize tools. Presentational events are bounded and keyed by actual turn identity; stale events cannot reset state. Speaking follows actual playback, awaiting approval never means approved, cancelling never guesses that the provider settled.
+
+Keep Slint as the desktop toolkit, but separately qualify transparent animation, shaped input/click-through, focus, drag, Pin/Sticky, monitors and resource use on Cinnamon/X11. Extend narrow native X11 adapters if necessary, never the agent core to accommodate a cosmetic renderer. User packs are local untrusted **declarative assets**, validated against path escape, hostile archives, type/size budgets and scripts before they can render. The selected cosmetic pack cannot access private memory or tool permissions. A future optional `~/.config/dope-agent/companions/` directory stays within the single user home without enabling memory. Details: [COMPANIONS.md](COMPANIONS.md), [CONFIG.md](CONFIG.md).
+
 ## Later extensions
 
-Voice and streaming are MVP 4 requirements; topic/episode routing, summaries, semantic facts, indexes and bounded idle consolidation are MVP 5 requirements. Other desktops and speculative coordination frameworks remain optional follow-on work. Introduce modules, traits, dependencies and an async runtime only when a feature demonstrates a need. Avoid holding a database transaction or memory mutex across model calls when persistence is added. Keep interactive work responsive and background work bounded.
+Voice and streaming are MVP 4 requirements; topic/episode routing, summaries, semantic facts, indexes and bounded idle consolidation are MVP 5 requirements. MVP 7–9 add companions, local packs and optional community sharing; environmental awareness and extended computer automation, other desktops and speculative coordination frameworks remain optional follow-on work. Introduce modules, traits, dependencies and an async runtime only when a feature demonstrates a need. Avoid holding a database transaction or memory mutex across model calls when persistence is added. Keep interactive work responsive and background work bounded.
 
 Run as the current user. Keep sensitive data local by default; do not record raw audio, screenshots, clipboard data, secrets or arbitrary files automatically. The persistent agent home and transient runtime socket are separate. Use restrictive file permissions and privacy-safe logs as those features are implemented. Verify source checks, live model behavior, desktop behavior and eventual packaging separately.

@@ -4,6 +4,12 @@ A local-first, general-purpose Linux computer assistant written in Rust, and a h
 
 The first target is a Linux Mint/Cinnamon/X11 desktop assistant built with **Slint + Rust**. It has a frameless popup, text requests and replies, a drag header, bottom-left placement, independent Pin and Sticky controls, and a single-instance activation socket for a Cinnamon shortcut. A bounded Rust-native tool loop supports read, inspect, open and write; MVP 3 adds opt-in durable history with inspect/delete controls. Voice is the next milestone; intelligent indexed memory follows. **Voice, Memory, Speed and Accuracy** are the core product. This is a general-purpose personal assistant, not a coding agent. There is no mandatory chat selection.
 
+## Long-term experience: animated desktop companions (planned)
+
+The intended main desktop interface is an expressive **customizable animated creature**, visible persistently or only on a configurable hotkey, with a background-only mode too. Real listening, thinking, speaking and failure events drive its animation. The current popup will remain accessible as a full **Slint settings/management window** for text, models, memory, action approvals, diagnostics and tasks needing a GUI. Closing either UI never shuts down the Rust daemon or clears context.
+
+Future **Companion Packs** will let users replace appearance and animations, choose built-in creatures, and generate their own sprites using supplied prompt kits. Users may eventually share validated packs on **jfin.dev**. None of the overlay, pack loader, prompt kits or community gallery is implemented today. See [Companion specification](docs/COMPANIONS.md) and [roadmap](docs/ROADMAP.md).
+
 ## Current state
 
 The source has a CLI, long-running daemon, JSON-over-Unix-socket IPC, bounded worker threads, structured logging, blocking local chat completions, and a Slint desktop client. The desktop has Ask/reply/error states, path fields for per-turn file selection, exact-action approval/denial, a drag header, Pin, X11 Sticky, bottom-left placement, close-to-hide activation, and an optional saved-memory inspector. The CLI supports `ask --file <path>`, `ask --output <path.txt|path.md>`, and both options together. The user’s installed executable and Cinnamon shortcut have **not** been replaced by this source build. The five most recent exchanges remain in daemon working memory; with SQLite enabled, restarting restores the newest five completed successful pairs. Voice is not yet implemented; MVP 4 will reuse the local Moonshine and Pocket TTS runtimes, subject to runtime verification. Topic routing and indexed retrieval are planned for MVP 5.
@@ -12,7 +18,7 @@ Automated source checks pass. An isolated daemon using the configured LM Studio 
 
 ## Desktop GUI decision
 
-[Slint](https://slint.dev/) is the locked UI toolkit. The GUI remains a client of the existing IPC/daemon. X11 positioning and Sticky use small `x11rb` adapters. Sticky is available only when the Slint backend exposes an X11 window handle. Pin and Sticky default off and work independently. See the [roadmap](docs/ROADMAP.md), [course](docs/COURSE.md), and [architecture](docs/ARCHITECTURE.md).
+[Slint](https://slint.dev/) is the locked UI toolkit. The GUI remains a client of the existing IPC/daemon. X11 positioning and Sticky use small `x11rb` adapters. Sticky is available only when the Slint backend exposes an X11 window handle. Pin and Sticky default off and work independently. Slint remains the toolkit; animated transparent overlay behavior and resource use must be qualified separately from this working popup. See the [roadmap](docs/ROADMAP.md), [course](docs/COURSE.md), and [architecture](docs/ARCHITECTURE.md).
 
 ## MVP 2 — Rust-native tool agent
 
@@ -62,6 +68,7 @@ This formats source, checks and lints all targets, and runs tests. Use `cargo fm
 - [Product principles](docs/PRINCIPLES.md): Voice, Memory, Speed, Accuracy and supporting invariants.
 - [Product roadmap](docs/ROADMAP.md): MVP milestones and acceptance gates.
 - [Voice experience](docs/VOICE.md): local runtime choices, interaction, streaming and cancellation contracts.
+- [Companion specification](docs/COMPANIONS.md): planned overlay, presence modes, animation state, safe packs, prompt kits and jfin.dev community.
 - [MVP 4 implementation prompts](docs/tasks/mvp4/README.md): ordered, separately authorized Codex tasks.
 - [System architecture](docs/ARCHITECTURE.md): current code and proposed component boundaries.
 - [Filesystem and configuration contract](docs/CONFIG.md): locked single agent-home layout, env-file design and implementation milestones.

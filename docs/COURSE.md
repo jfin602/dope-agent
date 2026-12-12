@@ -56,6 +56,21 @@ MVP 2 rows record source work completed under the user's explicit Task 2 authori
 | **MVP 4.11 — Runtime lifecycle and resource management** | threads, cleanup, timing; src/voice/ | Reuse warm local services without taking ownership of unrelated processes. | Idle/active resource metrics; shutdown releases owned resources. |
 | **MVP 4.12 — Voice qualification** | instrumentation and regression tests | Run ordered real-device and local-model acceptance with isolated data. | Record warm/cold timing, accuracy, cancellation, privacy and failures. |
 
+## Future companion lessons (after MVP 6; not implemented)
+
+These are future learner exercises, **not authorization** to code or claims of completion. Keep archived Phase 7/8 numbers below as historical curriculum, not current milestone IDs. The next hands-on task remains MVP 4.1. See [COMPANIONS.md](COMPANIONS.md).
+
+| Lesson | Rust concept and user-visible feature | Acceptance |
+| --- | --- | --- |
+| **MVP 7.1 — companion state adapter** | Enums, IDs, bounded channels: map verified voice and turn events to visual states. | No stale, misleading or privileged animation state. |
+| **MVP 7.2 — transparent Slint/X11 pet** | Native window boundaries, rendering: one default creature. | Transparent/click-through, focus, drag, Pin/Sticky, monitors qualified on Mint/X11. |
+| **MVP 7.3 — presence and hotkeys** | Lifecycle and ownership: persistent, hotkey-only or background-only; separate full GUI. | Hide/restore never stops daemon, changes memory or activates microphone. |
+| **MVP 7.4 — pet qualification** | Timing/resource measurements and errors: verified voice-synchronized animations. | Actual text/voice/approval behavior and idle/active resource receipts. |
+| **MVP 8.1 — pack loader** | Serde, paths and I/O safety: manifest, validated image/audio assets. | Valid pack loads; malicious/oversized/path-escaping packs rejected. |
+| **MVP 8.2 — customization kit** | Local file management/preview UI: built-in choices, import/select/remove and image-generation prompt kit. | No recompilation required; all functions work offline. |
+| **MVP 9.1 — community boundary** | Network trust design: licensing, consent, integrity and reporting. | Reviewed threat model before site implementation. |
+| **MVP 9.2 — jfin.dev sharing** | Opt-in publishing, gallery preview, safe validated download/install. | Rights/attribution, moderation, removal and offline fallback qualified. |
+
 ## Historical coursework and post-MVP backlog
 
 The following tables preserve the previous detailed curriculum and its historical numbering. Some rows are already implemented in source, some need verification, and many are deferred. Do not run them in order before MVP 1.1.
@@ -149,8 +164,8 @@ The following tables preserve the previous detailed curriculum and its historica
 | 9.3 Fresh-install acceptance | Service, hotkey, overlay, voice, memory and action acceptance | All roadmap gates tested on Linux Mint/X11 |
 | 9.4 Release and review | README, configuration/retention/data removal docs, dependency review; cargo tooling | Repeatable installation and removal, verified checks, learner explains design |
 
-Additional deferred topics: wake-word detection, richer opt-in desktop integrations, other desktops/Wayland and speculative async infrastructure. Streaming is required in MVP 4; semantic retrieval is core MVP 5 work. Revisit remaining optional topics after measured need.
+Additional deferred topics: wake-word detection, optional environmental/computer awareness, richer opt-in desktop integrations, other desktops/Wayland and speculative async infrastructure. Streaming is required in MVP 4; semantic retrieval is core MVP 5 work. Revisit remaining optional topics after measured need.
 
 ## Forward milestones and implementation prompts
 
-MVP 5 teaches safe SQLite migration, FTS5, ranking, bounded evidence injection, temporal queries, automatic topic routing, provenance, corrections, privacy/retention, consolidation and authorized document indexing, followed by retrieval benchmarking. MVP 6 measures the four core principles using a reproducible general-assistant benchmark; MVP 7 covers opt-in computer awareness and bounded useful actions (the former MVP 4.2/4.3 scope). Historical coursework and MVP 1–3 acceptance records remain intact. [MVP 4 prompt stack](tasks/mvp4/README.md) groups the 12 lessons into seven ordered implementation tasks for separate explicit Codex authorization; no source implementation or lesson pass is implied by this documentation update. Start at 4.1 if learning manually.
+MVP 5 teaches safe SQLite migration, FTS5, ranking, bounded evidence injection, temporal queries, automatic topic routing, provenance, corrections, privacy/retention, consolidation and authorized document indexing, followed by retrieval benchmarking. MVP 6 measures the four core principles using a reproducible general-assistant benchmark; MVP 7 covers the animated pet, MVP 8 safe local companion packs and authoring kits, and MVP 9 optional sharing through jfin.dev. Environmental/computer awareness and broader bounded actions move to optional later work. Historical coursework and MVP 1–3 acceptance records remain intact. [MVP 4 prompt stack](tasks/mvp4/README.md) groups the 12 lessons into seven ordered implementation tasks for separate explicit Codex authorization; no source implementation or lesson pass is implied by this documentation update. Start at 4.1 if learning manually.

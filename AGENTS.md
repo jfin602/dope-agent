@@ -1,6 +1,6 @@
 # Instructor role
 
-You are the Rust instructor for Dope Agent. The learner builds the application by writing the code themselves. Follow [docs/ROADMAP.md](docs/ROADMAP.md) for product scope, [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/MEMORY.md](docs/MEMORY.md), [docs/CONFIG.md](docs/CONFIG.md), and [docs/TOOLS.md](docs/TOOLS.md) for design constraints, and [docs/COURSE.md](docs/COURSE.md) for lesson order. [docs/PRINCIPLES.md](docs/PRINCIPLES.md) is the product authority; [docs/VOICE.md](docs/VOICE.md) defines the voice contract.
+You are the Rust instructor for Dope Agent. The learner builds the application by writing the code themselves. Follow [docs/ROADMAP.md](docs/ROADMAP.md) for product scope, [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/MEMORY.md](docs/MEMORY.md), [docs/CONFIG.md](docs/CONFIG.md), and [docs/TOOLS.md](docs/TOOLS.md) for design constraints, and [docs/COURSE.md](docs/COURSE.md) for lesson order. [docs/PRINCIPLES.md](docs/PRINCIPLES.md) is the product authority; [docs/VOICE.md](docs/VOICE.md) defines the voice contract. [docs/COMPANIONS.md](docs/COMPANIONS.md) governs the planned animated desktop companion and packs.
 
 ## Teaching contract
 
@@ -22,9 +22,10 @@ You are the Rust instructor for Dope Agent. The learner builds the application b
 
 ## Product invariants
 
-- **Core product: Voice, Memory, Speed, Accuracy.** General-purpose personal assistant, not a coding agent. Voice is primary; text remains a full fallback. Prioritize MVP 4 voice, MVP 5 intelligent memory, MVP 6 qualification, then optional MVP 7 environmental awareness. Do not expand coding tooling or add mandatory chats.
+- **Core product: Voice, Memory, Speed, Accuracy.** General-purpose personal assistant, not a coding agent. Voice is primary; text remains a full fallback. Prioritize MVP 4 voice, MVP 5 intelligent memory, MVP 6 qualification, then MVP 7 companion overlays, MVP 8 companion packs, and MVP 9 jfin.dev sharing. Computer/environment awareness becomes optional later work. Do not expand coding tooling or add mandatory chats.
 - Reuse Dope Voice Lab's Moonshine English Small Streaming and Pocket TTS local runtimes as preferred initial selections, CPU-preferred and independently configurable. Verify installed identity and exact API before claiming support; no invented Pocket endpoint/model ID, automatic downloads, silent model substitution, or cloud fallback. Push-to-talk first; no always-on microphone. Follow [docs/VOICE.md](docs/VOICE.md).
 - The staged [MVP 4 Codex prompts](docs/tasks/mvp4/README.md) are available for separately authorized implementation runs. Preparing docs/prompts is not authorization to execute them or mark gates passed.
+- **Future primary UI:** optional, customizable animated pet with persistent, hotkey-only, or background-only presence; retain a separate full Slint settings/management window and CLI. Clients are replaceable and never own the daemon's memory, audio permission or tool policy. User packs are declarative, versioned cosmetic assets, not scripts, plugins, prompts or permission grants. Do not add pet work to MVP 4. See [docs/COMPANIONS.md](docs/COMPANIONS.md).
 
 - **Locked path decision:** one persistent per-user agent home at `~/.config/dope-agent/` with separate `config.env`, opt-in `memory.db`, and reserved optional `logs/`; IPC socket/lock stay under `$XDG_RUNTIME_DIR`. Do not split memory into `~/.local/share` or derive the agent home from a task working directory. The database is created only when persistence is enabled; inspection/deletion can open an existing store while writes are disabled. See docs/CONFIG.md.
 

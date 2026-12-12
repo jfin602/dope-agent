@@ -18,8 +18,14 @@ Measure hotkey-to-listening, release-to-final-transcript, first token, first eli
 
 Recognize speech correctly, ground recall and answers in verified evidence, report actual tool outcomes, acknowledge uncertainty and ask when necessary. Corrections supersede older information. Do not sacrifice correctness or action safety for latency.
 
+## Supporting experience principle: customizable presence
+
+The eventual primary desktop interface is an **optional animated companion**, not a mandatory chat/session window. Users control persistent, hotkey-only or background-only presence; the separate full Slint window remains available for settings, memory, permissions, and complex work. Presentation is replaceable; a single daemon owns memory, inference and authorization.
+
+A pet must animate **verified** capture, thinking, actual audio playback, approval and error states, never falsely claim success or idle. Idle rendering must not compromise speech or local inference. Community-created packs are versioned inert data, not executable plugins or action grants. Optional jfin.dev sharing must not be required for offline use. See [COMPANIONS.md](COMPANIONS.md).
+
 ## Supporting invariants
 
 Local-first privacy, independent configurable providers/models/devices, user-controlled memory, explicit permissions, minimal complexity, and measured qualification support all four principles. No cloud speech fallback or always-on recording. Keep the Slint desktop client, existing Rust daemon and single per-user config/database home. Every new capability should advance at least one principle without unnecessarily harming the others.
 
-See [ROADMAP.md](ROADMAP.md), [VOICE.md](VOICE.md), [MEMORY.md](MEMORY.md) and [COURSE.md](COURSE.md).
+See [ROADMAP.md](ROADMAP.md), [VOICE.md](VOICE.md), [MEMORY.md](MEMORY.md), [COMPANIONS.md](COMPANIONS.md) and [COURSE.md](COURSE.md).
