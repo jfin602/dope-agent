@@ -18,7 +18,12 @@ pub(crate) fn ask(
 
     // Prepare previous messages plus the new prompt
     let messages = history.build_prompt(prompt, &config.budget)?;
-    let body = request::build(&config.model, &messages, config.budget.reserved_output);
+    let body = request::build(
+        &config.model,
+        &messages,
+        config.budget.reserved_output,
+        false,
+    );
     let answer = match provider::complete(&config.endpoint, &body)? {
         provider::ProviderReply::Text(text) => text,
 
