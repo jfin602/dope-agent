@@ -294,6 +294,38 @@ fn handle_client(
                 }
             }
 
+            Ok(Request::MemoryList { before_id }) => {
+                match crate::inference::memory_list(&config, before_id) {
+                    Ok(response) => response,
+                    Err(error) => Response::Error {
+                        message: format!("Memory list failed: {error}"),
+                    },
+                }
+            }
+
+            Ok(Request::MemoryDelete { id }) => {
+                if id <= 0 {
+                    Response::Error {
+                        message: "Memory ID must be positive".into(),
+                    }
+                } else {
+                    match approval(&mut stream, &format!("Delete saved exchange #{id}")) {
+                        Ok(true) => match crate::inference::memory_delete(&config, id) {
+                            Ok(response) => response,
+                            Err(error) => Response::Error {
+                                message: format!("Memory delete failed: {error}"),
+                            },
+                        },
+                        Ok(false) => Response::Error {
+                            message: "Memory deletion cancelled".into(),
+                        },
+                        Err(error) => Response::Error {
+                            message: format!("Memory deletion not approved: {error}"),
+                        },
+                    }
+                }
+            }
+
             Err(error) => Response::Error {
                 message: format!("Invalid request: {error}"),
             },
@@ -324,9 +356,10 @@ fn request_at_with_approval(
     let mut stream = UnixStream::connect(path)?;
 
     let timeout = match command {
-        Request::Ask { .. } | Request::AskWithFile { .. } | Request::AskWithSelection { .. } => {
-            Duration::from_secs(180)
-        }
+        Request::Ask { .. }
+        | Request::AskWithFile { .. }
+        | Request::AskWithSelection { .. }
+        | Request::MemoryDelete { .. } => Duration::from_secs(180),
         _ => Duration::from_secs(5),
     };
 
@@ -455,13 +488,15 @@ fn format_uptime(total_seconds: u64) -> String {
 mod tests {
     use super::{
         IpcServer, MAX_FRAME_BYTES, MAX_WORKERS, approval_for, format_uptime, read_frame,
-        request_at,
+        request_at, request_at_with_approval,
     };
     use crate::config::AgentConfig;
     use crate::context::context_budget::ContextBudget;
+    use crate::memory::MemoryStore;
     use crate::protocol::{Request, Response};
     use std::fs;
     use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::path::PathBuf;
     use std::sync::Arc;
@@ -507,8 +542,12 @@ mod tests {
 
     impl RunningServer {
         fn new() -> Self {
+            Self::with_config(test_config())
+        }
+
+        fn with_config(config: Arc<AgentConfig>) -> Self {
             let socket = TestSocket::new();
-            let mut server = IpcServer::bind_at(socket.path.clone(), test_config()).unwrap();
+            let mut server = IpcServer::bind_at(socket.path.clone(), config).unwrap();
             let stop = Arc::new(AtomicBool::new(false));
             let flag = Arc::clone(&stop);
             let thread = thread::spawn(move || {
@@ -554,6 +593,7 @@ mod tests {
             budget: ContextBudget::new(8192, 512, 512),
             memory_enabled: false,
             memory: None,
+            memory_path: std::env::temp_dir().join("unused-memory.db"),
             conversation: std::sync::Arc::new(std::sync::Mutex::new(
                 crate::context::agent_context::AgentContext::new(),
             )),
@@ -587,6 +627,66 @@ mod tests {
         assert!(
             matches!(server.request(&Request::Uptime), Response::Uptime { formatted, .. } if formatted.ends_with("seconds"))
         );
+    }
+
+    #[test]
+    fn memory_ipc_lists_previews_and_requires_approval_before_delete() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let path = dir.path().join("memory.db");
+        let mut store = MemoryStore::open_at(&path).unwrap();
+        store
+            .save_exchange("saved prompt", "saved final", false)
+            .unwrap();
+        drop(store);
+        let mut config = test_config();
+        Arc::get_mut(&mut config).unwrap().memory_path = path.clone();
+        let server = RunningServer::with_config(config);
+        assert!(matches!(
+            server.request(&Request::MemoryList { before_id: None }),
+            Response::MemoryPage { entries, next_before_id: None }
+                if entries.len() == 1 && entries[0].id == 1 && entries[0].user_preview == "saved prompt"
+        ));
+        assert!(matches!(
+            server.request(&Request::MemoryDelete { id: 1 }),
+            Response::Error { message } if message.contains("cancelled")
+        ));
+        assert!(matches!(
+            raw_request(
+                &server.socket.path,
+                b"{\"command\":\"memory_delete\",\"id\":\"bad\"}\n"
+            ),
+            Response::Error { .. }
+        ));
+        let deleted = request_at_with_approval(
+            &Request::MemoryDelete { id: 1 },
+            &server.socket.path,
+            &mut |_, summary| {
+                assert_eq!(summary, "Delete saved exchange #1");
+                Ok(true)
+            },
+        )
+        .unwrap();
+        assert_eq!(deleted, Response::MemoryDeleted { id: 1 });
+        assert!(matches!(
+            server.request(&Request::MemoryList { before_id: None }),
+            Response::MemoryPage { entries, .. } if entries.is_empty()
+        ));
+        assert!(matches!(
+            request_at_with_approval(&Request::MemoryDelete { id: 1 }, &server.socket.path, &mut |_, _| Ok(true)).unwrap(),
+            Response::Error { message } if message.contains("not found")
+        ));
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(matches!(
+            server.request(&Request::MemoryList { before_id: None }),
+            Response::Error { message } if message.contains("mode 0600")
+        ));
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::write(&path, "invalid SQLite bytes").unwrap();
+        assert!(matches!(
+            server.request(&Request::MemoryList { before_id: None }),
+            Response::Error { message } if message.contains("Memory list failed")
+        ));
     }
 
     #[test]

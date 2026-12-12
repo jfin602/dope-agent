@@ -40,6 +40,33 @@ fn main() -> ExitCode {
 
         Some("uptime") => commands::ipc_action(Request::Uptime),
 
+        Some("memory") => {
+            let args: Vec<String> = env::args().skip(2).collect();
+            match args.as_slice() {
+                [action] if action == "list" => {
+                    commands::ipc_action(Request::MemoryList { before_id: None })
+                }
+                [action, raw_id] if action == "list" || action == "delete" => {
+                    match raw_id.parse::<i64>() {
+                        Ok(id) if id > 0 && action == "list" => {
+                            commands::ipc_action(Request::MemoryList {
+                                before_id: Some(id),
+                            })
+                        }
+                        Ok(id) if id > 0 => commands::memory_delete(id),
+                        _ => {
+                            eprintln!("Memory ID must be a positive integer.");
+                            ExitCode::FAILURE
+                        }
+                    }
+                }
+                _ => {
+                    eprintln!("Usage: dope-agent memory list [before-id] | memory delete <id>");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+
         Some("desktop") => match desktop::run() {
             Ok(()) => ExitCode::SUCCESS,
 

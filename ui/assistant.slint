@@ -1,5 +1,13 @@
 import { ScrollView, Button } from "std-widgets.slint";
 
+export struct MemoryRow {
+    id: string,
+    created-at: string,
+    user-preview: string,
+    answer-preview: string,
+    tool-backed: bool,
+}
+
 export component AssistantWindow inherits Window {
     title: "Dope Agent";
     width: 460px;
@@ -14,6 +22,9 @@ export component AssistantWindow inherits Window {
     callback close-window();
     callback toggle-sticky();
     callback focus-input();
+    callback load-memory();
+    callback more-memory();
+    callback delete-memory();
     focus-input => { input.focus(); }
     in-out property <bool> pinned: false;
     in-out property <bool> sticky: false;
@@ -26,6 +37,13 @@ export component AssistantWindow inherits Window {
     in-out property <string> read-path: "";
     in-out property <string> write-path: "";
     in-out property <string> approval-summary: "";
+    in-out property <bool> memory-open: false;
+    in-out property <bool> memory-busy: false;
+    in-out property <bool> memory-confirming: false;
+    in-out property <string> memory-status: "";
+    in-out property <string> memory-selected-id: "";
+    in-out property <string> memory-next-before: "";
+    in-out property <[MemoryRow]> memory-rows: [];
     private property <string> transcript-text:
         (root.approval-summary == "" ? "" : "ACTION APPROVAL\n" + root.approval-summary + "\n\n")
         + (root.user-message == "" ? "" : "YOU\n" + root.user-message + "\n\n")
@@ -37,7 +55,7 @@ export component AssistantWindow inherits Window {
     WindowMoveArea {
         x: 0px;
         y: 0px;
-        width: root.width - 132px;
+        width: root.width - 220px;
         height: 52px;
 
         Rectangle {
@@ -72,6 +90,41 @@ export component AssistantWindow inherits Window {
             text: "Local assistant";
             color: #929eaf;
             font-size: 11px;
+        }
+    }
+
+    Rectangle {
+        x: root.width - 210px;
+        y: 12px;
+        width: 76px;
+        height: 28px;
+        border-radius: 7px;
+        background: root.memory-open ? #7189d8 : (memory-touch.has-hover ? #363d49 : #232833);
+        accessible-role: button;
+        accessible-label: root.memory-open ? "Close saved memory" : "Inspect saved memory";
+        accessible-action-default => {
+            if (root.inference-state != "approval") {
+                root.memory-open = !root.memory-open;
+                root.memory-confirming = false;
+                if (root.memory-open) { root.load-memory(); }
+            }
+        }
+
+        Text {
+            text: "Memory";
+            color: #f2f4f8;
+            font-size: 11px;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+
+        memory-touch := TouchArea {
+            enabled: root.inference-state != "approval";
+            clicked => {
+                root.memory-open = !root.memory-open;
+                root.memory-confirming = false;
+                if (root.memory-open) { root.load-memory(); }
+            }
         }
     }
 
@@ -243,6 +296,94 @@ export component AssistantWindow inherits Window {
             width: parent.width;
             height: 30px;
         }
+        }
+    }
+
+    if root.memory-open: Rectangle {
+        x: 14px;
+        y: 58px;
+        width: root.width - 28px;
+        height: root.height - 152px;
+        background: #232833;
+        border-color: #363d49;
+        border-width: 1px;
+        border-radius: 10px;
+        clip: true;
+
+        HorizontalLayout {
+            x: 8px;
+            y: 8px;
+            width: parent.width - 16px;
+            height: 30px;
+            spacing: 5px;
+            Button { text: "Refresh"; enabled: !root.memory-busy; clicked => { root.load-memory(); } }
+            Button { text: "Older"; enabled: !root.memory-busy && root.memory-next-before != ""; clicked => { root.more-memory(); } }
+            Button {
+                text: "Delete";
+                enabled: !root.memory-busy && root.memory-selected-id != "" && root.inference-state != "processing" && root.inference-state != "approval";
+                clicked => { root.memory-confirming = true; }
+            }
+        }
+
+        if root.memory-confirming: HorizontalLayout {
+            x: 8px;
+            y: 42px;
+            width: parent.width - 16px;
+            height: 30px;
+            spacing: 5px;
+            Text { text: "Delete #" + root.memory-selected-id + "?"; color: #f2f4f8; font-size: 12px; vertical-alignment: center; }
+            Button { text: "Cancel"; clicked => { root.memory-confirming = false; } }
+            Button {
+                text: "Confirm delete";
+                enabled: !root.memory-busy && root.inference-state != "processing" && root.inference-state != "approval";
+                clicked => { root.memory-confirming = false; root.delete-memory(); }
+            }
+        }
+
+        Text {
+            x: 10px;
+            y: root.memory-confirming ? 76px : 44px;
+            width: parent.width - 20px;
+            height: 18px;
+            text: root.memory-busy ? "Loading saved memory..." : root.memory-status;
+            color: #929eaf;
+            font-size: 11px;
+            overflow: elide;
+        }
+
+        ScrollView {
+            x: 8px;
+            y: root.memory-confirming ? 96px : 64px;
+            width: parent.width - 16px;
+            height: parent.height - self.y - 8px;
+
+            VerticalLayout {
+                width: parent.width;
+                spacing: 4px;
+                for row in root.memory-rows: Rectangle {
+                    height: 57px;
+                    background: root.memory-selected-id == row.id ? #3b4968 : #272c36;
+                    border-radius: 5px;
+                    Text {
+                        x: 7px; y: 3px; width: parent.width - 14px; height: 16px;
+                        text: "#" + row.id + "  " + row.created-at + (row.tool-backed ? "  tool" : "");
+                        color: #f2f4f8; font-size: 11px; overflow: elide;
+                    }
+                    Text {
+                        x: 7px; y: 20px; width: parent.width - 14px; height: 16px;
+                        text: "You: " + row.user-preview;
+                        color: #c7d0df; font-size: 11px; overflow: elide;
+                    }
+                    Text {
+                        x: 7px; y: 37px; width: parent.width - 14px; height: 16px;
+                        text: "Answer: " + row.answer-preview;
+                        color: #929eaf; font-size: 11px; overflow: elide;
+                    }
+                    TouchArea {
+                        clicked => { root.memory-selected-id = row.id; root.memory-confirming = false; }
+                    }
+                }
+            }
         }
     }
 

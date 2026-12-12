@@ -15,6 +15,7 @@ pub(crate) struct AgentConfig {
     pub(crate) budget: ContextBudget,
     pub(crate) memory_enabled: bool,
     pub(crate) memory: Option<Arc<Mutex<MemoryStore>>>,
+    pub(crate) memory_path: PathBuf,
     pub(crate) conversation: Arc<Mutex<AgentContext>>,
 }
 
@@ -137,6 +138,7 @@ impl AgentConfig {
             budget,
             memory_enabled,
             memory: None,
+            memory_path: paths.memory_db().to_path_buf(),
             conversation: Arc::new(Mutex::new(AgentContext::new())),
         })
     }
@@ -153,14 +155,7 @@ impl AgentConfig {
             ));
         }
         let store = MemoryStore::open_for_paths(paths)?;
-        let mut context = AgentContext::new();
-        for exchange in store.recent_exchanges()? {
-            if exchange.tool_backed {
-                context.append_tool_exchange(&exchange.user_message, &exchange.final_answer);
-            } else {
-                context.append_exchange(&exchange.user_message, &exchange.final_answer);
-            }
-        }
+        let context = AgentContext::from_stored(store.recent_exchanges()?);
         self.conversation = Arc::new(Mutex::new(context));
         self.memory = Some(Arc::new(Mutex::new(store)));
         Ok(())

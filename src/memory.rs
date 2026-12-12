@@ -8,6 +8,7 @@ use std::path::Path;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 
 use crate::config::AgentPaths;
+use crate::protocol::MemoryEntry;
 
 const SCHEMA: &str = "CREATE TABLE exchanges (\
     id INTEGER PRIMARY KEY, \
@@ -19,6 +20,8 @@ const SCHEMA: &str = "CREATE TABLE exchanges (\
 const MAX_EXCHANGES: i64 = 500;
 const MAX_PROMPT_BYTES: usize = 4096;
 const MAX_ANSWER_BYTES: usize = 32 * 1024;
+const PAGE_SIZE: usize = 10;
+const PREVIEW_BYTES: usize = 48;
 
 pub(crate) struct MemoryStore {
     connection: Connection,
@@ -33,6 +36,15 @@ pub(crate) struct StoredExchange {
 impl MemoryStore {
     /// Open only an existing private parent. Tests supply an isolated directory.
     pub(crate) fn open_at(path: &Path) -> io::Result<Self> {
+        Self::open_at_inner(path, true)
+    }
+
+    /// Inspect an existing store without creating an application home or database.
+    pub(crate) fn open_existing_at(path: &Path) -> io::Result<Self> {
+        Self::open_at_inner(path, false)
+    }
+
+    fn open_at_inner(path: &Path, create: bool) -> io::Result<Self> {
         let parent = path
             .parent()
             .ok_or_else(|| invalid("Database parent is missing"))?;
@@ -60,6 +72,12 @@ impl MemoryStore {
 
         match optional_metadata(path)? {
             Some(meta) => check_private_file(&meta)?,
+            None if !create => {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "No saved memory database exists",
+                ));
+            }
             None => {
                 // Pre-create with O_EXCL and O_NOFOLLOW so SQLite never creates a public DB.
                 match OpenOptions::new()
@@ -92,6 +110,9 @@ impl MemoryStore {
             .map_err(db_error)?;
         match version {
             0 => {
+                if !create {
+                    return Err(invalid("Saved memory database is not initialized"));
+                }
                 let object_count: i64 = connection
                     .query_row("SELECT count(*) FROM sqlite_master", [], |row| row.get(0))
                     .map_err(db_error)?;
@@ -183,23 +204,39 @@ impl MemoryStore {
 
     /// Return at most five complete pairs in chronological ID order.
     pub(crate) fn recent_exchanges(&self) -> io::Result<Vec<StoredExchange>> {
+        read_recent(&self.connection)
+    }
+
+    pub(crate) fn list_page(
+        &self,
+        before_id: Option<i64>,
+    ) -> io::Result<(Vec<MemoryEntry>, Option<i64>)> {
+        if before_id.is_some_and(|id| id <= 0) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Memory cursor must be a positive ID",
+            ));
+        }
         let mut statement = self
             .connection
-            .prepare("SELECT user_message, final_answer, tool_backed FROM exchanges ORDER BY id DESC LIMIT 5")
+            .prepare("SELECT id, created_at, user_message, final_answer, tool_backed FROM exchanges WHERE (?1 IS NULL OR id < ?1) ORDER BY id DESC LIMIT 11")
             .map_err(db_error)?;
         let rows = statement
-            .query_map([], |row| {
+            .query_map([before_id], |row| {
                 Ok((
-                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(0)?,
                     row.get::<_, String>(1)?,
-                    row.get::<_, i64>(2)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, i64>(4)?,
                 ))
             })
             .map_err(db_error)?;
-        let mut exchanges = Vec::new();
+        let mut entries = Vec::new();
         for row in rows {
-            let (user_message, final_answer, tool_backed) = row.map_err(db_error)?;
-            if user_message.trim().is_empty() || final_answer.trim().is_empty() {
+            let (id, created_at, user_message, final_answer, tool_backed) =
+                row.map_err(db_error)?;
+            if id <= 0 || user_message.trim().is_empty() || final_answer.trim().is_empty() {
                 return Err(invalid("Stored exchange is incomplete"));
             }
             let tool_backed = match tool_backed {
@@ -207,15 +244,89 @@ impl MemoryStore {
                 1 => true,
                 _ => return Err(invalid("Stored exchange has an invalid tool marker")),
             };
-            exchanges.push(StoredExchange {
-                user_message,
-                final_answer,
+            entries.push(MemoryEntry {
+                id,
+                created_at: preview(&created_at, 32),
+                user_preview: preview(&user_message, PREVIEW_BYTES),
+                answer_preview: preview(&final_answer, PREVIEW_BYTES),
                 tool_backed,
             });
         }
-        exchanges.reverse();
-        Ok(exchanges)
+        let next_before_id = (entries.len() > PAGE_SIZE).then(|| entries[PAGE_SIZE - 1].id);
+        entries.truncate(PAGE_SIZE);
+        Ok((entries, next_before_id))
     }
+
+    /// Delete exactly one pair, and read the surviving working window before commit.
+    pub(crate) fn delete_exchange(&mut self, id: i64) -> io::Result<Vec<StoredExchange>> {
+        if id <= 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Memory ID must be positive",
+            ));
+        }
+        let transaction = self.connection.transaction().map_err(db_error)?;
+        if transaction
+            .execute("DELETE FROM exchanges WHERE id = ?1", [id])
+            .map_err(db_error)?
+            == 0
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "Saved exchange ID was not found",
+            ));
+        }
+        let survivors = read_recent(&transaction)?;
+        transaction.commit().map_err(db_error)?;
+        Ok(survivors)
+    }
+}
+
+fn read_recent(connection: &Connection) -> io::Result<Vec<StoredExchange>> {
+    let mut statement = connection
+            .prepare("SELECT user_message, final_answer, tool_backed FROM exchanges ORDER BY id DESC LIMIT 5")
+            .map_err(db_error)?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
+        })
+        .map_err(db_error)?;
+    let mut exchanges = Vec::new();
+    for row in rows {
+        let (user_message, final_answer, tool_backed) = row.map_err(db_error)?;
+        if user_message.trim().is_empty() || final_answer.trim().is_empty() {
+            return Err(invalid("Stored exchange is incomplete"));
+        }
+        let tool_backed = match tool_backed {
+            0 => false,
+            1 => true,
+            _ => return Err(invalid("Stored exchange has an invalid tool marker")),
+        };
+        exchanges.push(StoredExchange {
+            user_message,
+            final_answer,
+            tool_backed,
+        });
+    }
+    exchanges.reverse();
+    Ok(exchanges)
+}
+
+fn preview(text: &str, max_bytes: usize) -> String {
+    let mut result = String::new();
+    for ch in text.chars() {
+        let ch = if ch.is_control() { ' ' } else { ch };
+        if result.len() + ch.len_utf8() > max_bytes {
+            result.push('…');
+            break;
+        }
+        result.push(ch);
+    }
+    result
 }
 
 fn optional_metadata(path: &Path) -> io::Result<Option<fs::Metadata>> {
@@ -270,6 +381,7 @@ fn db_error(error: rusqlite::Error) -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocol::Response;
     use std::os::unix::fs::PermissionsExt;
 
     fn private_dir() -> tempfile::TempDir {
@@ -453,5 +565,87 @@ mod tests {
             .query_row("SELECT count(*) FROM exchanges", [], |row| row.get(0))
             .unwrap();
         assert_eq!(count, 0);
+    }
+
+    #[test]
+    fn existing_open_never_creates_or_initializes_a_database() {
+        let dir = private_dir();
+        let path = dir.path().join("memory.db");
+        assert_eq!(
+            MemoryStore::open_existing_at(&path).err().unwrap().kind(),
+            io::ErrorKind::NotFound
+        );
+        assert!(!path.exists());
+        fs::write(&path, "").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(MemoryStore::open_existing_at(&path).is_err());
+        assert_eq!(fs::metadata(&path).unwrap().len(), 0);
+    }
+
+    #[test]
+    fn list_pages_are_stable_private_previews_with_bounded_ipc_size() {
+        let dir = private_dir();
+        let path = dir.path().join("memory.db");
+        let mut store = MemoryStore::open_at(&path).unwrap();
+        for n in 1..=12 {
+            store
+                .save_exchange(
+                    &format!("{n} {}", "\"\\\n".repeat(30)),
+                    &"\"\\\n".repeat(30),
+                    n % 2 == 0,
+                )
+                .unwrap();
+        }
+        let (first, cursor) = store.list_page(None).unwrap();
+        assert_eq!(first.len(), 10);
+        assert_eq!(first[0].id, 12);
+        assert_eq!(first[9].id, 3);
+        assert_eq!(cursor, Some(3));
+        assert!(first.iter().all(|entry| !entry.user_preview.contains('\n')));
+        assert!(first.iter().all(|entry| entry.user_preview.len() <= 51));
+        let encoded = serde_json::to_vec(&Response::MemoryPage {
+            entries: first,
+            next_before_id: cursor,
+        })
+        .unwrap();
+        assert!(encoded.len() < 4096);
+        let (second, next) = store.list_page(cursor).unwrap();
+        assert_eq!(
+            second.iter().map(|entry| entry.id).collect::<Vec<_>>(),
+            [2, 1]
+        );
+        assert_eq!(next, None);
+        assert_eq!(
+            store.list_page(Some(0)).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+    }
+
+    #[test]
+    fn delete_is_atomic_and_missing_id_is_explicit() {
+        let dir = private_dir();
+        let mut store = MemoryStore::open_at(&dir.path().join("memory.db")).unwrap();
+        store.save_exchange("first", "answer", false).unwrap();
+        store.save_exchange("second", "final", true).unwrap();
+        assert_eq!(
+            store.delete_exchange(999).err().unwrap().kind(),
+            io::ErrorKind::NotFound
+        );
+        store.connection.execute_batch("CREATE TRIGGER block_delete BEFORE DELETE ON exchanges BEGIN SELECT RAISE(ABORT, 'blocked'); END;").unwrap();
+        assert!(store.delete_exchange(1).is_err());
+        assert_eq!(store.list_page(None).unwrap().0.len(), 2);
+        store
+            .connection
+            .execute_batch("DROP TRIGGER block_delete")
+            .unwrap();
+        let survivors = store.delete_exchange(1).unwrap();
+        assert_eq!(survivors.len(), 1);
+        assert_eq!(survivors[0].user_message, "second");
+        assert!(survivors[0].tool_backed);
+        assert_eq!(store.list_page(None).unwrap().0[0].id, 2);
+        assert_eq!(
+            store.delete_exchange(1).err().unwrap().kind(),
+            io::ErrorKind::NotFound
+        );
     }
 }

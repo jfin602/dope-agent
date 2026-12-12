@@ -1,4 +1,4 @@
-use slint::ComponentHandle;
+use slint::{ComponentHandle, ModelRc, VecModel};
 use std::io;
 use std::sync::{
     Arc, Mutex,
@@ -6,13 +6,165 @@ use std::sync::{
     mpsc,
 };
 
-use crate::protocol::{Request, Response};
+use crate::protocol::{MemoryEntry, Request, Response};
 
 mod activation;
 mod x11_position;
 mod x11_sticky;
 
 slint::include_modules!();
+
+fn memory_rows(entries: Vec<MemoryEntry>) -> ModelRc<MemoryRow> {
+    let rows = entries
+        .into_iter()
+        .map(|entry| MemoryRow {
+            id: entry.id.to_string().into(),
+            created_at: entry.created_at.into(),
+            user_preview: entry.user_preview.into(),
+            answer_preview: entry.answer_preview.into(),
+            tool_backed: entry.tool_backed,
+        })
+        .collect::<Vec<_>>();
+    ModelRc::new(VecModel::from(rows))
+}
+
+fn load_memory_page(
+    window: slint::Weak<AssistantWindow>,
+    generation: Arc<AtomicU64>,
+    before_id: Option<i64>,
+) {
+    let request_id = generation.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+    if let Some(ui) = window.upgrade() {
+        ui.set_memory_busy(true);
+        ui.set_memory_status("".into());
+        ui.set_memory_selected_id("".into());
+    }
+    let result_window = window.clone();
+    let result_generation = generation.clone();
+    let spawn = std::thread::Builder::new()
+        .name("desktop-memory-list".into())
+        .spawn(move || {
+            let result = crate::ipc::request_with_approval(
+                &Request::MemoryList { before_id },
+                &mut |_, _| Ok(false),
+            );
+            let _ = result_window.upgrade_in_event_loop(move |ui| {
+                if result_generation.load(Ordering::Relaxed) != request_id || !ui.get_memory_open()
+                {
+                    return;
+                }
+                ui.set_memory_busy(false);
+                match result {
+                    Ok(Response::MemoryPage {
+                        entries,
+                        next_before_id,
+                    }) => {
+                        let empty = entries.is_empty();
+                        ui.set_memory_rows(memory_rows(entries));
+                        ui.set_memory_next_before(
+                            next_before_id
+                                .map_or_else(String::new, |id| id.to_string())
+                                .into(),
+                        );
+                        ui.set_memory_status(
+                            if empty {
+                                "No saved exchanges on this page."
+                            } else {
+                                "Select a saved exchange to delete it."
+                            }
+                            .into(),
+                        );
+                    }
+                    other => {
+                        ui.set_memory_rows(memory_rows(Vec::new()));
+                        ui.set_memory_next_before("".into());
+                        match other {
+                            Ok(Response::Error { message }) => ui.set_memory_status(message.into()),
+                            Ok(_) => ui.set_memory_status("Unexpected memory response".into()),
+                            Err(error) => {
+                                ui.set_memory_status(format!("Memory unavailable: {error}").into())
+                            }
+                        }
+                    }
+                }
+            });
+        });
+    if let Err(error) = spawn
+        && let Some(ui) = window.upgrade()
+    {
+        ui.set_memory_busy(false);
+        ui.set_memory_status(format!("Could not start memory request: {error}").into());
+    }
+}
+
+fn delete_memory_row(window: slint::Weak<AssistantWindow>, generation: Arc<AtomicU64>, id: i64) {
+    let request_id = generation.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+    if let Some(ui) = window.upgrade() {
+        ui.set_memory_busy(true);
+        ui.set_memory_status("".into());
+    }
+    let result_window = window.clone();
+    let result_generation = generation.clone();
+    let spawn = std::thread::Builder::new()
+        .name("desktop-memory-delete".into())
+        .spawn(move || {
+            let deleted = crate::ipc::request_with_approval(
+                &Request::MemoryDelete { id },
+                &mut |_, summary| Ok(summary == format!("Delete saved exchange #{id}")),
+            );
+            let result = match deleted {
+                Ok(Response::MemoryDeleted { .. }) => Some(crate::ipc::request_with_approval(
+                    &Request::MemoryList { before_id: None },
+                    &mut |_, _| Ok(false),
+                )),
+                _ => None,
+            };
+            let _ = result_window.upgrade_in_event_loop(move |ui| {
+                if result_generation.load(Ordering::Relaxed) != request_id || !ui.get_memory_open()
+                {
+                    return;
+                }
+                ui.set_memory_busy(false);
+                match deleted {
+                    Ok(Response::MemoryDeleted { .. }) => {
+                        ui.set_memory_selected_id("".into());
+                        ui.set_memory_rows(memory_rows(Vec::new()));
+                        ui.set_memory_next_before("".into());
+                        match result {
+                            Some(Ok(Response::MemoryPage {
+                                entries,
+                                next_before_id,
+                            })) => {
+                                ui.set_memory_rows(memory_rows(entries));
+                                ui.set_memory_next_before(
+                                    next_before_id
+                                        .map_or_else(String::new, |next| next.to_string())
+                                        .into(),
+                                );
+                                ui.set_memory_status(
+                                    format!("Deleted saved exchange #{id}.").into(),
+                                );
+                            }
+                            _ => ui.set_memory_status(
+                                format!("Deleted #{id}, but could not refresh the list.").into(),
+                            ),
+                        }
+                    }
+                    Ok(Response::Error { message }) => ui.set_memory_status(message.into()),
+                    Ok(_) => ui.set_memory_status("Unexpected memory response".into()),
+                    Err(error) => {
+                        ui.set_memory_status(format!("Memory unavailable: {error}").into())
+                    }
+                }
+            });
+        });
+    if let Err(error) = spawn
+        && let Some(ui) = window.upgrade()
+    {
+        ui.set_memory_busy(false);
+        ui.set_memory_status(format!("Could not start memory deletion: {error}").into());
+    }
+}
 
 fn answer(result: io::Result<Response>) -> (&'static str, String) {
     match result {
@@ -81,10 +233,41 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
         {
             eprintln!("Could not close desktop window: {error}");
         }
+        if let Some(ui) = close_window.upgrade() {
+            ui.set_memory_open(false);
+            ui.set_memory_confirming(false);
+        }
     });
 
     let weak_window = window.as_weak();
     let generation = Arc::new(AtomicU64::new(0));
+    let memory_generation = Arc::new(AtomicU64::new(0));
+
+    let list_window = window.as_weak();
+    let list_generation = memory_generation.clone();
+    window.on_load_memory(move || {
+        load_memory_page(list_window.clone(), list_generation.clone(), None);
+    });
+    let more_window = window.as_weak();
+    let more_generation = memory_generation.clone();
+    window.on_more_memory(move || {
+        if let Some(ui) = more_window.upgrade()
+            && let Ok(id) = ui.get_memory_next_before().to_string().parse::<i64>()
+        {
+            load_memory_page(more_window.clone(), more_generation.clone(), Some(id));
+        }
+    });
+    let delete_window = window.as_weak();
+    let delete_generation = memory_generation.clone();
+    window.on_delete_memory(move || {
+        if let Some(ui) = delete_window.upgrade()
+            && ui.get_inference_state() != "processing"
+            && ui.get_inference_state() != "approval"
+            && let Ok(id) = ui.get_memory_selected_id().to_string().parse::<i64>()
+        {
+            delete_memory_row(delete_window.clone(), delete_generation.clone(), id);
+        }
+    });
 
     let approve_pending = pending.clone();
     let approve_window = window.as_weak();
@@ -128,6 +311,8 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
         ui.set_user_message(prompt.clone().into());
         ui.set_reply("".into());
         ui.set_status("".into());
+        ui.set_memory_open(false);
+        ui.set_memory_confirming(false);
         ui.set_inference_state("processing".into());
 
         let worker_window = weak_window.clone();

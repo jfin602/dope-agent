@@ -1,9 +1,23 @@
 use crate::protocol::{Request, Response};
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
 use std::process::ExitCode;
 
 pub fn ipc_action(request: Request) -> ExitCode {
+    let delete_id = match &request {
+        Request::MemoryDelete { id } => Some(*id),
+        _ => None,
+    };
     match crate::ipc::request_with_approval(&request, &mut |_, summary| {
+        if let Some(id) = delete_id {
+            if summary != format!("Delete saved exchange #{id}") || !io::stdin().is_terminal() {
+                eprintln!("Memory deletion requires an interactive terminal confirmation.");
+                return Ok(false);
+            }
+            eprint!("{summary}? Type yes to confirm: ");
+            io::stderr().flush()?;
+            let mut answer = String::new();
+            return Ok(io::stdin().read_line(&mut answer)? > 0 && answer.trim() == "yes");
+        }
         println!("\nDope Agent proposes:\n{summary}\nApprove this action once? [y/N] ");
         io::stdout().flush()?;
         let mut answer = String::new();
@@ -25,6 +39,38 @@ pub fn ipc_action(request: Request) -> ExitCode {
             ExitCode::SUCCESS
         }
 
+        Ok(Response::MemoryPage {
+            entries,
+            next_before_id,
+        }) => {
+            if entries.is_empty() {
+                println!("No saved exchanges on this page.");
+            }
+            for entry in entries {
+                println!(
+                    "#{}  {}{}\n  You: {}\n  Answer: {}",
+                    entry.id,
+                    entry.created_at,
+                    if entry.tool_backed {
+                        "  [tool-backed]"
+                    } else {
+                        ""
+                    },
+                    entry.user_preview,
+                    entry.answer_preview
+                );
+            }
+            if let Some(id) = next_before_id {
+                println!("More: dope-agent memory list {id}");
+            }
+            ExitCode::SUCCESS
+        }
+
+        Ok(Response::MemoryDeleted { id }) => {
+            println!("Deleted saved exchange #{id}.");
+            ExitCode::SUCCESS
+        }
+
         Ok(Response::Approval { .. }) => ExitCode::FAILURE,
 
         Ok(Response::Error { message }) => {
@@ -39,6 +85,10 @@ pub fn ipc_action(request: Request) -> ExitCode {
     }
 }
 
+pub fn memory_delete(id: i64) -> ExitCode {
+    ipc_action(Request::MemoryDelete { id })
+}
+
 pub fn version() {
     println!("Dope Agent v{}", env!("CARGO_PKG_VERSION"));
 }
@@ -51,6 +101,8 @@ pub fn help() {
             "run      Run the agent in the foreground\n",
             "ask      Ask the agent a question\n",
             "ask --file <path> <message>  Ask about a selected file\n",
+            "memory list [before-id]  Show saved exchange previews\n",
+            "memory delete <id>     Delete one saved exchange (confirmation required)\n",
             "ping     Check the agent connection\n",
             "uptime   Show agent uptime\n",
             "version  Show package version\n",

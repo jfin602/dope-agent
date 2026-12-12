@@ -7,10 +7,37 @@ use std::sync::Mutex;
 use std::{error::Error, io};
 
 use crate::config::AgentConfig;
-use crate::context::agent_context::ChatMessage;
+use crate::context::agent_context::{AgentContext, ChatMessage};
+use crate::memory::MemoryStore;
+use crate::protocol::Response;
 use crate::tools::read::ReadGrant;
 
 type AgentResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
+
+pub(crate) fn memory_list(config: &AgentConfig, before_id: Option<i64>) -> io::Result<Response> {
+    let store = MemoryStore::open_existing_at(&config.memory_path)?;
+    let (entries, next_before_id) = store.list_page(before_id)?;
+    Ok(Response::MemoryPage {
+        entries,
+        next_before_id,
+    })
+}
+
+pub(crate) fn memory_delete(config: &AgentConfig, id: i64) -> io::Result<Response> {
+    let _turn_guard = TURN_LOCK
+        .lock()
+        .map_err(|_| io::Error::other("Agent turn lock poisoned"))?;
+    let mut store = MemoryStore::open_existing_at(&config.memory_path)?;
+    let survivors = store.delete_exchange(id)?;
+    if config.memory_enabled {
+        let mut history = config
+            .conversation
+            .lock()
+            .map_err(|_| io::Error::other("AgentContext lock poisoned after deletion"))?;
+        *history = AgentContext::from_stored(survivors);
+    }
+    Ok(Response::MemoryDeleted { id })
+}
 
 #[cfg(test)]
 pub(crate) fn ask(config: &AgentConfig, prompt: &str) -> AgentResult<String> {
@@ -471,6 +498,7 @@ mod tests {
             budget: ContextBudget::new(65536, 512, 512),
             memory_enabled: false,
             memory: None,
+            memory_path: std::env::temp_dir().join("unused-memory.db"),
             conversation: std::sync::Arc::new(Mutex::new(AgentContext::new())),
         }
     }
@@ -478,6 +506,7 @@ mod tests {
     fn enabled_config(listener: &TcpListener, path: &Path) -> AgentConfig {
         let mut config = test_config(listener);
         config.memory_enabled = true;
+        config.memory_path = path.to_path_buf();
         config.memory = Some(std::sync::Arc::new(Mutex::new(
             crate::memory::MemoryStore::open_at(path).unwrap(),
         )));
@@ -500,6 +529,112 @@ mod tests {
             .unwrap()
             .map(Result::unwrap)
             .collect()
+    }
+
+    #[test]
+    fn deleting_a_saved_pair_rebuilds_live_context_and_preserves_surviving_flags() {
+        let dir = private_tempdir();
+        let path = dir.path().join("memory.db");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let config = enabled_config(&listener, &path);
+        {
+            let mut store = config.memory.as_ref().unwrap().lock().unwrap();
+            store
+                .save_exchange("first tool", "OLD_MARKER", true)
+                .unwrap();
+            store
+                .save_exchange("delete this", "DELETE_ME", false)
+                .unwrap();
+            store
+                .save_exchange("survivor", "known answer", false)
+                .unwrap();
+            *config.conversation.lock().unwrap() =
+                AgentContext::from_stored(store.recent_exchanges().unwrap());
+        }
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute_batch("CREATE TRIGGER block_delete BEFORE DELETE ON exchanges BEGIN SELECT RAISE(ABORT, 'blocked'); END;").unwrap();
+        assert!(memory_delete(&config, 2).is_err());
+        let unchanged = serde_json::to_string(
+            &config
+                .conversation
+                .lock()
+                .unwrap()
+                .build_prompt("next", &config.budget)
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(unchanged.contains("DELETE_ME"));
+        db.execute_batch("DROP TRIGGER block_delete").unwrap();
+        assert_eq!(
+            memory_delete(&config, 2).unwrap(),
+            Response::MemoryDeleted { id: 2 }
+        );
+        let page = memory_list(&config, None).unwrap();
+        let Response::MemoryPage { entries, .. } = page else {
+            panic!("expected memory page")
+        };
+        assert_eq!(
+            entries.iter().map(|entry| entry.id).collect::<Vec<_>>(),
+            [3, 1]
+        );
+        let context = config.conversation.lock().unwrap();
+        let normal =
+            serde_json::to_string(&context.build_prompt("next", &config.budget).unwrap()).unwrap();
+        assert!(normal.contains("OLD_MARKER"));
+        assert!(normal.contains("survivor"));
+        assert!(!normal.contains("DELETE_ME"));
+        let tool = serde_json::to_string(
+            &context
+                .build_tool_prompt("next action", &config.budget)
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(!tool.contains("OLD_MARKER"));
+        assert!(tool.contains("survivor"));
+        drop(context);
+        assert_eq!(
+            memory_delete(&config, 2).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        assert_eq!(stored_rows(&path).len(), 2);
+    }
+
+    #[test]
+    fn disabled_persistence_can_manage_existing_store_without_writing_new_history() {
+        let dir = private_tempdir();
+        let path = dir.path().join("memory.db");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut config = test_config(&listener);
+        config.memory_path = path.clone();
+        let mut store = MemoryStore::open_at(&path).unwrap();
+        store
+            .save_exchange("old saved", "old answer", false)
+            .unwrap();
+        drop(store);
+        config
+            .conversation
+            .lock()
+            .unwrap()
+            .append_exchange("unsaved current", "working answer");
+        assert!(
+            matches!(memory_list(&config, None).unwrap(), Response::MemoryPage { entries, .. } if entries.len() == 1)
+        );
+        assert_eq!(
+            memory_delete(&config, 1).unwrap(),
+            Response::MemoryDeleted { id: 1 }
+        );
+        assert!(stored_rows(&path).is_empty());
+        let history = serde_json::to_string(
+            &config
+                .conversation
+                .lock()
+                .unwrap()
+                .build_prompt("next", &config.budget)
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(history.contains("unsaved current"));
+        assert!(!history.contains("old saved"));
     }
 
     #[test]
@@ -976,6 +1111,7 @@ mod tests {
             budget: ContextBudget::new(65536, 512, 512),
             memory_enabled: false,
             memory: None,
+            memory_path: std::env::temp_dir().join("unused-memory.db"),
             conversation: std::sync::Arc::new(Mutex::new(AgentContext::new())),
         };
 
@@ -1160,6 +1296,7 @@ mod tests {
             budget: ContextBudget::new(1, 0, 0),
             memory_enabled: false,
             memory: None,
+            memory_path: std::env::temp_dir().join("unused-memory.db"),
             conversation: std::sync::Arc::new(Mutex::new(AgentContext::new())),
         };
 

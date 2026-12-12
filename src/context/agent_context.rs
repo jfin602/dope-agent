@@ -1,6 +1,7 @@
 use serde::Serialize;
 
 use crate::context::context_budget::ContextBudget;
+use crate::memory::StoredExchange;
 use std::io;
 
 const SYSTEM_PROMPT: &str = "You are Dope Agent, a helpful Linux AI assistant. Use tool results as evidence: ok=true means the operation completed; ok=false means it did not. Report failures honestly. For file requests, call the read tool and use its returned text.";
@@ -26,6 +27,18 @@ impl AgentContext {
             }],
             tool_exchanges: Vec::new(),
         }
+    }
+
+    pub(crate) fn from_stored(exchanges: Vec<StoredExchange>) -> Self {
+        let mut context = Self::new();
+        for exchange in exchanges {
+            context.append(
+                &exchange.user_message,
+                &exchange.final_answer,
+                exchange.tool_backed,
+            );
+        }
+        context
     }
 
     // Build the complete WorkingContext including the latest prompt
