@@ -5,8 +5,18 @@ use serde::{Deserialize, Serialize};
 pub enum Request {
     Ping,
     Uptime,
-    Ask { prompt: String },
-    AskWithFile { prompt: String, path: String },
+    Ask {
+        prompt: String,
+    },
+    AskWithFile {
+        prompt: String,
+        path: String,
+    },
+    AskWithSelection {
+        prompt: String,
+        read_path: Option<String>,
+        write_path: Option<String>,
+    },
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -15,7 +25,14 @@ pub enum Response {
     Pong,
     Uptime { seconds: u64, formatted: String },
     Message { text: String },
+    Approval { id: String, summary: String },
     Error { message: String },
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Decision {
+    pub id: String,
+    pub approve: bool,
 }
 
 #[cfg(test)]
@@ -34,6 +51,11 @@ mod tests {
                 prompt: "Explain this file".into(),
                 path: "/tmp/example.txt".into(),
             },
+            Request::AskWithSelection {
+                prompt: "Summarize and save".into(),
+                read_path: Some("/tmp/source.txt".into()),
+                write_path: Some("/tmp/summary.md".into()),
+            },
         ] {
             let json = serde_json::to_vec(&request).unwrap();
             assert_eq!(serde_json::from_slice::<Request>(&json).unwrap(), request);
@@ -50,6 +72,10 @@ mod tests {
             },
             Response::Message {
                 text: "hello 🌿".into(),
+            },
+            Response::Approval {
+                id: "one-use".into(),
+                summary: "Open website: https://example.com".into(),
             },
             Response::Error {
                 message: "bad request".into(),

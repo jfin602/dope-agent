@@ -1,8 +1,15 @@
 use crate::protocol::{Request, Response};
+use std::io::{self, Write};
 use std::process::ExitCode;
 
 pub fn ipc_action(request: Request) -> ExitCode {
-    match crate::ipc::request(&request) {
+    match crate::ipc::request_with_approval(&request, &mut |_, summary| {
+        println!("\nDope Agent proposes:\n{summary}\nApprove this action once? [y/N] ");
+        io::stdout().flush()?;
+        let mut answer = String::new();
+        io::stdin().read_line(&mut answer)?;
+        Ok(answer.trim().eq_ignore_ascii_case("y"))
+    }) {
         Ok(Response::Pong) => {
             println!("pong");
             ExitCode::SUCCESS
@@ -17,6 +24,8 @@ pub fn ipc_action(request: Request) -> ExitCode {
             println!("{text}");
             ExitCode::SUCCESS
         }
+
+        Ok(Response::Approval { .. }) => ExitCode::FAILURE,
 
         Ok(Response::Error { message }) => {
             eprintln!("Agent error: {message}");

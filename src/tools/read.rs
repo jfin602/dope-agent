@@ -3,6 +3,8 @@ use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
+#[cfg(test)]
+use std::path::PathBuf;
 
 pub(crate) fn parse_arguments(raw: &str) -> io::Result<ReadArgs> {
     let args: ReadArgs = serde_json::from_str(raw)
@@ -26,6 +28,8 @@ pub(crate) struct ReadArgs {
 pub(crate) struct ReadGrant {
     permitted_name: String,
     file: File,
+    #[cfg(test)]
+    path: PathBuf,
 }
 
 impl ReadGrant {
@@ -65,10 +69,29 @@ impl ReadGrant {
         Ok(Self {
             permitted_name,
             file,
+            #[cfg(test)]
+            path: path.to_path_buf(),
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub(crate) fn authorize(&self, raw: &str) -> io::Result<String> {
+        let args = parse_arguments(raw)?;
+        if args.path != self.permitted_name {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "File was not authorized",
+            ));
+        }
+        Ok(args.path)
     }
 }
 
+#[cfg(test)]
 pub(crate) fn read_text(
     grant: &mut ReadGrant,
     requested_name: &str,
@@ -109,6 +132,38 @@ pub(crate) fn read_text(
     String::from_utf8(buffer).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
 }
 
+pub(crate) fn read_prefix(
+    grant: &mut ReadGrant,
+    requested_name: &str,
+    max_bytes: usize,
+) -> io::Result<(String, bool)> {
+    if requested_name != grant.permitted_name {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "File was not authorized",
+        ));
+    }
+    grant.file.seek(SeekFrom::Start(0))?;
+    let mut bytes = Vec::new();
+    (&mut grant.file)
+        .take((max_bytes + 1) as u64)
+        .read_to_end(&mut bytes)?;
+    let truncated = bytes.len() > max_bytes;
+    if truncated {
+        bytes.truncate(max_bytes);
+    }
+    let valid = match std::str::from_utf8(&bytes) {
+        Ok(_) => bytes.len(),
+        Err(error) if truncated && error.error_len().is_none() => error.valid_up_to(),
+        Err(error) => return Err(io::Error::new(io::ErrorKind::InvalidData, error)),
+    };
+    bytes.truncate(valid);
+    let text =
+        String::from_utf8(bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    Ok((text, truncated))
+}
+
+#[cfg(test)]
 pub(crate) fn execute_read(
     grant: &mut ReadGrant,
     raw_arguments: &str,
@@ -216,6 +271,18 @@ mod tests {
         let error = execute_read(&mut grant, r#"{"path":"secret.txt"}"#, 1024).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
 
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn bounded_prefix_marks_truncation_at_utf8_boundary() {
+        let path = std::env::temp_dir().join(format!("dope-prefix-{}.txt", std::process::id()));
+        fs::write(&path, "abc🌍rest").unwrap();
+        let mut grant = ReadGrant::from_user_selection(&path).unwrap();
+        let (text, truncated) =
+            read_prefix(&mut grant, path.file_name().unwrap().to_str().unwrap(), 5).unwrap();
+        assert_eq!(text, "abc");
+        assert!(truncated);
         fs::remove_file(path).unwrap();
     }
 }

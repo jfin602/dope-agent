@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::io;
+use std::io::{self, Read};
 use std::time::Duration;
 
 #[derive(Deserialize)]
@@ -41,7 +41,9 @@ impl ToolCall {
     pub(super) fn has_valid_shape(&self) -> bool {
         self.kind == "function"
             && !self.id.trim().is_empty()
+            && self.id.len() <= 128
             && !self.function.name.trim().is_empty()
+            && self.function.name.len() <= 32
             && serde_json::from_str::<Value>(&self.function.arguments)
                 .is_ok_and(|args| args.is_object())
     }
@@ -95,7 +97,16 @@ pub(super) fn complete(
             io::Error::other(format!("Local model server returned HTTP {status}{detail}")).into(),
         );
     }
-    let response: Completion = response.json().map_err(|error| {
+    let mut bytes = Vec::new();
+    response.take(65_537).read_to_end(&mut bytes)?;
+    if bytes.len() > 65_536 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Local model response exceeds 64 KiB",
+        )
+        .into());
+    }
+    let response: Completion = serde_json::from_slice(&bytes).map_err(|error| {
         io::Error::new(
             io::ErrorKind::InvalidData,
             format!("Malformed local model response: {error}"),

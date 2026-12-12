@@ -1,8 +1,9 @@
 use slint::ComponentHandle;
 use std::io;
 use std::sync::{
-    Arc,
+    Arc, Mutex,
     atomic::{AtomicU64, Ordering},
+    mpsc,
 };
 
 use crate::protocol::{Request, Response};
@@ -56,6 +57,7 @@ fn should_apply_result(active_id: u64, result_id: u64, state: &str) -> bool {
 
 pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
     let window = AssistantWindow::new()?;
+    let pending = Arc::new(Mutex::new(None::<mpsc::Sender<bool>>));
 
     let _activation_guard = match activation::start(window.as_weak())? {
         activation::Startup::AlreadyRunning => {
@@ -69,7 +71,11 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let close_window = window.as_weak();
+    let close_pending = pending.clone();
     window.on_close_window(move || {
+        if let Some(sender) = close_pending.lock().ok().and_then(|mut p| p.take()) {
+            let _ = sender.send(false);
+        }
         if let Some(ui) = close_window.upgrade()
             && let Err(error) = ui.window().hide()
         {
@@ -80,6 +86,29 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
     let weak_window = window.as_weak();
     let generation = Arc::new(AtomicU64::new(0));
 
+    let approve_pending = pending.clone();
+    let approve_window = window.as_weak();
+    window.on_approve_action(move || {
+        if let Some(sender) = approve_pending.lock().ok().and_then(|mut p| p.take()) {
+            let _ = sender.send(true);
+        }
+        if let Some(ui) = approve_window.upgrade() {
+            ui.set_approval_summary("".into());
+            ui.set_inference_state("processing".into());
+        }
+    });
+    let deny_pending = pending.clone();
+    let deny_window = window.as_weak();
+    window.on_deny_action(move || {
+        if let Some(sender) = deny_pending.lock().ok().and_then(|mut p| p.take()) {
+            let _ = sender.send(false);
+        }
+        if let Some(ui) = deny_window.upgrade() {
+            ui.set_approval_summary("".into());
+            ui.set_inference_state("processing".into());
+        }
+    });
+
     window.on_submit(move |prompt| {
         let prompt = prompt.to_string();
         if prompt.trim().is_empty() {
@@ -88,9 +117,13 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
         let Some(ui) = weak_window.upgrade() else {
             return;
         };
-        if ui.get_inference_state() == "processing" {
+        if ui.get_inference_state() == "processing" || ui.get_inference_state() == "approval" {
             return;
         }
+        let read_path = ui.get_read_path().to_string();
+        let write_path = ui.get_write_path().to_string();
+        ui.set_read_path("".into());
+        ui.set_write_path("".into());
         let request_id = generation.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
         ui.set_user_message(prompt.clone().into());
         ui.set_reply("".into());
@@ -99,10 +132,49 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
 
         let worker_window = weak_window.clone();
         let result_generation = generation.clone();
+        let worker_pending = pending.clone();
         let spawn = std::thread::Builder::new()
             .name("desktop-ask".into())
             .spawn(move || {
-                let (state, text) = answer(crate::ipc::request(&Request::Ask { prompt }));
+                let request = if read_path.trim().is_empty() && write_path.trim().is_empty() {
+                    Request::Ask { prompt }
+                } else {
+                    Request::AskWithSelection {
+                        prompt,
+                        read_path: (!read_path.trim().is_empty()).then_some(read_path),
+                        write_path: (!write_path.trim().is_empty()).then_some(write_path),
+                    }
+                };
+                let approval_window = worker_window.clone();
+                let (state, text) = answer(crate::ipc::request_with_approval(
+                    &request,
+                    &mut |_, summary| {
+                        let (sender, receiver) = mpsc::channel();
+                        *worker_pending
+                            .lock()
+                            .map_err(|_| io::Error::other("Approval state poisoned"))? =
+                            Some(sender);
+                        let summary = summary.to_owned();
+                        approval_window
+                            .upgrade_in_event_loop(move |ui| {
+                                ui.set_approval_summary(summary.into());
+                                ui.set_inference_state("approval".into());
+                            })
+                            .map_err(io::Error::other)?;
+                        let approved = receiver
+                            .recv_timeout(std::time::Duration::from_secs(55))
+                            .unwrap_or(false);
+                        worker_pending
+                            .lock()
+                            .map_err(|_| io::Error::other("Approval state poisoned"))?
+                            .take();
+                        let _ = approval_window.upgrade_in_event_loop(move |ui| {
+                            ui.set_approval_summary("".into());
+                            ui.set_inference_state("processing".into());
+                        });
+                        Ok(approved)
+                    },
+                ));
                 if let Err(error) = worker_window.upgrade_in_event_loop(move |ui| {
                     if !should_apply_result(
                         result_generation.load(Ordering::Relaxed),

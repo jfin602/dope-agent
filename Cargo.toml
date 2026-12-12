@@ -13,6 +13,7 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 slint = { version = "1.19.0", features = ["raw-window-handle-06"] }
 raw-window-handle = "0.6"
 x11rb = { version = "0.13.2", default-features = false, features = ["randr"] }
+libc = "0.2"
 
 [build-dependencies]
 slint-build = "1.19.0"

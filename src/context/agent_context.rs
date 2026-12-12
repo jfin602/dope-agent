@@ -3,7 +3,7 @@ use serde::Serialize;
 use crate::context::context_budget::ContextBudget;
 use std::io;
 
-const SYSTEM_PROMPT: &str = "You are Dope Agent, a helpful Linux AI assistant.";
+const SYSTEM_PROMPT: &str = "You are Dope Agent, a helpful Linux AI assistant. Use tool results as evidence: ok=true means the operation completed; ok=false means it did not. Report failures honestly. For file requests, call the read tool and use its returned text.";
 const MAX_RECENT_EXCHANGES: usize = 5;
 
 #[derive(Clone, Serialize)]
@@ -14,7 +14,7 @@ pub(crate) struct ChatMessage {
 
 pub(crate) struct AgentContext {
     messages: Vec<ChatMessage>,
-    file_exchanges: Vec<bool>,
+    tool_exchanges: Vec<bool>,
 }
 
 impl AgentContext {
@@ -24,7 +24,7 @@ impl AgentContext {
                 role: "system".into(),
                 content: SYSTEM_PROMPT.into(),
             }],
-            file_exchanges: Vec::new(),
+            tool_exchanges: Vec::new(),
         }
     }
 
@@ -37,7 +37,7 @@ impl AgentContext {
         self.build_prompt_inner(prompt, budget, true)
     }
 
-    pub(crate) fn build_file_prompt(
+    pub(crate) fn build_tool_prompt(
         &self,
         prompt: &str,
         budget: &ContextBudget,
@@ -49,7 +49,7 @@ impl AgentContext {
         &self,
         prompt: &str,
         budget: &ContextBudget,
-        include_file_exchanges: bool,
+        include_tool_exchanges: bool,
     ) -> io::Result<Vec<ChatMessage>> {
         // Calculate available input capacity
         let available = budget
@@ -74,14 +74,14 @@ impl AgentContext {
         let mut remaining = available - required_tokens;
         let mut selected = Vec::new();
 
-        for (exchange, is_file) in self.messages[1..]
+        for (exchange, is_tool) in self.messages[1..]
             .as_chunks::<2>()
             .0
             .iter()
-            .zip(&self.file_exchanges)
+            .zip(&self.tool_exchanges)
             .rev()
         {
-            if !include_file_exchanges && *is_file {
+            if !include_tool_exchanges && *is_tool {
                 continue;
             }
             let user_message = &exchange[0];
@@ -123,11 +123,11 @@ impl AgentContext {
         self.append(prompt, answer, false);
     }
 
-    pub(crate) fn append_file_exchange(&mut self, prompt: &str, answer: &str) {
+    pub(crate) fn append_tool_exchange(&mut self, prompt: &str, answer: &str) {
         self.append(prompt, answer, true);
     }
 
-    fn append(&mut self, prompt: &str, answer: &str, is_file: bool) {
+    fn append(&mut self, prompt: &str, answer: &str, is_tool: bool) {
         self.messages.push(ChatMessage {
             role: "user".into(),
             content: prompt.into(),
@@ -137,12 +137,12 @@ impl AgentContext {
             role: "assistant".into(),
             content: answer.into(),
         });
-        self.file_exchanges.push(is_file);
+        self.tool_exchanges.push(is_tool);
 
         // If messages is over 5 exchanges or 10 chatmessages
         if self.messages.len() > 1 + (2 * MAX_RECENT_EXCHANGES) {
             self.messages.drain(1..3); // Removes the oldest 2 messages
-            self.file_exchanges.remove(0);
+            self.tool_exchanges.remove(0);
         }
     }
 }
@@ -185,10 +185,10 @@ mod tests {
     fn file_prompt_skips_previous_file_answers_but_keeps_normal_history() {
         let mut context = AgentContext::new();
         context.append_exchange("What is Rust?", "A language");
-        context.append_file_exchange("Read the file", "OLD_CODE");
+        context.append_tool_exchange("Read the file", "OLD_CODE");
         let budget = ContextBudget::new(8192, 512, 512);
 
-        let file_prompt = context.build_file_prompt("Read it again", &budget).unwrap();
+        let file_prompt = context.build_tool_prompt("Read it again", &budget).unwrap();
         let contents: Vec<_> = file_prompt
             .iter()
             .map(|message| message.content.as_str())
@@ -205,6 +205,26 @@ mod tests {
 
         let normal = context.build_prompt("What did it say?", &budget).unwrap();
         assert!(normal.iter().any(|message| message.content == "OLD_CODE"));
+    }
+
+    #[test]
+    fn tool_prompt_excludes_previous_write_answer() {
+        let mut context = AgentContext::new();
+        context.append_tool_exchange("Save note", "File saved: OLD_MARKER");
+        let budget = ContextBudget::new(8192, 512, 512);
+        let messages = context.build_tool_prompt("Save new note", &budget).unwrap();
+        assert!(
+            !messages
+                .iter()
+                .any(|message| message.content.contains("OLD_MARKER"))
+        );
+        assert!(
+            context
+                .build_prompt("What happened?", &budget)
+                .unwrap()
+                .iter()
+                .any(|message| message.content.contains("OLD_MARKER"))
+        );
     }
 
     #[test]

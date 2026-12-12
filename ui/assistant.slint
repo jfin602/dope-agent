@@ -1,14 +1,16 @@
-import { ScrollView } from "std-widgets.slint";
+import { ScrollView, Button } from "std-widgets.slint";
 
 export component AssistantWindow inherits Window {
     title: "Dope Agent";
     width: 460px;
-    height: 340px;
+    height: 420px;
     no-frame: true;
     background: #171a20;
     always-on-top: root.pinned;
 
     callback submit(string);
+    callback approve-action();
+    callback deny-action();
     callback close-window();
     callback toggle-sticky();
     callback focus-input();
@@ -21,6 +23,9 @@ export component AssistantWindow inherits Window {
     in-out property <string> inference-state: "idle";
     in-out property <string> reply: "";
     in-out property <string> user-message: "";
+    in-out property <string> read-path: "";
+    in-out property <string> write-path: "";
+    in-out property <string> approval-summary: "";
 
     changed reply => { response-scroll.content-y = 0px; }
 
@@ -142,14 +147,14 @@ export component AssistantWindow inherits Window {
         x: 14px;
         y: 58px;
         width: root.width - 28px;
-        height: root.height - 154px;
+        height: root.height - 234px;
         background: #232833;
         border-color: #363d49;
         border-width: 1px;
         border-radius: 10px;
         clip: true;
 
-        if root.reply == "" && root.user-message == "": VerticalLayout {
+        if root.reply == "" && root.user-message == "" && root.approval-summary == "": VerticalLayout {
             padding: 20px;
             spacing: 7px;
             alignment: center;
@@ -174,12 +179,26 @@ export component AssistantWindow inherits Window {
             y: 12px;
             width: parent.width - 24px;
             height: parent.height - 24px;
-            visible: root.reply != "" || root.user-message != "";
+            visible: root.reply != "" || root.user-message != "" || root.approval-summary != "";
 
             VerticalLayout {
                 width: parent.width - 12px;
                 height: self.preferred-height;
                 spacing: 8px;
+
+                if root.approval-summary != "": Text {
+                    text: "ACTION APPROVAL";
+                    color: #f1c57e;
+                    font-size: 11px;
+                    font-weight: 700;
+                }
+
+                if root.approval-summary != "": Text {
+                    text: root.approval-summary;
+                    color: #f2f4f8;
+                    font-size: 12px;
+                    wrap: word-wrap;
+                }
 
                 if root.user-message != "": Text {
                     text: "YOU";
@@ -219,12 +238,59 @@ export component AssistantWindow inherits Window {
         }
     }
 
+    if root.inference-state == "approval": HorizontalLayout {
+        x: 14px;
+        y: root.height - 160px;
+        width: root.width - 28px;
+        height: 66px;
+        spacing: 8px;
+        Button { text: "Deny"; clicked => { root.deny-action(); } }
+        Button { text: "Approve once"; clicked => { root.approve-action(); } }
+    }
+
+    if root.inference-state != "approval": VerticalLayout {
+        x: 14px;
+        y: root.height - 160px;
+        width: root.width - 28px;
+        height: 66px;
+        spacing: 4px;
+        Rectangle {
+            background: #272c36;
+            border-radius: 5px;
+            height: 30px;
+            if root.read-path == "": Text { text: "Read file path (optional)"; color: #929eaf; font-size: 12px; vertical-alignment: center; x: 8px; }
+        TextInput {
+            single-line: true;
+            text <=> root.read-path;
+            color: #f2f4f8;
+            font-size: 12px;
+            width: parent.width;
+            height: 30px;
+            // A selected path is explicit user input, not a model instruction.
+        }
+        }
+        Rectangle {
+            background: #272c36;
+            border-radius: 5px;
+            height: 30px;
+            if root.write-path == "": Text { text: "Save to .txt or .md path (optional)"; color: #929eaf; font-size: 12px; vertical-alignment: center; x: 8px; }
+        TextInput {
+            single-line: true;
+            text <=> root.write-path;
+            color: #f2f4f8;
+            font-size: 12px;
+            width: parent.width;
+            height: 30px;
+        }
+        }
+    }
+
     Text {
         x: 18px;
         y: root.height - 84px;
         width: root.width - 36px;
         height: 19px;
-        text: root.inference-state == "processing" ? "Thinking..." : root.status;
+        text: root.inference-state == "approval" ? "Approve or deny this exact action (expires in 60s)" : (root.inference-state == "processing" ? "Thinking..." : root.status);
         color: root.inference-state == "error" ? #f1a5a5 : #929eaf;
         font-size: 11px;
         vertical-alignment: center;
@@ -260,7 +326,7 @@ export component AssistantWindow inherits Window {
             single-line: true;
             vertical-alignment: center;
             accepted => {
-                if (self.text != "" && root.inference-state != "processing") {
+                if (self.text != "" && root.inference-state != "processing" && root.inference-state != "approval") {
                     root.submit(self.text);
                     self.text = "";
                 }
@@ -275,7 +341,7 @@ export component AssistantWindow inherits Window {
             border-radius: 7px;
             background: root.inference-state == "processing" ? #363d49 : (send-touch.has-hover ? #8ea3e9 : #7189d8);
             accessible-role: button;
-            accessible-label: root.inference-state == "processing" ? "Waiting for response" : "Send message";
+            accessible-label: root.inference-state == "processing" || root.inference-state == "approval" ? "Waiting for response" : "Send message";
 
             Text {
                 text: "↑";
@@ -286,7 +352,7 @@ export component AssistantWindow inherits Window {
             }
 
             send-touch := TouchArea {
-                enabled: root.inference-state != "processing";
+                enabled: root.inference-state != "processing" && root.inference-state != "approval";
                 clicked => {
                     if (input.text != "") {
                         root.submit(input.text);

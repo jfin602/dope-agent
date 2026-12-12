@@ -993,6 +993,7 @@ dependencies = [
 name = "dope-agent"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "raw-window-handle",
  "reqwest",
  "serde",

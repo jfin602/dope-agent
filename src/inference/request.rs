@@ -3,11 +3,30 @@ use serde_json::{Value, json};
 
 use crate::context::agent_context::ChatMessage;
 
+#[cfg(test)]
 pub(super) fn build(
     model: &str,
     messages: &[ChatMessage],
     reserved_output: usize,
     read_enabled: bool,
+    turn_messages: &[Value],
+) -> Value {
+    build_with_tools(
+        model,
+        messages,
+        reserved_output,
+        if read_enabled { &["read"] } else { &[] },
+        read_enabled,
+        turn_messages,
+    )
+}
+
+pub(super) fn build_with_tools(
+    model: &str,
+    messages: &[ChatMessage],
+    reserved_output: usize,
+    enabled: &[&str],
+    required_read: bool,
     turn_messages: &[Value],
 ) -> Value {
     let mut body = json!({
@@ -22,11 +41,10 @@ pub(super) fn build(
         .expect("Request messages must be a JSON array")
         .extend_from_slice(turn_messages);
 
-    // Only advertise read when Rust has enabled it.
-    if read_enabled {
-        body["tool_choice"] = json!("required");
-        body["tools"] = json!([
-            {
+    let mut tools = Vec::new();
+    for name in enabled {
+        let schema = match *name {
+            "read" => json!({
                 "type": "function",
                 "function": {
                     "name": "read",
@@ -43,8 +61,23 @@ pub(super) fn build(
                         "additionalProperties": false
                     }
                 }
+            }),
+            "inspect" => {
+                json!({"type":"function","function":{"name":"inspect","description":"Inspect current Linux system status","parameters":{"type":"object","properties":{"topic":{"type":"string","enum":["os","memory","cpu","disk","uptime","processes"]}},"required":["topic"],"additionalProperties":false}}})
             }
-        ]);
+            "open" => {
+                json!({"type":"function","function":{"name":"open","description":"Propose opening a website or installed desktop application; user confirmation required","parameters":{"type":"object","properties":{"kind":{"type":"string","enum":["url","application"]},"url":{"type":"string"},"id":{"type":"string"}},"required":["kind"]}}})
+            }
+            "write" => {
+                json!({"type":"function","function":{"name":"write","description":"Write text to the user-selected destination after confirmation","parameters":{"type":"object","properties":{"content":{"type":"string"}},"required":["content"],"additionalProperties":false}}})
+            }
+            _ => continue,
+        };
+        tools.push(schema);
+    }
+    if !tools.is_empty() {
+        body["tool_choice"] = json!(if required_read { "required" } else { "auto" });
+        body["tools"] = json!(tools);
     }
 
     body
@@ -129,7 +162,7 @@ mod tests {
             json!({
                 "model": "configured-model",
                 "messages": [
-                    {"role": "system", "content": "You are Dope Agent, a helpful Linux AI assistant."},
+                    {"role": "system", "content": "You are Dope Agent, a helpful Linux AI assistant. Use tool results as evidence: ok=true means the operation completed; ok=false means it did not. Report failures honestly. For file requests, call the read tool and use its returned text."},
                     {"role": "user", "content": "Earlier question"},
                     {"role": "assistant", "content": "Earlier answer"},
                     {"role": "user", "content": "Latest question"}

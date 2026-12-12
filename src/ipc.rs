@@ -1,9 +1,10 @@
-use crate::protocol::{Request, Response};
+use crate::protocol::{Decision, Request, Response};
 
 use std::env;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::os::unix::fs::{FileTypeExt, MetadataExt};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::thread::{self, JoinHandle};
@@ -82,6 +83,7 @@ impl IpcServer {
         }
 
         let listener = UnixListener::bind(&path)?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
         let metadata = fs::metadata(&path)?;
 
         if let Err(error) = listener.set_nonblocking(true) {
@@ -108,6 +110,22 @@ impl IpcServer {
 
         match self.listener.accept() {
             Ok((mut stream, _)) => {
+                let mut credentials = std::mem::MaybeUninit::<libc::ucred>::uninit();
+                let mut length = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+                let valid_peer = unsafe {
+                    libc::getsockopt(
+                        stream.as_raw_fd(),
+                        libc::SOL_SOCKET,
+                        libc::SO_PEERCRED,
+                        credentials.as_mut_ptr().cast(),
+                        &mut length,
+                    ) == 0
+                        && length as usize == std::mem::size_of::<libc::ucred>()
+                        && credentials.assume_init().uid == libc::geteuid()
+                };
+                if !valid_peer {
+                    return Ok(());
+                }
                 if self.workers.len() >= MAX_WORKERS {
                     // A disconnected busy client must not stop the server.
                     if let Err(error) = stream
@@ -227,7 +245,13 @@ fn handle_client(
                 }
             }
 
-            Ok(Request::Ask { prompt }) => match crate::inference::ask(config.as_ref(), &prompt) {
+            Ok(Request::Ask { prompt }) => match crate::inference::ask_selected(
+                config.as_ref(),
+                &prompt,
+                None,
+                None,
+                &mut |summary| approval(&mut stream, summary),
+            ) {
                 Ok(text) => Response::Message { text },
 
                 Err(error) => Response::Error {
@@ -236,9 +260,34 @@ fn handle_client(
             },
 
             Ok(Request::AskWithFile { prompt, path }) => {
-                match crate::inference::ask_with_file(&config, &prompt, Path::new(&path)) {
+                match crate::inference::ask_selected(
+                    &config,
+                    &prompt,
+                    Some(Path::new(&path)),
+                    None,
+                    &mut |summary| approval(&mut stream, summary),
+                ) {
                     Ok(text) => Response::Message { text },
 
+                    Err(error) => Response::Error {
+                        message: format!("Agent request failed: {error}"),
+                    },
+                }
+            }
+
+            Ok(Request::AskWithSelection {
+                prompt,
+                read_path,
+                write_path,
+            }) => {
+                match crate::inference::ask_selected(
+                    &config,
+                    &prompt,
+                    read_path.as_deref().map(Path::new),
+                    write_path.as_deref().map(Path::new),
+                    &mut |summary| approval(&mut stream, summary),
+                ) {
+                    Ok(text) => Response::Message { text },
                     Err(error) => Response::Error {
                         message: format!("Agent request failed: {error}"),
                     },
@@ -255,15 +304,29 @@ fn handle_client(
 }
 
 // Client-side function, called by our CLI
-pub fn request(command: &Request) -> io::Result<Response> {
-    request_at(command, &socket_path()?)
+pub fn request_with_approval(
+    command: &Request,
+    on_approval: &mut dyn FnMut(&str, &str) -> io::Result<bool>,
+) -> io::Result<Response> {
+    request_at_with_approval(command, &socket_path()?, on_approval)
 }
 
+#[cfg(test)]
 fn request_at(command: &Request, path: &Path) -> io::Result<Response> {
+    request_at_with_approval(command, path, &mut |_, _| Ok(false))
+}
+
+fn request_at_with_approval(
+    command: &Request,
+    path: &Path,
+    on_approval: &mut dyn FnMut(&str, &str) -> io::Result<bool>,
+) -> io::Result<Response> {
     let mut stream = UnixStream::connect(path)?;
 
     let timeout = match command {
-        Request::Ask { .. } | Request::AskWithFile { .. } => Duration::from_secs(150),
+        Request::Ask { .. } | Request::AskWithFile { .. } | Request::AskWithSelection { .. } => {
+            Duration::from_secs(180)
+        }
         _ => Duration::from_secs(5),
     };
 
@@ -284,17 +347,60 @@ fn request_at(command: &Request, path: &Path) -> io::Result<Response> {
     stream.write_all(b"\n")?;
 
     // Read the server's JSON response.
-    let line = read_frame(&stream)?;
+    loop {
+        let line = read_frame(&stream)?;
+        if !line.ends_with(b"\n") || line.len() > MAX_FRAME_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Agent returned an incomplete or oversized response",
+            ));
+        }
+        let response: Response = serde_json::from_slice(&line).map_err(io::Error::other)?;
+        match response {
+            Response::Approval { id, summary } => {
+                let approve = on_approval(&id, &summary)?;
+                let encoded =
+                    serde_json::to_vec(&Decision { id, approve }).map_err(io::Error::other)?;
+                stream.write_all(&encoded)?;
+                stream.write_all(b"\n")?;
+            }
+            response => return Ok(response),
+        }
+    }
+}
 
+fn approval(stream: &mut UnixStream, summary: &str) -> io::Result<bool> {
+    approval_for(stream, summary, Duration::from_secs(60))
+}
+
+fn approval_for(stream: &mut UnixStream, summary: &str, timeout: Duration) -> io::Result<bool> {
+    let mut random = [0_u8; 16];
+    File::open("/dev/urandom")?.read_exact(&mut random)?;
+    let id: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
+    write_response(
+        stream,
+        &Response::Approval {
+            id: id.clone(),
+            summary: summary.to_owned(),
+        },
+    )?;
+    stream.set_read_timeout(Some(timeout))?;
+    let line = read_frame(stream)?;
+    stream.set_read_timeout(Some(Duration::from_secs(1)))?;
     if !line.ends_with(b"\n") || line.len() > MAX_FRAME_BYTES {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "Agent returned an incomplete or oversized response",
+            "Invalid approval decision",
         ));
     }
-
-    // Deserialize JSON into our Response enum.
-    serde_json::from_slice(&line).map_err(io::Error::other)
+    let decision: Decision = serde_json::from_slice(&line).map_err(io::Error::other)?;
+    if decision.id != id {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Approval token mismatch",
+        ));
+    }
+    Ok(decision.approve)
 }
 
 fn read_frame(stream: &UnixStream) -> io::Result<Vec<u8>> {
@@ -347,7 +453,10 @@ fn format_uptime(total_seconds: u64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{IpcServer, MAX_FRAME_BYTES, MAX_WORKERS, format_uptime, request_at};
+    use super::{
+        IpcServer, MAX_FRAME_BYTES, MAX_WORKERS, approval_for, format_uptime, read_frame,
+        request_at,
+    };
     use crate::config::AgentConfig;
     use crate::context::context_budget::ContextBudget;
     use crate::protocol::{Request, Response};
@@ -559,5 +668,45 @@ mod tests {
         drop(server);
         assert!(socket.path.exists());
         drop(replacement);
+    }
+
+    #[test]
+    fn approval_denial_mismatch_and_expiry_fail_closed() {
+        use crate::protocol::Decision;
+        for case in 0..3 {
+            let (mut server, mut client) = UnixStream::pair().unwrap();
+            let worker = thread::spawn(move || {
+                approval_for(&mut server, "Open exact URL", Duration::from_millis(80))
+            });
+            let frame = read_frame(&client).unwrap();
+            let pending: Response = serde_json::from_slice(&frame).unwrap();
+            let Response::Approval { id, summary } = pending else {
+                panic!("Expected approval");
+            };
+            assert_eq!(summary, "Open exact URL");
+            if case != 2 {
+                let decision = Decision {
+                    id: if case == 1 {
+                        "replayed-old-id".into()
+                    } else {
+                        id
+                    },
+                    approve: case == 1,
+                };
+                client
+                    .write_all(serde_json::to_string(&decision).unwrap().as_bytes())
+                    .unwrap();
+                client.write_all(b"\n").unwrap();
+            }
+            let result = worker.join().unwrap();
+            match case {
+                0 => assert!(!result.unwrap()),
+                1 => assert_eq!(
+                    result.unwrap_err().kind(),
+                    std::io::ErrorKind::PermissionDenied
+                ),
+                _ => assert!(result.is_err()),
+            }
+        }
     }
 }

@@ -48,49 +48,56 @@ fn main() -> ExitCode {
             }
         },
 
-        Some("ask") if env::args().nth(2).as_deref() == Some("--file") => {
-            let Some(file) = env::args().nth(3) else {
-                eprintln!("Usage: dope-agent ask --file <path> <message>");
-                return ExitCode::FAILURE;
-            };
-
-            let prompt = env::args().skip(4).collect::<Vec<_>>().join(" ");
-
-            if prompt.trim().is_empty() {
-                eprintln!("Usage: dope-agent ask --file <path> <message>");
-                return ExitCode::FAILURE;
-            }
-
-            match env::current_dir() {
-                Ok(cwd) => {
-                    let path = cwd.join(file);
-
-                    match path.to_str() {
-                        Some(path) => commands::ipc_action(Request::AskWithFile {
-                            prompt,
-                            path: path.to_owned(),
-                        }),
-                        None => {
-                            eprintln!("Selected file path is not valid UTF-8");
-                            ExitCode::FAILURE
-                        }
-                    }
-                }
-                Err(error) => {
-                    eprintln!("Could not resolve file path: {error}");
-                    ExitCode::FAILURE
-                }
-            }
-        }
-
         Some("ask") => {
-            let prompt = env::args().skip(2).collect::<Vec<_>>().join(" ");
-
+            let mut args = env::args().skip(2);
+            let mut read_path = None;
+            let mut write_path = None;
+            let mut words = Vec::new();
+            while let Some(arg) = args.next() {
+                if words.is_empty() && (arg == "--file" || arg == "--output") {
+                    let Some(path) = args.next() else {
+                        eprintln!(
+                            "Usage: dope-agent ask [--file path] [--output path.txt] <message>"
+                        );
+                        return ExitCode::FAILURE;
+                    };
+                    let cwd = match env::current_dir() {
+                        Ok(cwd) => cwd,
+                        Err(error) => {
+                            eprintln!("Could not resolve path: {error}");
+                            return ExitCode::FAILURE;
+                        }
+                    };
+                    let Some(path) = cwd.join(path).to_str().map(str::to_owned) else {
+                        eprintln!("Selected path is not valid UTF-8");
+                        return ExitCode::FAILURE;
+                    };
+                    let slot = if arg == "--file" {
+                        &mut read_path
+                    } else {
+                        &mut write_path
+                    };
+                    if slot.replace(path).is_some() {
+                        eprintln!("Each path option may appear only once");
+                        return ExitCode::FAILURE;
+                    }
+                } else {
+                    words.push(arg);
+                }
+            }
+            let prompt = words.join(" ");
             if prompt.trim().is_empty() {
-                eprintln!("Usage: dope-agent ask <message>");
-                ExitCode::FAILURE
-            } else {
-                commands::ipc_action(Request::Ask { prompt })
+                eprintln!("Usage: dope-agent ask [--file path] [--output path.txt] <message>");
+                return ExitCode::FAILURE;
+            }
+            match (read_path, write_path) {
+                (None, None) => commands::ipc_action(Request::Ask { prompt }),
+                (Some(path), None) => commands::ipc_action(Request::AskWithFile { prompt, path }),
+                (read_path, write_path) => commands::ipc_action(Request::AskWithSelection {
+                    prompt,
+                    read_path,
+                    write_path,
+                }),
             }
         }
 

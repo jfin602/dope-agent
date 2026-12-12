@@ -1,226 +1,368 @@
 mod provider;
 mod request;
 
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 use std::{error::Error, io};
 
 use crate::config::AgentConfig;
-use crate::context::agent_context::AgentContext;
+use crate::context::agent_context::{AgentContext, ChatMessage};
+use crate::tools::read::ReadGrant;
 
-pub(crate) fn ask(
-    config: &AgentConfig,
-    prompt: &str,
-) -> Result<String, Box<dyn Error + Send + Sync>> {
-    // Get access to our shared conversation
-    let _turn_guard = TURN_LOCK
-        .lock()
-        .map_err(|_| io::Error::other("Agent turn lock poisoned"))?;
+type AgentResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
 
-    let messages = {
-        let history = conversation()
-            .lock()
-            .map_err(|_| io::Error::other("AgentContext lock poisoned"))?;
-
-        history.build_prompt(prompt, &config.budget)?
-    };
-
-    // Build the request sent to LM Studio
-    // Tools remain disabled until a trusted file grant is available
-    let body = request::build(
-        &config.model,
-        &messages,
-        config.budget.reserved_output,
-        false,
-        &[],
-    );
-
-    // Request a response from the local model.
-    let answer = match provider::complete(&config.endpoint, &body)? {
-        provider::ProviderReply::Text(text) => text,
-
-        provider::ProviderReply::ToolCalls(calls) => {
-            // Reject malformed tool calls
-            if !calls.iter().all(|call| call.has_valid_shape()) {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "Model returned malformed tool calls",
-                )
-                .into());
-            }
-
-            // Tool execution is not enabled through normal Ask yet.
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                format!(
-                    "Model requested {} tool call(s), but execution is not implemented yet.",
-                    calls.len(),
-                ),
-            )
-            .into());
-        }
-    };
-
-    // Save the successful user/assistant exchange.
-    // Reacquire the history lock only for this operation.
-    conversation()
-        .lock()
-        .map_err(|_| io::Error::other("AgentContext lock poisoned"))?
-        .append_exchange(prompt, &answer);
-
-    Ok(answer)
+#[cfg(test)]
+pub(crate) fn ask(config: &AgentConfig, prompt: &str) -> AgentResult<String> {
+    ask_selected(config, prompt, None, None, &mut |_| Ok(false))
 }
 
+#[cfg(test)]
 pub(crate) fn ask_with_file(
     config: &AgentConfig,
     prompt: &str,
     selected_file: &Path,
-) -> Result<String, Box<dyn Error + Send + Sync>> {
+) -> AgentResult<String> {
+    ask_selected(config, prompt, Some(selected_file), None, &mut |_| {
+        Ok(false)
+    })
+}
+
+pub(crate) fn ask_selected(
+    config: &AgentConfig,
+    prompt: &str,
+    read_path: Option<&Path>,
+    write_path: Option<&Path>,
+    confirm: &mut dyn FnMut(&str) -> io::Result<bool>,
+) -> AgentResult<String> {
     let _turn_guard = TURN_LOCK
         .lock()
         .map_err(|_| io::Error::other("Agent turn lock poisoned"))?;
-
-    let mut grant = crate::tools::read::ReadGrant::from_user_selection(selected_file)?;
-
+    let mut grant = read_path.map(ReadGrant::from_user_selection).transpose()?;
+    let mut selected_prompt = prompt.to_owned();
+    if let Some(path) = read_path {
+        selected_prompt.push_str(&format!(
+            "\nSelected read file: {}",
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .ok_or("Invalid read filename")?
+        ));
+    }
+    if let Some(path) = write_path {
+        selected_prompt.push_str(&format!(
+            "\nSelected write destination: {}",
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .ok_or("Invalid write filename")?
+        ));
+    }
+    let (inspect_enabled, open_enabled) = tool_relevance(prompt);
+    let tool_turn = grant.is_some() || write_path.is_some() || inspect_enabled || open_enabled;
     let messages = {
         let history = conversation()
             .lock()
             .map_err(|_| io::Error::other("AgentContext lock poisoned"))?;
-
-        history.build_file_prompt(prompt, &config.budget)?
+        if tool_turn {
+            history.build_tool_prompt(&selected_prompt, &config.budget)?
+        } else {
+            history.build_prompt(&selected_prompt, &config.budget)?
+        }
     };
-
-    let answer = run_read_agent(config, &messages, &mut grant)?;
-
-    // Save the successful user/assistant exchange.
-    // Reacquire the history lock only for this operation.
-    conversation()
+    let answer = run_agent(
+        config, prompt, &messages, &mut grant, write_path, true, confirm,
+    )?;
+    let mut history = conversation()
         .lock()
-        .map_err(|_| io::Error::other("AgentContext lock poisoned"))?
-        .append_file_exchange(prompt, &answer);
-
+        .map_err(|_| io::Error::other("AgentContext lock poisoned"))?;
+    if tool_turn {
+        history.append_tool_exchange(prompt, &answer);
+    } else {
+        history.append_exchange(prompt, &answer);
+    }
     Ok(answer)
 }
 
-const MAX_TOOL_ROUNDS: usize = 1;
+fn tool_relevance(prompt: &str) -> (bool, bool) {
+    let lower = prompt.to_ascii_lowercase();
+    let relevant = |words: &[&str]| words.iter().any(|word| lower.contains(word));
+    (
+        relevant(&[
+            "system",
+            "computer",
+            "memory",
+            "ram",
+            "cpu",
+            "disk",
+            "space",
+            "uptime",
+            "process",
+            "status",
+            "linux",
+            "os details",
+        ]),
+        relevant(&["open", "launch", "visit", "browse", "website"]),
+    )
+}
 
+const MAX_TOOL_ROUNDS: usize = 4;
+const MAX_TOOL_CALLS: usize = 8;
+const MAX_ARGUMENT_BYTES: usize = 8192;
+
+enum CheckedCall {
+    Read(String),
+    Inspect(crate::tools::inspect::Topic),
+    Open(crate::tools::open::Destination, String),
+    Write(crate::tools::write::Proposal, String),
+    WriteAlreadyDone,
+}
+
+fn run_agent(
+    config: &AgentConfig,
+    prompt: &str,
+    messages: &[ChatMessage],
+    grant: &mut Option<ReadGrant>,
+    write_path: Option<&Path>,
+    other_tools: bool,
+    confirm: &mut dyn FnMut(&str) -> io::Result<bool>,
+) -> AgentResult<String> {
+    let (inspect_enabled, open_enabled) = if other_tools {
+        tool_relevance(prompt)
+    } else {
+        (false, false)
+    };
+    let mut transcript = Vec::<serde_json::Value>::new();
+    let mut seen_ids = HashSet::new();
+    let mut rounds = 0;
+    let mut calls_used = 0;
+    let mut read_succeeded = false;
+    let mut write_attempted = false;
+    let mut action_outcomes = Vec::new();
+    let mut action_failed = false;
+    let run = (|| -> AgentResult<String> {
+        loop {
+            let mut enabled = Vec::new();
+            if grant.is_some() && !read_succeeded {
+                enabled.push("read");
+            }
+            let after_required_read = grant.is_none() || read_succeeded;
+            if inspect_enabled && after_required_read {
+                enabled.push("inspect");
+            }
+            if open_enabled && after_required_read {
+                enabled.push("open");
+            }
+            if other_tools && after_required_read && write_path.is_some() {
+                enabled.push("write");
+            }
+            let body = request::build_with_tools(
+                &config.model,
+                messages,
+                config.budget.reserved_output,
+                &enabled,
+                grant.is_some() && !read_succeeded,
+                &transcript,
+            );
+            let available = config
+                .budget
+                .available_input()
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+            if serde_json::to_vec(&body)?.len() > available {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Agent tool context exceeds input budget",
+                )
+                .into());
+            }
+            match provider::complete(&config.endpoint, &body)? {
+                provider::ProviderReply::Text(text) => {
+                    if grant.is_some() && !read_succeeded {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "Model did not call the required read tool",
+                        )
+                        .into());
+                    }
+                    if action_failed {
+                        return Ok(format!("Action outcomes: {}", action_outcomes.join("; ")));
+                    }
+                    if action_outcomes.is_empty() {
+                        return Ok(text);
+                    }
+                    return Ok(format!(
+                        "Verified actions: {}\n\n{text}",
+                        action_outcomes.join("; ")
+                    ));
+                }
+                provider::ProviderReply::ToolCalls(calls) => {
+                    if rounds >= MAX_TOOL_ROUNDS
+                        || calls_used + calls.len() > MAX_TOOL_CALLS
+                        || calls.is_empty()
+                    {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "Agent tool-call limit exceeded",
+                        )
+                        .into());
+                    }
+                    let mut checked = Vec::new();
+                    let mut writes_in_round = 0;
+                    for call in &calls {
+                        if !call.has_valid_shape()
+                            || call.arguments().len() > MAX_ARGUMENT_BYTES
+                            || !seen_ids.insert(call.id().to_owned())
+                        {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "Malformed, oversized or duplicate tool call",
+                            )
+                            .into());
+                        }
+                        if !enabled.contains(&call.name()) {
+                            return Err(io::Error::new(
+                                io::ErrorKind::PermissionDenied,
+                                "Tool is not enabled for this request",
+                            )
+                            .into());
+                        }
+                        let item = match call.name() {
+                            "read" => CheckedCall::Read(
+                                grant
+                                    .as_ref()
+                                    .expect("read enabled")
+                                    .authorize(call.arguments())?,
+                            ),
+                            "inspect" => CheckedCall::Inspect(crate::tools::inspect::parse(
+                                call.arguments(),
+                            )?),
+                            "open" => {
+                                let (target, summary) =
+                                    crate::tools::open::validate(call.arguments())?;
+                                CheckedCall::Open(target, summary)
+                            }
+                            "write" => {
+                                if write_attempted || writes_in_round > 0 {
+                                    CheckedCall::WriteAlreadyDone
+                                } else {
+                                    let (target, summary) = crate::tools::write::prepare(
+                                        write_path.expect("write enabled"),
+                                        call.arguments(),
+                                    )?;
+                                    writes_in_round += 1;
+                                    CheckedCall::Write(target, summary)
+                                }
+                            }
+                            _ => unreachable!(),
+                        };
+                        checked.push(item);
+                    }
+                    let mut results = Vec::new();
+                    for (call, item) in calls.iter().zip(checked) {
+                        let result = match item {
+                            CheckedCall::Read(name) => {
+                                let (content, truncated) = crate::tools::read::read_prefix(
+                                    grant.as_mut().expect("read enabled"),
+                                    &name,
+                                    4096,
+                                )?;
+                                read_succeeded = true;
+                                serde_json::json!({"ok":true,"text":content,"truncated":truncated})
+                            }
+                            CheckedCall::Inspect(topic) => {
+                                serde_json::json!({"ok":true,"data":crate::tools::inspect::execute_topic(topic)?})
+                            }
+                            CheckedCall::Open(destination, summary) => {
+                                if confirm(&summary)? {
+                                    match crate::tools::open::execute(&destination) {
+                                        Ok(message) => {
+                                            serde_json::json!({"ok":true,"message":message})
+                                        }
+                                        Err(e) => {
+                                            serde_json::json!({"ok":false,"error":e.to_string()})
+                                        }
+                                    }
+                                } else {
+                                    serde_json::json!({"ok":false,"error":"User denied or approval expired"})
+                                }
+                            }
+                            CheckedCall::Write(proposal, summary) => {
+                                write_attempted = true;
+                                if confirm(&summary)? {
+                                    match crate::tools::write::execute(proposal) {
+                                        Ok(message) => {
+                                            serde_json::json!({"ok":true,"message":message})
+                                        }
+                                        Err(e) => {
+                                            serde_json::json!({"ok":false,"error":e.to_string()})
+                                        }
+                                    }
+                                } else {
+                                    serde_json::json!({"ok":false,"error":"User denied or approval expired"})
+                                }
+                            }
+                            CheckedCall::WriteAlreadyDone => {
+                                serde_json::json!({"ok":false,"error":"Only one write proposal is allowed per turn; no second write was executed"})
+                            }
+                        };
+                        let content = result.to_string();
+                        if matches!(call.name(), "open" | "write") {
+                            let ok = result["ok"] == true;
+                            action_failed |= !ok;
+                            let detail = if ok {
+                                &result["message"]
+                            } else {
+                                &result["error"]
+                            };
+                            action_outcomes.push(format!(
+                                "{}: {}",
+                                call.name(),
+                                detail.as_str().unwrap_or("Unknown outcome")
+                            ));
+                        }
+                        if content.len() > 8192 {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "Tool result exceeds 8192 bytes",
+                            )
+                            .into());
+                        }
+                        results.push(request::tool_result(call.id(), &content));
+                    }
+                    transcript.push(request::assistant_tool_calls(&calls));
+                    transcript.extend(results);
+                    calls_used += calls.len();
+                    rounds += 1;
+                }
+            }
+        }
+    })();
+    match run {
+        Ok(text) => Ok(text),
+        Err(error) if !action_outcomes.is_empty() => Ok(format!(
+            "Action outcomes: {}; agent continuation failed: {error}",
+            action_outcomes.join("; ")
+        )),
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(test)]
 fn run_read_agent(
     config: &AgentConfig,
-    messages: &[crate::context::agent_context::ChatMessage],
-    grant: &mut crate::tools::read::ReadGrant,
-) -> Result<String, Box<dyn Error + Send + Sync>> {
-    let mut turn_messages = Vec::<serde_json::Value>::new();
-    let mut completed_rounds = 0;
-    let mut read_succeeded = false;
-
-    loop {
-        let body = request::build(
-            &config.model,
-            messages,
-            config.budget.reserved_output,
-            !read_succeeded,
-            &turn_messages,
-        );
-
-        let available = config
-            .budget
-            .available_input()
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
-
-        if serde_json::to_vec(&body)?.len() > available {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "Agent tool context exceeds input budget",
-            )
-            .into());
-        }
-
-        let reply = provider::complete(&config.endpoint, &body).inspect_err(|_| {
-            tracing::warn!(read_succeeded, "file turn ended with provider error");
-        })?;
-        match reply {
-            provider::ProviderReply::Text(text) => {
-                if !read_succeeded {
-                    tracing::warn!("file turn ended without required read");
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "Model did not call the required read tool",
-                    )
-                    .into());
-                }
-                tracing::info!(read_succeeded, "file turn completed with final answer");
-                return Ok(text);
-            }
-
-            provider::ProviderReply::ToolCalls(calls) => {
-                tracing::info!(count = calls.len(), "file turn received tool call");
-                if completed_rounds >= MAX_TOOL_ROUNDS {
-                    tracing::warn!(read_succeeded, "file turn ended at tool limit");
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "Maximum file read rounds exceeded",
-                    )
-                    .into());
-                }
-
-                let results = execute_read_round(&calls, grant).inspect_err(|_| {
-                    tracing::warn!("file read execution failed");
-                })?;
-
-                turn_messages.extend(results);
-                completed_rounds += 1;
-                read_succeeded = true;
-                tracing::info!("file read execution succeeded");
-            }
-        }
-    }
+    messages: &[ChatMessage],
+    grant: &mut ReadGrant,
+) -> AgentResult<String> {
+    let mut held = Some(ReadGrant::from_user_selection(grant.path())?);
+    run_agent(
+        config,
+        "read",
+        messages,
+        &mut held,
+        None,
+        false,
+        &mut |_| Ok(false),
+    )
 }
 
-fn execute_read_round(
-    calls: &[provider::ToolCall],
-    grant: &mut crate::tools::read::ReadGrant,
-) -> io::Result<Vec<serde_json::Value>> {
-    // Only support one tool call per round for now.
-    if calls.len() != 1 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "Expected exactly one tool call",
-        ));
-    }
-
-    // Execute the authorized tool.
-    let result = dispatch_read(&calls[0], grant)?;
-
-    // Preserve the assistant's original tool request.
-    let assistant = request::assistant_tool_calls(calls);
-
-    // Return both messages in the correct order.
-    Ok(vec![assistant, result])
-}
-
-fn dispatch_read(
-    call: &provider::ToolCall,
-    grant: &mut crate::tools::read::ReadGrant,
-) -> io::Result<serde_json::Value> {
-    if !call.has_valid_shape() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "Malformed tool call",
-        ));
-    }
-
-    match call.name() {
-        "read" => {
-            let content = crate::tools::read::execute_read(grant, call.arguments(), 4096)?;
-
-            Ok(request::tool_result(call.id(), &content))
-        }
-
-        _ => Err(io::Error::new(io::ErrorKind::Unsupported, "Unknown tool")),
-    }
-}
-
-// Shared conversation state across daemon worker threads
 static TURN_LOCK: Mutex<()> = Mutex::new(());
 static CONVERSATION: OnceLock<Mutex<AgentContext>> = OnceLock::new();
 
@@ -391,7 +533,13 @@ mod tests {
 
                     assert_eq!(tool["role"], "tool");
                     assert_eq!(tool["tool_call_id"], "call_001");
-                    assert_eq!(tool["content"], "Dope Agent uses Rust.");
+                    assert_eq!(
+                        serde_json::from_str::<serde_json::Value>(
+                            tool["content"].as_str().unwrap()
+                        )
+                        .unwrap()["text"],
+                        "Dope Agent uses Rust."
+                    );
 
                     // The model now supplies its final answer.
                     serde_json::json!({
@@ -475,7 +623,13 @@ mod tests {
                     } else {
                         "river-owl-pepe69"
                     };
-                    assert_eq!(result["content"], format!("TEST_CODE={code}"));
+                    assert_eq!(
+                        serde_json::from_str::<serde_json::Value>(
+                            result["content"].as_str().unwrap()
+                        )
+                        .unwrap()["text"],
+                        format!("TEST_CODE={code}")
+                    );
                     if round == 3 {
                         assert!(!request.to_string().contains("river-owl-4826"));
                     }
@@ -613,54 +767,255 @@ mod tests {
     }
 
     #[test]
-    fn dispatches_authorized_read_tool() {
-        // Create a real temporary file.
-        let filename = format!("dope-agent-dispatch-{}.txt", std::process::id());
-
-        let path = std::env::temp_dir().join(&filename);
-
-        fs::write(&path, "Hello from the Rust tool!").unwrap();
-
-        // Simulate explicit user authorization.
-        let mut grant = crate::tools::read::ReadGrant::from_user_selection(&path).unwrap();
-
-        // Simulate a structured model tool call.
-        let call: provider::ToolCall = serde_json::from_value(serde_json::json!({
-            "id": "call_001",
-            "type": "function",
-            "function": {
-                "name": "read",
-                "arguments": serde_json::json!({
-                    "path": filename
-                }).to_string()
+    fn multi_round_inspection_keeps_matching_ids() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let config = test_config(&listener);
+        let server = thread::spawn(move || {
+            for round in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let body = mock_request(&mut stream);
+                let messages = body["messages"].as_array().unwrap();
+                if round > 0 {
+                    let result = &messages[messages.len() - 1];
+                    let expected = if round == 1 { "memory" } else { "disk" };
+                    let id = if round == 1 {
+                        "call_memory"
+                    } else {
+                        "call_disk"
+                    };
+                    assert_eq!(result["tool_call_id"], id);
+                    let content: serde_json::Value =
+                        serde_json::from_str(result["content"].as_str().unwrap()).unwrap();
+                    assert_eq!(content["data"]["topic"], expected);
+                }
+                let response = match round {
+                    0 => {
+                        serde_json::json!({"choices":[{"message":{"content":null,"tool_calls":[{"id":"call_memory","type":"function","function":{"name":"inspect","arguments":"{\"topic\":\"memory\"}"}}]}}]})
+                    }
+                    1 => {
+                        serde_json::json!({"choices":[{"message":{"content":null,"tool_calls":[{"id":"call_disk","type":"function","function":{"name":"inspect","arguments":"{\"topic\":\"disk\"}"}}]}}]})
+                    }
+                    _ => text_reply("Observed memory and disk"),
+                };
+                mock_response(&mut stream, "200 OK", &response.to_string());
             }
-        }))
+        });
+        let messages = AgentContext::new()
+            .build_prompt("Check memory and disk", &config.budget)
+            .unwrap();
+        let answer = run_agent(
+            &config,
+            "Check memory and disk",
+            &messages,
+            &mut None,
+            None,
+            true,
+            &mut |_| panic!("No approval expected"),
+        )
         .unwrap();
+        assert_eq!(answer, "Observed memory and disk");
+        server.join().unwrap();
+    }
 
-        // Dispatch one tool call.
-        let result = dispatch_read(&call, &mut grant).unwrap();
+    #[test]
+    fn denied_write_has_no_side_effect_and_reports_failure_to_model() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let config = test_config(&listener);
+        let path = std::env::temp_dir().join(format!("dope-denied-{}.txt", std::process::id()));
+        let server = thread::spawn(move || {
+            for round in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let body = mock_request(&mut stream);
+                let response = if round == 0 {
+                    tool_call("write", r#"{"content":"private note"}"#)
+                } else {
+                    let result = body["messages"].as_array().unwrap().last().unwrap();
+                    assert_eq!(result["tool_call_id"], "call_001");
+                    let content: serde_json::Value =
+                        serde_json::from_str(result["content"].as_str().unwrap()).unwrap();
+                    assert_eq!(content["ok"], false);
+                    text_reply("The note was not saved")
+                };
+                mock_response(&mut stream, "200 OK", &response.to_string());
+            }
+        });
+        let messages = AgentContext::new()
+            .build_prompt("Save a note", &config.budget)
+            .unwrap();
+        let mut approvals = 0;
+        let answer = run_agent(
+            &config,
+            "Save a note",
+            &messages,
+            &mut None,
+            Some(&path),
+            true,
+            &mut |summary| {
+                approvals += 1;
+                assert!(summary.contains("private note"));
+                Ok(false)
+            },
+        )
+        .unwrap();
+        assert_eq!(approvals, 1);
+        assert!(answer.contains("write: User denied or approval expired"));
+        assert!(!path.exists());
+        server.join().unwrap();
+    }
 
-        assert_eq!(result["role"], "tool");
-        assert_eq!(result["tool_call_id"], "call_001");
-        assert_eq!(result["content"], "Hello from the Rust tool!");
-
-        // Execute a complete tool round.
-        let messages = execute_read_round(std::slice::from_ref(&call), &mut grant).unwrap();
-
-        assert_eq!(messages.len(), 2);
-
-        assert_eq!(messages[0]["role"], "assistant");
-        assert_eq!(messages[0]["tool_calls"][0]["id"], "call_001");
-
-        assert_eq!(messages[1]["role"], "tool");
-        assert_eq!(messages[1]["tool_call_id"], "call_001");
-        assert_eq!(messages[1]["content"], "Hello from the Rust tool!");
-
-        // Empty batches must be rejected.
-        let error = execute_read_round(&[], &mut grant).unwrap_err();
-
-        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
-
+    #[test]
+    fn duplicate_write_proposals_execute_only_once() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let config = test_config(&listener);
+        let path = std::env::temp_dir().join(format!("dope-once-{}.txt", std::process::id()));
+        let server = thread::spawn(move || {
+            for round in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let body = mock_request(&mut stream);
+                let response = if round == 0 {
+                    serde_json::json!({"choices":[{"message":{"content":null,"tool_calls":[
+                        {"id":"write_1","type":"function","function":{"name":"write","arguments":"{\"content\":\"first\"}"}},
+                        {"id":"write_2","type":"function","function":{"name":"write","arguments":"{\"content\":\"second\"}"}}
+                    ]}}]})
+                } else {
+                    let messages = body["messages"].as_array().unwrap();
+                    let first: serde_json::Value = serde_json::from_str(
+                        messages[messages.len() - 2]["content"].as_str().unwrap(),
+                    )
+                    .unwrap();
+                    let second: serde_json::Value = serde_json::from_str(
+                        messages[messages.len() - 1]["content"].as_str().unwrap(),
+                    )
+                    .unwrap();
+                    assert_eq!(first["ok"], true);
+                    assert_eq!(second["ok"], false);
+                    assert_eq!(messages[messages.len() - 2]["tool_call_id"], "write_1");
+                    assert_eq!(messages[messages.len() - 1]["tool_call_id"], "write_2");
+                    text_reply("Only first was written")
+                };
+                mock_response(&mut stream, "200 OK", &response.to_string());
+            }
+        });
+        let messages = AgentContext::new()
+            .build_prompt("Write note", &config.budget)
+            .unwrap();
+        let mut approvals = 0;
+        let answer = run_agent(
+            &config,
+            "Write note",
+            &messages,
+            &mut None,
+            Some(&path),
+            true,
+            &mut |_| {
+                approvals += 1;
+                Ok(true)
+            },
+        )
+        .unwrap();
+        assert!(answer.contains("Wrote 5 bytes"));
+        assert!(answer.contains("no second write was executed"));
+        assert_eq!(approvals, 1);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "first");
         fs::remove_file(path).unwrap();
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn invalid_later_call_prevents_earlier_write() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let config = test_config(&listener);
+        let path = std::env::temp_dir().join(format!("dope-preflight-{}.txt", std::process::id()));
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = mock_request(&mut stream);
+            let body = serde_json::json!({"choices":[{"message":{"content":null,"tool_calls":[
+                {"id":"write_first","type":"function","function":{"name":"write","arguments":"{\"content\":\"never\"}"}},
+                {"id":"unknown_second","type":"function","function":{"name":"shell","arguments":"{}"}}
+            ]}}]});
+            mock_response(&mut stream, "200 OK", &body.to_string());
+        });
+        let messages = AgentContext::new()
+            .build_prompt("Write note", &config.budget)
+            .unwrap();
+        assert!(
+            run_agent(
+                &config,
+                "Write note",
+                &messages,
+                &mut None,
+                Some(&path),
+                true,
+                &mut |_| panic!("No approval expected")
+            )
+            .is_err()
+        );
+        assert!(!path.exists());
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn repeated_call_id_is_rejected() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let config = test_config(&listener);
+        let server = thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let _ = mock_request(&mut stream);
+                mock_response(
+                    &mut stream,
+                    "200 OK",
+                    &tool_call("inspect", r#"{"topic":"uptime"}"#).to_string(),
+                );
+            }
+        });
+        let messages = AgentContext::new()
+            .build_prompt("Check system uptime", &config.budget)
+            .unwrap();
+        let error = run_agent(
+            &config,
+            "Check system uptime",
+            &messages,
+            &mut None,
+            None,
+            true,
+            &mut |_| panic!("No approval expected"),
+        )
+        .err()
+        .unwrap();
+        assert!(error.to_string().contains("duplicate"));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn tool_round_limit_stops_fifth_call() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let config = test_config(&listener);
+        let server = thread::spawn(move || {
+            for round in 0..5 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let _ = mock_request(&mut stream);
+                let body = serde_json::json!({"choices":[{"message":{"content":null,"tool_calls":[{
+                    "id":format!("call_{round}"),"type":"function","function":{"name":"inspect","arguments":"{\"topic\":\"uptime\"}"}
+                }]}}]});
+                mock_response(&mut stream, "200 OK", &body.to_string());
+            }
+        });
+        let messages = AgentContext::new()
+            .build_prompt("Check system uptime", &config.budget)
+            .unwrap();
+        let error = run_agent(
+            &config,
+            "Check system uptime",
+            &messages,
+            &mut None,
+            None,
+            true,
+            &mut |_| panic!("No approval expected"),
+        )
+        .err()
+        .unwrap();
+        assert!(error.to_string().contains("limit"));
+        server.join().unwrap();
     }
 }
