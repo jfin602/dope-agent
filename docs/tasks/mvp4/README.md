@@ -1,6 +1,6 @@
 # MVP 4 — voice experience prompt stack
 
-Status: WAITING; documentation only, 2026-12-12. Baseline MVP 3 basic persistence is qualified; prior installed/native/live gaps remain. Read [product principles](../../PRINCIPLES.md), [voice contract](../../VOICE.md) and [configuration](../../CONFIG.md). These seven prompts group the 12 planned learner lessons for individually authorized Codex implementation. Run in order, one per invocation, review receipt before proceeding. Do not execute this stack merely because it exists. A blocked runtime gate must be resolved before dependent live qualification; mock-only work never counts as live acceptance.
+Status: P1 PASS for source and isolated live runtime probes; P2–P7 WAITING, 2026-12-12. Baseline MVP 3 basic persistence is qualified; prior installed/native/live gaps remain. Read [product principles](../../PRINCIPLES.md), [voice contract](../../VOICE.md), [configuration](../../CONFIG.md), and the [orchestration progress log](qualification/orchestration-progress.md). The owner explicitly authorized sequential execution and boundary commits for this run. A blocked gate stops progression; mock-only work never counts as live acceptance.
 
 | Prompt | Lessons | Gate |
 | --- | --- | --- |

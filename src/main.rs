@@ -9,6 +9,7 @@ mod logging;
 mod memory;
 mod protocol;
 mod tools;
+mod voice;
 
 use agent::Agent;
 use std::env;
@@ -39,6 +40,42 @@ fn main() -> ExitCode {
         Some("ping") => commands::ipc_action(Request::Ping),
 
         Some("uptime") => commands::ipc_action(Request::Uptime),
+
+        Some("voice") => {
+            let args: Vec<String> = env::args().skip(2).collect();
+            if !matches!(args.as_slice(), [action] if action == "status")
+                && !matches!(args.as_slice(), [action, _] if action == "probe")
+            {
+                eprintln!("Usage: dope-agent voice status | voice probe <mono-16k-pcm16.wav>");
+                return ExitCode::FAILURE;
+            }
+            match config::AgentPaths::new()
+                .map_err(std::io::Error::other)
+                .and_then(|paths| config::AgentConfig::load(&paths))
+            {
+                Ok(settings) => match args.as_slice() {
+                    [_] => {
+                        println!("{}", settings.voice.capability_report());
+                        ExitCode::SUCCESS
+                    }
+                    [_, path] => match voice::probe(&settings.voice, path) {
+                        Ok(report) => {
+                            println!("{report}");
+                            ExitCode::SUCCESS
+                        }
+                        Err(error) => {
+                            eprintln!("Voice probe failed: {error}");
+                            ExitCode::FAILURE
+                        }
+                    },
+                    _ => unreachable!(),
+                },
+                Err(error) => {
+                    eprintln!("Voice configuration error: {error}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
 
         Some("memory") => {
             let args: Vec<String> = env::args().skip(2).collect();

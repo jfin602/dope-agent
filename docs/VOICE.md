@@ -1,6 +1,6 @@
 # MVP 4 — local voice experience
 
-Status: approved direction for forward implementation, 2026-12-12; no voice code or qualification implied. Baseline: dope-agent main 562ff83332aff197eba29ded25f4e6bffdeb251a (MVP 3 basic gate qualified). [PRINCIPLES.md](PRINCIPLES.md) governs product tradeoffs.
+Status: P1 local runtime/configuration source implemented and isolated live fixture probe recorded in [P1 receipt](tasks/mvp4/qualification/P1-runtime-and-config.md); desktop capture, playback, streaming and cancellation remain future prompts. Baseline: dope-agent main 562ff83332aff197eba29ded25f4e6bffdeb251a (MVP 3 basic gate qualified). [PRINCIPLES.md](PRINCIPLES.md) governs product tradeoffs.
 
 ## Reuse the Dope speech stack
 
@@ -11,7 +11,7 @@ Evidence from Dope:
 - [P6 receipt](https://github.com/jfin602/dope/blob/main/docs/tasks/c15-voice-chat/qualification/P6-progression.md): classified answer-only phrase queue and scoped cancellation source-tested.
 - [P9 live resume](https://github.com/jfin602/dope/blob/main/docs/tasks/c15-voice-chat/qualification/P9-live-resume-2026-12-09.md): Balanced Voice Lab loaded Moonshine English Small Streaming and Pocket TTS locally; no actual mic or speech playback in this attempt. Focused suite 88/88 passed, but P9 NOT GREEN: one 26-second Gemma text answer followed by a seemingly occupied slot despite provider idle. Exact cause unproven; no warm/cold voice timing samples.
 
-P1 must inspect installed runtime launch/config/model manifests and actual API contracts (including Pocket synthesis response, supported voices and model identity), record versions and verify bounded disposable audio probes. A model with Streaming in its name is not an incremental API. No guessed endpoints, ports, weights, flags or successful live claims. If the installed runtime lacks a TTS route, a narrowly scoped local bridge using that same Pocket runtime may be proposed and implemented only within explicit scope; no silent substitution with Piper or cloud. If unavailable, record BLOCKED and the exact prerequisite; preserve text-only operation.
+P1 verified the installed Voice Lab 0.1.6 Moonshine runtime and Pocket TTS 4.0.1, the `balanced` profile, `POST /api/transcribe`, `POST /api/tts`, and `GET /api/generated.wav` on its local 8765 server. Its load response reported Moonshine English Small Streaming, `kyutai/pocket-tts` variant `english_18m_2026-10`, voices `alba` and `anna`, and no speed control. Server source selects Moonshine ONNX CPU and requires Pocket CPU; actual placement was not independently measured. A bounded prerecorded fixture returned final transcript JSON and Pocket returned mono 24 kHz PCM16 WAV. The server exposes native streaming partials only through its separate start/audio/stop flow; P1 adapter is final-only. Its generated WAV is a shared slot, not an exact-request response; clients must serialize synthesis and avoid concurrent use of that service until a request-scoped route exists. No microphone or speaker was used.
 
 ## Ownership and interaction
 

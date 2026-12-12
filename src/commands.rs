@@ -103,6 +103,8 @@ pub fn help() {
             "ask --file <path> <message>  Ask about a selected file\n",
             "memory list [before-id]  Show saved exchange previews\n",
             "memory delete <id>     Delete one saved exchange (confirmation required)\n",
+            "voice status            Show configured local speech capability\n",
+            "voice probe <wav>       Probe STT/TTS without microphone or playback\n",
             "ping     Check the agent connection\n",
             "uptime   Show agent uptime\n",
             "version  Show package version\n",

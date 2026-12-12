@@ -8,7 +8,7 @@ Build one local-first, general-purpose personal assistant for Linux Mint/Cinnamo
 
 **UI decision:** Slint is selected for the real desktop interface from the first lesson; do not build a disposable Zenity dialog first. The .slint layer renders the GUI, Rust handles window logic/IPC, and the existing daemon handles inference. See [Slint's Rust integration guide](https://docs.slint.dev/latest/docs/rust/slint/).
 
-**First functional vertical slice:** Slint popup → existing IPC → local LLM → visible response in the same window. The window controls and activation path are implemented; full live model and installed-desktop acceptance is still open. MVP 3 opt-in SQLite writes, bounded restart recall and user-controlled inspection/deletion are present; voice follows immediately in MVP 4 and topic routing in MVP 5. Controlled actions are now in the source.
+**First functional vertical slice:** Slint popup → existing IPC → local LLM → visible response in the same window. The window controls and activation path are implemented; full live model and installed-desktop acceptance is still open. MVP 3 opt-in SQLite writes, bounded restart recall and user-controlled inspection/deletion are present; MVP 4 P1 has local speech configuration and fixture probes, with desktop voice interaction still pending. Topic routing follows in MVP 5. Controlled actions are now in the source.
 
 | Status for the first slice | Requirements |
 | --- | --- |

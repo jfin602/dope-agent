@@ -490,6 +490,7 @@ mod tests {
 
     fn test_config(listener: &TcpListener) -> AgentConfig {
         AgentConfig {
+            voice: crate::voice::VoiceConfig::default(),
             model: "test-model".into(),
             endpoint: format!(
                 "http://{}/v1/chat/completions",
@@ -1106,6 +1107,7 @@ mod tests {
 
         // Point the real inference code at our mock server.
         let config = AgentConfig {
+            voice: crate::voice::VoiceConfig::default(),
             model: "test-model".into(),
             endpoint: format!("http://{address}/v1/chat/completions"),
             budget: ContextBudget::new(65536, 512, 512),
@@ -1291,6 +1293,7 @@ mod tests {
     #[test]
     fn ask_propagates_context_budget_error_before_request() {
         let config = AgentConfig {
+            voice: crate::voice::VoiceConfig::default(),
             model: "test-model".into(),
             endpoint: "http://127.0.0.1:1/v1/chat/completions".into(),
             budget: ContextBudget::new(1, 0, 0),

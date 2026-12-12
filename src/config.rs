@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 use crate::context::agent_context::AgentContext;
 use crate::context::context_budget::ContextBudget;
 use crate::memory::MemoryStore;
+use crate::voice::{VoiceConfig, VoiceSettings};
 
 pub(crate) struct AgentConfig {
     pub(crate) model: String,
@@ -17,6 +18,7 @@ pub(crate) struct AgentConfig {
     pub(crate) memory: Option<Arc<Mutex<MemoryStore>>>,
     pub(crate) memory_path: PathBuf,
     pub(crate) conversation: Arc<Mutex<AgentContext>>,
+    pub(crate) voice: VoiceConfig,
 }
 
 impl AgentConfig {
@@ -29,6 +31,7 @@ impl AgentConfig {
         let mut output_tokens = 512;
         let mut headroom_tokens = 512;
         let mut memory_enabled = false;
+        let mut voice = VoiceSettings::default();
 
         // A missing file uses defaults.
         // Other filesystem errors are propagated.
@@ -96,6 +99,28 @@ impl AgentConfig {
                     };
                 }
 
+                "DOPE_VOICE_ENABLED" => voice.enabled = parse_bool(key, value)?,
+                "DOPE_VOICE_MODE" => voice.mode = value.to_owned(),
+                "DOPE_STT_PROVIDER" => voice.stt_provider = Some(value.to_owned()),
+                "DOPE_STT_MODEL" => voice.stt_model = Some(value.to_owned()),
+                "DOPE_STT_DEVICE" => voice.stt_device = Some(value.to_owned()),
+                "DOPE_STT_ENDPOINT" => voice.stt_endpoint = Some(value.to_owned()),
+                "DOPE_TTS_PROVIDER" => voice.tts_provider = Some(value.to_owned()),
+                "DOPE_TTS_MODEL" => voice.tts_model = Some(value.to_owned()),
+                "DOPE_TTS_DEVICE" => voice.tts_device = Some(value.to_owned()),
+                "DOPE_TTS_ENDPOINT" => voice.tts_endpoint = Some(value.to_owned()),
+                "DOPE_TTS_VOICE" => voice.tts_voice = Some(value.to_owned()),
+                "DOPE_TTS_SPEED" => {
+                    voice.tts_speed = Some(value.parse().map_err(|_| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "DOPE_TTS_SPEED must be a number",
+                        )
+                    })?)
+                }
+                "DOPE_AUDIO_INPUT" => voice.audio_input = value.to_owned(),
+                "DOPE_AUDIO_OUTPUT" => voice.audio_output = value.to_owned(),
+
                 _ => {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
@@ -140,6 +165,7 @@ impl AgentConfig {
             memory: None,
             memory_path: paths.memory_db().to_path_buf(),
             conversation: Arc::new(Mutex::new(AgentContext::new())),
+            voice: VoiceConfig::try_from(voice)?,
         })
     }
 
@@ -169,6 +195,17 @@ fn parse_tokens(key: &str, value: &str) -> io::Result<usize> {
             format!("{key} must be a valid number"),
         )
     })
+}
+
+fn parse_bool(key: &str, value: &str) -> io::Result<bool> {
+    match value {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{key} must be true or false"),
+        )),
+    }
 }
 
 pub(crate) struct AgentPaths {
@@ -288,6 +325,49 @@ mod tests {
             assert!(!paths.memory_db().exists());
         }
         fs::write(&paths.config, "DOPE_MEMORY_ENABLED=yes\n").unwrap();
+        assert!(AgentConfig::load(&paths).is_err());
+    }
+
+    #[test]
+    fn voice_defaults_off_and_rejects_unsafe_or_incomplete_settings() {
+        let (_dir, paths) = isolated_paths();
+        assert!(
+            AgentConfig::load(&paths)
+                .unwrap()
+                .voice
+                .capability_report()
+                .contains("disabled")
+        );
+        fs::create_dir_all(&paths.root).unwrap();
+        fs::write(&paths.config, "DOPE_VOICE_ENABLED=true\n").unwrap();
+        assert!(AgentConfig::load(&paths).is_err());
+        let valid = concat!(
+            "DOPE_VOICE_ENABLED=true\n",
+            "DOPE_VOICE_MODE=push-to-talk\n",
+            "DOPE_STT_PROVIDER=voice-lab\n",
+            "DOPE_STT_MODEL=Moonshine English Small Streaming\n",
+            "DOPE_STT_DEVICE=cpu\n",
+            "DOPE_STT_ENDPOINT=http://127.0.0.1:8765/api/transcribe\n",
+            "DOPE_TTS_PROVIDER=voice-lab\n",
+            "DOPE_TTS_MODEL=english_18m_2026-10\n",
+            "DOPE_TTS_DEVICE=cpu\n",
+            "DOPE_TTS_ENDPOINT=http://127.0.0.1:8765/api/tts\n",
+            "DOPE_TTS_VOICE=alba\n",
+            "DOPE_TTS_SPEED=1.0\n",
+        );
+        fs::write(&paths.config, valid).unwrap();
+        assert!(
+            AgentConfig::load(&paths)
+                .unwrap()
+                .voice
+                .capability_report()
+                .contains("Loaded identities and devices are unverified")
+        );
+        fs::write(
+            &paths.config,
+            valid.replace("127.0.0.1:8765/api/tts", "example.com:8765/api/tts"),
+        )
+        .unwrap();
         assert!(AgentConfig::load(&paths).is_err());
     }
 

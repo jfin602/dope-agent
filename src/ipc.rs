@@ -588,6 +588,7 @@ mod tests {
 
     fn test_config() -> Arc<AgentConfig> {
         Arc::new(AgentConfig {
+            voice: crate::voice::VoiceConfig::default(),
             model: "test-model".into(),
             endpoint: "http://127.0.0.1:1234/v1/chat/completions".into(),
             budget: ContextBudget::new(8192, 512, 512),

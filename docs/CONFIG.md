@@ -58,11 +58,11 @@ Current resolution: built-in defaults are overridden by values in `config.env`; 
 
 Automated tests and isolated qualification use temporary agent homes; the installed service was not replaced. See [ARCHITECTURE.md](ARCHITECTURE.md), [MEMORY.md](MEMORY.md), [ROADMAP.md](ROADMAP.md), [COURSE.md](COURSE.md), [../AGENTS.md](../AGENTS.md), and [../README.md](../README.md).
 
-## MVP 4 voice configuration — planned, not yet supported
+## MVP 4 voice configuration — P1 source support
 
-Extend the existing KEY=VALUE parser (no shell interpolation or executable config). Independently select speech recognition and synthesis provider, model, endpoint and device, plus capture/playback device and push-to-talk behavior. Read-only startup configuration remains in the same agent home. The desktop client and daemon must use a consistent validated snapshot; speech failure must not disable text Ask.
+P1 extends the existing KEY=VALUE parser (no shell interpolation or executable config) with independent recognition and synthesis provider, model, endpoint and expected device settings, plus future capture/playback device names and push-to-talk mode. Read-only startup configuration remains in the same agent home. The daemon loads one validated snapshot; the desktop voice client will need to use the same settings when P2 connects it. Speech failure does not disable text Ask.
 
-Illustrative proposed keys (actual model IDs and endpoint values must come from the installed runtime in P1; blank values are placeholders, not deployable defaults):
+The [example config](../config.env.example) uses the route and model IDs verified from the installed Voice Lab source and a live isolated Balanced load. Copy only the settings needed into the private `config.env`. Voice defaults off; set `DOPE_VOICE_ENABLED=true` only when the speech service has been deliberately started and loaded. The P1 CLI supports `voice status` and a bounded fixture-only `voice probe <mono-16k-pcm16.wav>`; it does not open the microphone or play audio. P2–P7 desktop interaction is still pending.
 
 ~~~dotenv
 DOPE_VOICE_ENABLED=false
@@ -70,17 +70,18 @@ DOPE_VOICE_MODE=push-to-talk
 DOPE_STT_PROVIDER=voice-lab
 DOPE_STT_MODEL=Moonshine English Small Streaming
 DOPE_STT_DEVICE=cpu
-DOPE_STT_ENDPOINT=
-DOPE_TTS_PROVIDER=pocket-tts
-DOPE_TTS_MODEL=
+DOPE_STT_ENDPOINT=http://127.0.0.1:8765/api/transcribe
+DOPE_TTS_PROVIDER=voice-lab
+DOPE_TTS_MODEL=english_18m_2026-10
 DOPE_TTS_DEVICE=cpu
-DOPE_TTS_ENDPOINT=
-DOPE_TTS_VOICE=
+DOPE_TTS_ENDPOINT=http://127.0.0.1:8765/api/tts
+DOPE_TTS_VOICE=alba
 DOPE_TTS_SPEED=1.0
 DOPE_AUDIO_INPUT=default
 DOPE_AUDIO_OUTPUT=default
 ~~~
 
+<<<<<<< HEAD
 Voice is the product's primary interface but microphone activation is explicit; existing installations must retain text-only behavior when voice is unconfigured or disabled. Once explicitly configured and enabled, voice is the preferred interaction mode. Settings are requests, not proof of loaded model/device: expose actual verified identity and mismatch/unavailable states. No hardcoded ports, speculative IDs, automatic downloads, implicit remote fallback, or silent provider switches. Require exact approved loopback HTTP routes, explicit port, no credentials/query/fragment/redirect, bounded timeouts and payloads. Validate optional voice/speed only when the runtime supports them; do not silently ignore unsupported non-default values. Prefer CPU STT/TTS to preserve GPU resources, but measure on target hardware. Keep memory opt-in unchanged. [VOICE.md](VOICE.md) and [P1](tasks/mvp4/01-runtime-and-config.md) define the verification gate.
 
 ## Future companion settings (MVP 7–8; proposals only)
@@ -101,3 +102,8 @@ DOPE_COMPANION_CLICK_THROUGH=false
 ```
 
 Companion summon, voice capture and full settings window remain separate user controls. Slint popup Pin and Sticky remain independent; qualify native overlay behavior and hotkey key-up/conflicts before locking config. Validate settings and pack IDs/paths before persistence; live reload versus restart is undecided. A manifest never supplies model credentials, prompts, script execution, network destinations, action grants or memory permissions. [COMPANIONS.md](COMPANIONS.md) details the planned security and authoring model.
+=======
+The installed Voice Lab server is the HTTP provider for both STT and Pocket synthesis, so `DOPE_TTS_PROVIDER=voice-lab` is required by the P1 parser; `pocket-tts` identifies the model within that server, not a separate HTTP provider. The routes above were observed at port 8765 in an isolated process; change both URLs if the service is explicitly configured at another port. `DOPE_STT_DEVICE=cpu` and `DOPE_TTS_DEVICE=cpu` express the required runtime identity but do not instruct a remote service to move a loaded model. The verified server startup forces CPU and checks Pocket placement; `voice status` reports configuration, not live loaded identity. Only `alba` and `anna` and speed `1.0` are supported for Pocket. Input/output device names are saved for later capture/playback work, not used by P1.
+
+Existing installations retain text-only behavior while voice is disabled or unconfigured. The parser accepts only exact loopback HTTP routes with explicit ports and rejects credentials, query, fragment, unsupported provider/model/device/voice/speed, and incomplete enabled settings. The HTTP client rejects redirects. Requests and responses have byte and time limits. There is no cloud fallback, model download or automatic service start. Voice Lab's existing `/api/tts` writes one shared generated WAV slot, so synthesis must be serialized and the service should be dedicated to this client until a request-scoped response exists. Keep memory opt-in unchanged. [VOICE.md](VOICE.md) and [P1](tasks/mvp4/01-runtime-and-config.md) define the gate.
+>>>>>>> 73555c2 (feat(voice): configure and integrate local speech runtimes)
