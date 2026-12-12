@@ -6,22 +6,23 @@ This document separates observed source behavior, the immediate desktop MVP, and
 
 | File | Responsibility today |
 | --- | --- |
-| `src/main.rs`, `src/commands.rs` | CLI dispatch and output for `run`, `ask`, `ask --file`, `ping`, `uptime`, `help`, `version` |
+| `src/main.rs`, `src/commands.rs` | CLI dispatch and output for `run`, `ask`, selected read/write paths, `ping`, `uptime`, `help`, `version` |
 | `src/agent.rs` | Daemon loop, startup configuration, IPC polling and signal shutdown |
-| `src/ipc.rs`, `src/protocol.rs` | JSON-over-Unix-socket request/response, bounded framing, one daemon lock, up to eight workers |
+| `src/ipc.rs`, `src/protocol.rs` | JSON-over-Unix-socket request/response and approval exchange, same-UID peer check, mode-0600 socket, bounded framing, one daemon lock, up to eight workers |
 | `src/context/agent_context.rs`, `src/context/context_budget.rs` | Five recent successful exchanges in memory; estimated prompt budget; complete latest request |
-| `src/inference/mod.rs`, `src/inference/request.rs`, `src/inference/provider.rs` | Turn ordering, chat-completion JSON, blocking local HTTP, text/tool-call parsing and bounded selected-file read loop |
-| `src/tools/read.rs` | Exact selected-file grant, bounded UTF-8 read and model-argument validation |
+| `src/inference/mod.rs`, `src/inference/request.rs`, `src/inference/provider.rs` | Turn ordering, budgeted chat-completion JSON, blocking local HTTP, structured tool parsing, typed preflight and bounded sequential loop |
+| `src/tools/read.rs` | Exact selected-file grant, bounded UTF-8 prefix read and model-argument validation |
+| `src/tools/inspect.rs`, `src/tools/open.rs`, `src/tools/write.rs` | Read-only Linux facts, validated launch targets and scoped text writes |
 | `src/config.rs` | Agent-home path derivation; optional `config.env` reading; defaults, validation and startup configuration |
 | `src/logging.rs`, `Makefile` | Logging, build/verify, and locally installed user-service control targets |
-| `src/desktop/mod.rs`, `ui/assistant.slint` | Single in-flight desktop Ask, explicit idle/processing/success/error display, Pin and close-to-hide |
+| `src/desktop/mod.rs`, `ui/assistant.slint` | Single in-flight desktop Ask, per-turn path fields, exact-action approval/denial, explicit request states, Pin and close-to-hide |
 | `src/desktop/activation.rs`, `src/desktop/x11_position.rs`, `src/desktop/x11_sticky.rs` | Single-instance activation, X11 corner placement, native-handle Sticky and focus requests |
 
-`src/ipc.rs::request` already sends `Request::Ask` and receives a typed `Response`; `src/commands.rs` prints model text or an error. The daemon's working history survives separate CLI calls and client exit but is lost on daemon restart. It retains only five successful exchanges. Prompt selection adds the system message and complete latest user message, then newest consecutive pairs that fit a conservative estimate. That estimate is not a provider tokenizer guarantee.
+`src/ipc.rs::request_with_approval` sends typed requests, exchanges approval decisions on the same stream and receives a final `Response`; `src/commands.rs` prints model text or an error. The daemon's working history survives separate CLI calls and client exit but is lost on daemon restart. It retains only five successful exchanges. Tool-backed final answers are omitted from later tool-enabled prompts to avoid stale observations. Prompt selection adds the system message and complete latest user message, then newest consecutive pairs that fit a conservative estimate. That estimate is not a provider tokenizer guarantee.
 
 Configuration is loaded once at daemon startup. The `~/.config/dope-agent/config.env` loader is implemented and a missing file uses defaults; file creation and permission hardening are not. `AgentPaths` reserves a future database path but no database exists in the program. Socket and lock remain under `$XDG_RUNTIME_DIR`. The source does not track a systemd unit.
 
-The IPC frame cap is 4096 bytes in both directions. Model HTTP timeout is 120 seconds and Ask client read timeout is 150 seconds. A separate turn lock serializes Ask calls; the conversation mutex is released during HTTP. An oversized reply can fail IPC delivery after the exchange was appended to working history. These are observed limits, not a reason to redesign the daemon for MVP 1.
+The IPC frame cap is 4096 bytes in both directions. Model HTTP timeout is 120 seconds and each Ask client read timeout is 180 seconds; an approval wait is capped at 60 seconds. A separate turn lock serializes Ask calls; the conversation mutex is released during HTTP. An oversized reply can fail IPC delivery after the exchange was appended to working history. These are observed limits, not a reason to redesign the daemon for MVP 1.
 
 ## Immediate desktop MVP architecture — Slint selected
 
@@ -34,14 +35,14 @@ Slint UI (ui/assistant.slint) ---- X11 adapters (position + Sticky)
  input / reply / error                       | placement / WM state / focus
  frameless / drag / Pin / Sticky
         |
-existing ipc::request(Request::Ask)
+ipc::request_with_approval(Request::Ask or selected paths)
         |
 existing daemon ---- bounded context ---- local model provider
 ```
 
 Slint owns rendering and the event loop; Rust owns callbacks, client lifecycle, IPC and narrow native window behavior. The desktop client, Slint markup and build integration are implemented. The existing CLI and daemon stay intact.
 
-The GUI hosts input and model responses in the same window; no mandatory chat selector. Hiding it does not reset daemon memory or cancel an in-flight request. A worker calls blocking `ipc::request`; the UI accepts its result only for the current request ID. Processing prevents another submission and errors return the input to a usable state.
+The GUI hosts input and model responses in the same window; no mandatory chat selector. Hiding it does not reset daemon memory or cancel an in-flight request. A worker calls blocking `ipc::request_with_approval`; the UI accepts its result only for the current request ID. Processing prevents another submission and errors return the input to a usable state.
 
 ### Window behavior contract — Mint/Cinnamon/X11
 
@@ -56,7 +57,7 @@ The GUI hosts input and model responses in the same window; no mandatory chat se
 
 Pin and Sticky are **independent** and both off by default. Never claim all-workspaces Sticky is a portable Slint property or promise programmatic positioning under Wayland. Verify on Cinnamon/X11 and isolate platform code from inference.
 
-Positioning uses `x11rb` because Slint 1.19 exposes physical window size and placement but not monitor geometry or Cinnamon's usable area. The pointer monitor is preferred, then the primary monitor. The current desktop's `_NET_WORKAREA` is intersected with that monitor; if absent, the full monitor is used. EWMH work areas span the whole desktop, so panel reservations on one monitor may also inset another. If geometry is unavailable or the window cannot fit, the error is logged and Cinnamon chooses placement. Sticky uses Slint's native X11 handle, requests `_NET_WM_STATE_STICKY` and `_NET_WM_DESKTOP`, and confirms the effective sticky state. Cinnamon kept `_NET_WM_DESKTOP` at the current workspace while the window was visibly present on another workspace, so that property alone is not the success check. The test source build was checked on one 1920×1200 X11 monitor at (0, 860), including header drag, Pin/Sticky independence and hide/reopen state restoration. Live model response and multi-monitor behavior remain unverified.
+Positioning uses `x11rb` because Slint 1.19 exposes physical window size and placement but not monitor geometry or Cinnamon's usable area. The pointer monitor is preferred, then the primary monitor. The current desktop's `_NET_WORKAREA` is intersected with that monitor; if absent, the full monitor is used. EWMH work areas span the whole desktop, so panel reservations on one monitor may also inset another. If geometry is unavailable or the window cannot fit, the error is logged and Cinnamon chooses placement. Sticky uses Slint's native X11 handle, requests `_NET_WM_STATE_STICKY` and `_NET_WM_DESKTOP`, and confirms the effective sticky state. Cinnamon kept `_NET_WM_DESKTOP` at the current workspace while the window was visibly present on another workspace, so that property alone is not the success check. An earlier source build was checked on one 1920×1200 X11 monitor at (0, 860), including header drag, Pin/Sticky independence and hide/reopen state restoration. This MVP 2 source build opened at (0, 780) with a 460×420 window; path entry and exact write approval/denial were exercised. Multi-monitor behavior and the installed build remain unverified.
 
 Docs: [Slint Window](https://docs.slint.dev/latest/docs/slint/reference/window/window/), [WindowMoveArea](https://docs.slint.dev/latest/docs/slint/reference/window/windowmovearea/), [Rust positioning](https://docs.slint.dev/latest/docs/rust/slint/struct.Window), [Slint Rust integration](https://docs.slint.dev/latest/docs/rust/slint/).
 
@@ -64,29 +65,28 @@ A reachable daemon and local model are required for live Ask. Keep existing CLI 
 
 ## Subsequent MVP boundaries
 
-**MVP 2 — Rust-native Pi-style agent loop (partially implemented):** the CLI's `AskWithFile` path supports one authorized `read`, a matched transient tool result and a final model answer. Plain `Request::Ask` still has no tools. `inspect`, `open` and `write` remain planned. Model-facing tools, internal Rust helpers and IPC messages remain distinct interfaces.
+**MVP 2 — Rust-native Pi-style agent loop (implemented in source):** `Request::Ask` can use relevant read-only `inspect` and proposed `open`; a selected file enables `read`; a selected text destination enables `write`. A file turn requires a successful read before other tools or final text. The selected-path request can combine read and write. Model-facing tools, Rust handlers and IPC remain distinct.
 
 ```text
-Slint / CLI  -- Request::Ask -->  daemon
-                                     |
-                             budgeted model request
-                                     |
-                        final text OR tool_calls (IDs)
-                                     |
-                         Rust validates name/args/grant
-                                     |
-                        sequential permitted tool call
-                                     |
-                        bounded role=tool result + ID
-                                     |
-                              model continues
+Slint / CLI -- typed Ask and optional selected paths --> daemon
+                                                       |
+                                               budgeted model request
+                                                       |
+                                          final text OR tool_calls (IDs)
+                                                       |
+                                           preflight all names/args/grants
+                                                       |
+                                       sequential tool calls, approvals for
+                                          each actual launch or write
+                                                       |
+                                       bounded matched role=tool results
+                                                       |
+                                                model continues
 ```
 
-**Wire contract:** OpenAI-compatible `tools` schema, assistant `tool_calls` array (call ID, name and raw argument JSON), and matching `role: "tool"` result messages. No instruction parsing from ordinary assistant prose. The current file path keeps one matched call/result pair in temporary per-turn context, checks the request budget and stores only the user request and final answer in five-exchange history. Earlier file exchanges are omitted from later file requests. Unsupported tools, malformed requests or authorization failures fail closed and are explicit.
+**Wire contract:** OpenAI-compatible function schemas, assistant `tool_calls` with stable unique IDs, and matched `role: "tool"` results. At most four rounds/eight calls; provider replies, arguments, tool output and context are bounded. File reads return a UTF-8 prefix plus `truncated`; earlier tool-backed answers are omitted from later tool-enabled turns. Tool calls and results are transient; only successful user/final-answer pairs enter five-exchange working history. A separate turn lock orders requests while the history mutex is released during HTTP, file I/O and confirmation waits.
 
-**Source evolution:** `provider.rs` now decodes text or structured calls; `request.rs` advertises `read` only for file requests; `inference/mod.rs` runs the bounded loop and requires a successful read before accepting final text. `inspect`, approved `open` and `write` follow later. A turn lock orders requests while the history mutex is released during HTTP and file I/O. No speculative async coordinator.
-
-**Policy:** read grants must come from explicit user selection or narrowly scoped authorization, not a model-proposed path; tool/file text is untrusted. `open`/`write` require scoped user confirmation with expiration/replay protection; model output never approves an action. Unrestricted shell is not part of the default tool set. The concrete contracts are in [TOOLS.md](TOOLS.md).
+**Approvals:** `src/ipc.rs` exchanges a random one-use approval ID and exact action summary over the same authenticated Unix stream. The daemon checks the peer UID, restricts the socket to 0600 and waits at most 60 seconds. Denial, disconnect, expiry or ID mismatch performs no launch/write. The Slint event loop remains responsive while its worker awaits the user; the CLI asks explicitly. `open` accepts HTTP(S) URLs or validated installed `.desktop` IDs and invokes fixed launchers without a shell. `write` accepts up to 2048 bytes at a selected `.txt`/`.md` path and checks the pre-approval file identity before atomic same-directory replacement. A same-user concurrent swap between check and rename remains a narrow race. See [TOOLS.md](TOOLS.md) for exact limits and acceptance evidence.
 
 **MVP 3 persistence:** add SQLite at `~/.config/dope-agent/memory.db`, atomically save successful exchanges, load recent authorized history on startup, and expose inspect/delete controls. Keep bounded model context distinct from stored records. See [MEMORY.md](MEMORY.md) and [CONFIG.md](CONFIG.md).
 

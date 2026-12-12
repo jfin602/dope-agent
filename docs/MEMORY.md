@@ -46,11 +46,11 @@ Use IDs and timestamps for deterministic ordering, foreign keys/transactions for
 
 A → B → A example: coding discussion A is suspended when the user asks unrelated B; B gets its own context; “back to that compile error” retrieves A's recent relevant turns and summary. A topic switch does not destroy data, and returning from overlay dismissal alone is not a topic switch.
 
-## MVP 2 transient tool context (implemented for one selected-file read)
+## MVP 2 transient tool context (implemented for four tools)
 
-An `AskWithFile` turn contains an assistant `tool_calls` message and a matching `role: "tool"` result with the same call ID. Those messages stay in a temporary, budgeted **current-turn** transcript. Working `AgentContext` retains only complete user/assistant pairs. Earlier file exchanges are excluded from later file requests, while normal chat history remains available. The file result itself is not stored in working history.
+A tool-using turn contains an assistant `tool_calls` message and a matching `role: "tool"` result for every call ID. Those messages stay in a temporary, budgeted **current-turn** transcript. Working `AgentContext` retains only complete user/assistant pairs. Earlier tool-backed exchanges are excluded from later tool-enabled requests, while normal chat history remains available. Raw tool results are not stored in working history. A selected-file result is re-read for each new request and marked if truncated.
 
-Advertised schemas, call JSON, result messages, formatting overhead and reserved output all consume context. Bound tool rounds, total calls and result size. If a necessary call/result pair cannot fit, report a clear error rather than silently dropping protocol messages; explicit partial file reads must identify truncation/range. Tool outputs and file contents are untrusted data and not authority for new tool calls. Tool grants/approvals are Rust state, not part of LLM history.
+Advertised schemas, call JSON, result messages, formatting overhead and reserved output all consume context. Bound tool rounds, total calls and result size. If a necessary call/result pair cannot fit, report a clear error rather than silently dropping protocol messages; explicit partial file reads must identify truncation. Tool outputs and file contents are untrusted data and not authority for new tool calls. Tool grants/approvals are Rust state, not part of LLM history.
 
 Do not persist raw tool results, private files, sensitive arguments or approvals in future SQLite just because they were involved in an inference turn. Decide permitted audit metadata and retention separately. See [TOOLS.md](TOOLS.md).
 

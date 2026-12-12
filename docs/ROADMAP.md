@@ -4,11 +4,11 @@
 
 Build one local-first assistant for Linux Mint/X11. A configurable global shortcut summons a small popup; the user types a request, sees a local model response, and can dismiss and reopen the popup without resetting the daemon's working conversation. The daemon owns conversation state. Clients are replaceable; there is no mandatory chat or session selector.
 
-**Implemented in source:** the `run`, `ask`, `ask --file`, `ping`, `uptime`, `help`, `version`, and `desktop` commands; one daemon with JSON-over-Unix-socket IPC; blocking requests to a configured local chat-completion endpoint; a five-exchange in-memory history; and bounded prompt selection that preserves the latest request. The file command requires a successful authorized `read` before accepting a model answer. `config.env` loading and path derivation exist, but config-file creation, permission hardening, and a tracked service unit do not. The user has an installed desktop executable and Cinnamon shortcut; this pass has not installed its new source build. See [ARCHITECTURE.md](ARCHITECTURE.md).
+**Implemented in source:** the `run`, `ask`, `ask --file`, `ping`, `uptime`, `help`, `version`, and `desktop` commands; one daemon with JSON-over-Unix-socket IPC; blocking requests to a configured local chat-completion endpoint; a five-exchange in-memory history; and bounded prompt selection that preserves the latest request. A selected-file command requires a successful authorized `read` before accepting a model answer; `inspect`, `open` and `write` are also implemented in source. `config.env` loading and path derivation exist, but config-file creation and a tracked service unit do not; the IPC socket is now mode 0600 and checks the same-user peer. The user has an installed desktop executable and Cinnamon shortcut; this pass has not installed its new source build. See [ARCHITECTURE.md](ARCHITECTURE.md).
 
 **UI decision:** Slint is selected for the real desktop interface from the first lesson; do not build a disposable Zenity dialog first. The .slint layer renders the GUI, Rust handles window logic/IPC, and the existing daemon handles inference. See [Slint's Rust integration guide](https://docs.slint.dev/latest/docs/rust/slint/).
 
-**First functional vertical slice:** Slint popup → existing IPC → local LLM → visible response in the same window. The window controls and activation path are implemented; full live model and installed-desktop acceptance is still open. Persistent memory, actions, voice and topic routing follow later milestones.
+**First functional vertical slice:** Slint popup → existing IPC → local LLM → visible response in the same window. The window controls and activation path are implemented; full live model and installed-desktop acceptance is still open. Persistent memory, voice and topic routing follow later milestones; controlled actions are now in the source.
 
 | Status for the first slice | Requirements |
 | --- | --- |
@@ -16,7 +16,7 @@ Build one local-first assistant for Linux Mint/X11. A configurable global shortc
 | Verified by automated checks | Formatting, all-target compile, strict Clippy, and 31 tests passed in the MVP 1 completion pass; the mock provider test now passes |
 | Verified on Cinnamon/X11 in this source build | Corner placement, header drag, independent Pin/Sticky X11 states, visible Sticky window on Workspace 2, normal workspace behavior after disabling Sticky, and hide/reopen of the same desktop process with Pin/Sticky restored |
 | Still awaiting acceptance | A live local-model response in this desktop build, slow-request and failure interactions, installed-binary requalification, and the user's actual Cinnamon shortcut with this build |
-| Deferred from MVP 1 | SQLite, action execution, voice, topic routing, summaries, embeddings, environment observation and speculative GUI frameworks |
+| Deferred from MVP 1 | SQLite, voice, topic routing, summaries, embeddings, environment observation and speculative GUI frameworks |
 
 ## MVP milestones
 
@@ -38,23 +38,20 @@ Voice, speech synthesis, topic routing, summaries, semantic facts, embeddings, p
 - **IPC:** reuse `src/ipc.rs::request`, `Request::Ask` and `Response`. The daemon alone owns conversation context; hiding or closing the popup must not clear it. No protocol redesign for the first desktop slice.
 - **Activation:** an existing Cinnamon custom shortcut runs `dope-agent desktop`; a second invocation toggles the existing process through its activation socket. Installing a new executable does not replace that running desktop process.
 - **Responsiveness:** block-free Slint UI event loop. Run the existing synchronous IPC Ask on a worker thread, then deliver the result through a UI-safe mechanism; surface busy/connection/provider/oversize errors. Ask can wait up to 150 seconds.
-- **Build order:** MVP 1 source features are present. Finish the remaining live and installed-desktop acceptance separately. Start manual MVP 2.1 with **structured provider tool-call parsing**, not a standalone CPU/system-information action. MVP 1 acceptance does not block MVP 2 learning.
+- **Build order:** MVP 1 source features are present. Finish the remaining live and installed-desktop acceptance separately. MVP 2 source work was explicitly authorized as a complete Codex task; the next hands-on learner checkpoint is **MVP 3.1 — Persistent SQLite Memory**. MVP 1 acceptance does not block MVP 2 learning.
 
 Reference docs: [Window properties](https://docs.slint.dev/latest/docs/slint/reference/window/window/), [WindowMoveArea](https://docs.slint.dev/latest/docs/slint/reference/window/windowmovearea/), [Rust window positioning](https://docs.slint.dev/latest/docs/rust/slint/struct.Window).
 
 The CLI-to-provider path exists. Existing IPC frames are capped at 4096 bytes; a separate turn lock orders requests while the conversation mutex is released during HTTP.
 
-## MVP 2 — small Rust-native tool loop (initial `read` slice implemented)
+## MVP 2 — small Rust-native tool loop (implemented in source)
 
-- **Model-facing tools:** `read` is implemented for an explicitly selected file; `inspect`, `open` and `write` remain planned. Expose only relevant enabled tool schemas and keep their parameters concise.
-- **Protocol:** OpenAI-compatible `tools` definitions, assistant `tool_calls` with IDs and JSON argument strings, and matching `role: "tool"` responses. Never scrape command syntax from free-form assistant text.
-- **Cycle:** within an Ask, build budgeted context, request a model response, validate calls and grants, run permitted operations sequentially, append compact matched results *to the current turn*, and repeat until a final text response or explicit limit/error. Keep historical working context as bounded user/final-answer pairs.
-- **Limits:** the current file workflow permits one read call and caps file output at 4096 bytes. It checks the request budget before each provider round and fails if a required call/result pair cannot fit. Broader multi-tool limits remain planned.
-- **Permissions:** a model-proposed file path does not grant read permission. First `read` requires an explicit file selection/grant. `open` and `write` require explicit, scoped user confirmation; approval cannot come from the model itself. No arbitrary shell tool.
-- **Course order:** 2.1 parse structured provider responses; 2.2 real authorized `read`; 2.3 bounded read-enabled loop; 2.4 `inspect`; 2.5 `open` and `write` with approval; 2.6 multi-tool qualification.
-- **Ownership:** keep `Request::Ask`, Slint, daemon and config intact. The current turn lock releases the history mutex during HTTP; future approval waits should preserve that separation without an async framework.
-
-See [TOOLS.md](TOOLS.md) for the canonical model/tool contract and [COURSE.md](COURSE.md) for hands-on lessons.
+- **Model-facing tools:** `read` returns a bounded UTF-8 prefix of a selected regular file; `inspect` reports OS, memory, CPU load, root disk, uptime and visible process count; `open` proposes validated websites or installed applications; `write` proposes text at one selected `.txt`/`.md` path. Slint path fields and CLI options supply per-turn selections.
+- **Protocol:** OpenAI-compatible structured calls with unique IDs, typed argument preflight for a complete batch, sequential dispatch, matched bounded results and another model call until final text. Ordinary text-only chat remains available.
+- **Limits:** four tool rounds, eight calls, 64 KiB provider reply, 8192-byte argument string/result, 4096-byte read prefix, 2048-byte write content and a conservative full-request budget check. Complete call/result pairs stay transient; previous tool-backed answers are omitted from later tool-enabled turns.
+- **Permissions:** selected paths come from an authenticated same-user IPC client, never from model text. `open` and `write` require precise one-use approval with a 60-second expiry. No arbitrary shell tool.
+- **Evidence:** all-target source checks and 59 tests passed. An isolated live LM Studio run completed selected README read and system inspection, denied a write without a file, and approved a temporary note whose bytes were verified. Approved launch and post-fix repeated graphical turns remain unqualified; source-build Slint path entry and write approval/denial were exercised on Cinnamon/X11; the installed daemon has not been replaced. See [TOOLS.md](TOOLS.md).
+- **Next course phase:** MVP 3.1 teaches SQLite at the locked agent-home path. No MVP 3 implementation is part of this milestone.
 
 ## Locked local filesystem decision
 

@@ -2,19 +2,21 @@
 
 A local-first, general-purpose Linux computer assistant written in Rust, and a hands-on course in building it yourself.
 
-The first target is a Linux Mint/Cinnamon/X11 desktop assistant built with **Slint + Rust**. It has a frameless popup, text requests and replies, a drag header, bottom-left placement, independent Pin and Sticky controls, and a single-instance activation socket for a Cinnamon shortcut. An initial Rust-native file-read loop is present; restart-safe memory follows in a later MVP. Voice and advanced context management are deferred. There is no mandatory chat selection.
+The first target is a Linux Mint/Cinnamon/X11 desktop assistant built with **Slint + Rust**. It has a frameless popup, text requests and replies, a drag header, bottom-left placement, independent Pin and Sticky controls, and a single-instance activation socket for a Cinnamon shortcut. A bounded Rust-native tool loop supports read, inspect, open and write; restart-safe memory follows in MVP 3. Voice and advanced context management are deferred. There is no mandatory chat selection.
 
 ## Current state
 
-The source has a CLI, long-running daemon, JSON-over-Unix-socket IPC, bounded worker threads, structured logging, blocking local chat-completion requests, and a Slint desktop client. The desktop has Ask/reply/error states, a drag header, Pin, X11 Sticky, one-time bottom-left placement, and close-to-hide with single-instance activation. The CLI also supports `ask --file <path> <message>` with one authorized, bounded read and a required tool result before a final answer. The user's installed executable, Cinnamon shortcut, and crash recovery were confirmed before this pass; this source build has not replaced that installation. The five most recent successful exchanges remain in daemon memory, and restarting the daemon loses them. Persistent recall, topic routing, voice, other model tools and native actions are not implemented. Source tests pass; live model acceptance and a complete installed-desktop run remain separate checks.
+The source has a CLI, long-running daemon, JSON-over-Unix-socket IPC, bounded worker threads, structured logging, blocking local chat completions, and a Slint desktop client. The desktop has Ask/reply/error states, path fields for per-turn file selection, exact-action approval/denial, a drag header, Pin, X11 Sticky, bottom-left placement, and close-to-hide activation. The CLI supports `ask --file <path>`, `ask --output <path.txt|path.md>`, and both options together. The user’s installed executable and Cinnamon shortcut have **not** been replaced by this source build. The five most recent successful exchanges remain in daemon memory; restarting the daemon loses them. SQLite memory, topic routing, and voice remain future work.
+
+Automated source checks pass. An isolated daemon using the configured LM Studio model completed a selected README read, system inspection, denied write, and approved temporary-file write; exact outcomes are in [TOOLS.md](docs/TOOLS.md). The current desktop approval flow and installed build still need graphical acceptance.
 
 ## Desktop GUI decision
 
 [Slint](https://slint.dev/) is the locked UI toolkit. The GUI remains a client of the existing IPC/daemon. X11 positioning and Sticky use small `x11rb` adapters. Sticky is available only when the Slint backend exposes an X11 window handle. Pin and Sticky default off and work independently. See the [roadmap](docs/ROADMAP.md), [course](docs/COURSE.md), and [architecture](docs/ARCHITECTURE.md).
 
-## Partial MVP 2 — Rust-native tool agent
+## MVP 2 — Rust-native tool agent
 
-Dope Agent adopts Pi's *small, composable tool* idea, not Pi's TypeScript runtime. `read` is implemented for an explicitly selected file; `inspect`, `open` and `write` remain planned. The model sends structured OpenAI-compatible tool calls; Rust validates permissions, executes the allowed read and returns a bounded result. A file request fails if no successful read occurs. No unrestricted shell execution. [TOOLS.md](docs/TOOLS.md) defines the contract; [COURSE.md](docs/COURSE.md) tracks the learner exercises.
+The source implements four model-facing tools: `read` for one user-selected UTF-8 file (first 4096 bytes, explicitly marked if truncated), `inspect` for Linux system facts, `open` for validated websites and installed desktop application IDs, and `write` for up to 2048 bytes at a user-selected `.txt` or `.md` destination. Open and write require an exact-action, expiring one-use confirmation from the CLI or Slint client. The loop validates structured calls, executes sequentially, returns matched results, and keeps tool traffic transient. No unrestricted shell execution. [TOOLS.md](docs/TOOLS.md) defines the contract; [COURSE.md](docs/COURSE.md) starts the next hands-on phase at MVP 3.1.
 
 ## Locked agent home
 
@@ -36,7 +38,9 @@ In another:
 cargo run -- ping
 cargo run -- uptime
 cargo run -- ask "Hello"
-cargo run -- ask --file README.md "Summarize this file"
+cargo run -- ask --file README.md "Summarize the beginning of this file"
+cargo run -- ask --output /tmp/my-note.txt "Save a short note"
+cargo run -- ask --file README.md --output /tmp/summary.md "Summarize and save it"
 ```
 
 The CLI also supports `help` and `version`. Stop a foreground daemon with Ctrl-C. Service management remains available through the existing Makefile targets when a user service is installed.
@@ -55,7 +59,7 @@ This formats source, checks and lints all targets, and runs tests. Use `cargo fm
 - [System architecture](docs/ARCHITECTURE.md): current code and proposed component boundaries.
 - [Filesystem and configuration contract](docs/CONFIG.md): locked single agent-home layout, env-file design and implementation milestones.
 - [Memory and context](docs/MEMORY.md): basic transcript persistence versus later memory features.
-- [Tool contracts and agent loop](docs/TOOLS.md): current read workflow, planned tool protocol, authorization and limits.
+- [Tool contracts and agent loop](docs/TOOLS.md): four-tool protocol, authorization and limits.
 - [Rust course](docs/COURSE.md): feature-first exercises, historical checkpoint and post-MVP backlog.
 - [Instructor contract](AGENTS.md): how AI assistance supports the learner without doing the exercises for them.
 

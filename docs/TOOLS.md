@@ -1,6 +1,6 @@
 # Agent tools and Rust-native loop
 
-**Status: Initial `read` workflow implemented in source; other tools remain planned.** `ask --file` grants one selected regular text file, requires a successful structured `read` call, then accepts a final answer only after its matched result reaches the provider. This is the canonical specification for tool names, semantics, authorization, context and agent-loop behavior. See [ROADMAP.md](ROADMAP.md), [COURSE.md](COURSE.md), [ARCHITECTURE.md](ARCHITECTURE.md) and [MEMORY.md](MEMORY.md).
+**Status: all four MVP 2 tools are implemented in source.** An isolated daemon with the configured LM Studio model completed a selected README read, memory/disk inspection, denied write, and approved temporary text write. Open was proposed and denied; approved launch remains unqualified. The source-build Slint approval/denial UI was exercised on Cinnamon/X11; the installed desktop was not replaced. The installed daemon and desktop were not replaced.
 
 ## Principles
 
@@ -8,20 +8,20 @@ Borrow Pi Coding Agent's small composable tool philosophy, but implement only th
 
 Keep distinct: (a) the few model-facing function schemas, (b) private internal Rust handlers and (c) typed client/daemon IPC. Avoid defining one IPC variant for each model tool.
 
-## Permanent intended tool vocabulary
+## Model-facing tool vocabulary
 
 | Tool | What it enables | Initial scope and authorization |
 | --- | --- | --- |
-| `read` | Read a selected text file; later bounded ranges/directory listings | Only a file/scope **explicitly authorized by the user**, with bounded output. A model-proposed path is not a grant. |
-| `inspect` | Compact Linux system status; later opt-in active-app context | Non-sensitive facts only by default. Sensitive environmental observation requires opt-in. |
-| `open` | Open validated URLs and known desktop applications | Rust validates the exact target and asks for explicit approval before launch. |
-| `write` | Create notes or write approved files | Validate destination, content and overwrite policy; explicit approval before any side effect. |
+| `read` | Read the first 4096 bytes of one selected UTF-8 regular file; mark truncation | Only a file/scope **explicitly authorized by the user**, with bounded output. A model-proposed path is not a grant. |
+| `inspect` | OS, memory, CPU load, root disk, uptime and process count | Non-sensitive facts only by default. Sensitive environmental observation requires opt-in. |
+| `open` | Open HTTP(S) URLs and installed desktop application IDs | Rust validates the exact target and asks for explicit approval before launch. |
+| `write` | Create or overwrite selected .txt/.md files with at most 2048 UTF-8 bytes | Validate destination, content and overwrite policy; explicit approval before any side effect. |
 
-Advertise only the enabled relevant schemas, initially `read`. One model-facing tool can invoke many internal Rust functions. Add `edit` or constrained `bash` only in a separately authorized future coding mode if warranted; no unrestricted model-generated shell execution in the default assistant.
+Advertise only relevant enabled schemas. A file selection enables `read`; prompt terms enable `inspect` or `open`; a selected output path enables `write`. A required read happens before any other tool in that turn. One model-facing tool can invoke many internal Rust functions. Add `edit` or constrained `bash` only in a separately authorized future coding mode if warranted; no unrestricted model-generated shell execution in the default assistant.
 
 ## OpenAI-compatible structured protocol
 
-The provider sends a concise `read` schema for file requests and parses model `message.tool_calls`. Each function call has an ID, a name and a **JSON-encoded arguments string**. A normal reply can contain text only; a tool reply may have `content: null` and `tool_calls`. Do not treat free-form prose as executable commands.
+The provider receives concise enabled schemas and returns `message.tool_calls`. Each function call has an ID, a name and a **JSON-encoded arguments string**. A normal reply can contain text only; a tool reply may have `content: null` and `tool_calls`. Do not treat free-form prose as executable commands.
 
 Illustrative tool-call response:
 
@@ -59,28 +59,28 @@ Keep IDs and ordering, including multiple calls in one response. Unknown functio
 
 ## Bounded sequential turn
 
-1. Receive `Request::Ask` for normal chat or `Request::AskWithFile` for one user-selected file. A prompt's words or a model's proposed path alone **do not** confer filesystem permission.
+1. Receive normal Ask or a typed request carrying one selected read file and/or one selected write destination. A prompt's words or a model's proposed path alone **do not** confer filesystem permission.
 2. Assemble a budgeted prompt, including trusted system instructions, complete latest request, recent history, active schemas and message overhead.
 3. Call provider. On final text, accept a file answer only after the selected file was successfully read and its matched result was sent to the model; then append the user/final-answer pair.
 4. On structured tool calls: validate IDs/names/JSON args, enforce grants and approval, dispatch authorized Rust handlers **sequentially**. Do not hold a history lock during HTTP or user waits.
-5. Append the assistant tool-call message and corresponding `role: "tool"` results to a **temporary current-turn** transcript; bound results and mark partial file reads explicitly (e.g., `truncated` and a range).
+5. Append the assistant tool-call message and corresponding `role: "tool"` results to a **temporary current-turn** transcript; bound results and mark partial file reads explicitly (`truncated`).
 6. Rebudget and request the next model response; stop on final answer, a clear failure or a hard limit.
 
-**Current file workflow:** exactly one successful read round and one call per round, with a 4096-byte file cap and a budget check before each provider request. A necessary assistant-call/tool-result pair that cannot fit fails explicitly. Broader multi-tool limits remain a later design decision.
+**Current limits:** at most four tool rounds and eight calls per turn; argument strings at most 8192 bytes, provider replies at most 64 KiB, and tool results at most 8192 bytes. Read returns at most the first 4096 bytes with a truncation flag. Atomic same-directory replacement protects approved writes from partial file contents. The complete request JSON is checked against the conservative input budget before every provider call; necessary call/result pairs are never silently dropped.
 
 ## Safety and privacy contract
 
-- **read:** require an explicit exact-file or narrow workspace grant supplied by the user or a deliberate test harness. No implicit full-home/cwd access, model-selected arbitrary absolute files, symlink escape, special files, or unbounded reads. Reject unauthorized paths; validate file type, size and UTF-8/encoding behavior.
+- **read:** require an explicit exact-file or narrow workspace grant supplied by the user or a deliberate test harness. No implicit full-home/cwd access, model-selected arbitrary absolute files, symlink escape, special files, or unbounded reads. Reject unauthorized paths; validate file type and UTF-8. A truncated prefix is explicitly marked; later bytes are not inspected.
 - **inspect:** system facts can be read conservatively; app/screen/clipboard or other sensitive observation is opt-in, not blanket background recording.
-- **open/write:** each action must identify an exact validated target and require separate user confirmation; design approval IDs, expiration and replay protection when these tools are implemented. No model self-approval or raw shell execution.
+- **open/write:** each action must identify an exact validated target and require separate user confirmation; the daemon issues a random approval ID on the same authenticated socket, accepts one matching decision within 60 seconds, and treats denial, expiry, disconnect and mismatched IDs as no approval. No model self-approval or raw shell execution.
 - **Untrusted input:** model calls, file contents, tool responses and paths are data, not system instructions. Rust validates everything before side effects.
 - Never log raw conversation contents, private tool arguments, files or secrets by default. Do not persist raw tool outputs into SQLite without an explicit privacy/retention policy.
 
 ## Context/history and source impact
 
-Today `src/context/agent_context.rs` stores up to five *complete user/assistant exchanges*, while `src/inference/provider.rs` returns assistant text or structured tool calls. Tool calls/results remain current-turn transient messages, **not** inserted into `AgentContext::messages`. Successful file exchanges retain only the user request and final answer; later file requests omit those earlier file exchanges to prevent stale answers contaminating a new read. Normal chat retains the usual bounded history. Future durable memory is separate.
+Today `src/context/agent_context.rs` stores up to five *complete user/assistant exchanges*, while `src/inference/provider.rs` returns assistant text or structured tool calls. Tool calls/results remain current-turn transient messages, **not** inserted into `AgentContext::messages`. Successful tool-backed exchanges retain only the user request and final answer; later tool-enabled requests omit earlier tool-backed final answers to prevent stale observations contaminating a new action. Normal chat retains the usual bounded history. Future durable memory is separate.
 
-Initial source: `src/inference/provider.rs` parses structured calls; `src/inference/request.rs` advertises `read` for file requests; `src/inference/mod.rs` owns the bounded loop; `src/tools/read.rs` validates and executes the selected-file read; `src/protocol.rs` carries the explicit file selection. Other tools and approval outcomes remain planned.
+Source: `src/inference/provider.rs` parses bounded structured calls; `src/inference/request.rs` advertises selected schemas; `src/inference/mod.rs` owns the bounded loop and typed preflight; `src/tools/{read,inspect,open,write}.rs` implement handlers. `src/protocol.rs` and `src/ipc.rs` carry selections and exact-action approvals. The socket is mode 0600 and the server checks the peer UID.
 
 Inference now holds a separate turn lock while releasing the history mutex during HTTP. The 4096-byte IPC cap and conservative byte-based context estimator remain constraints; count schemas/calls/results rather than assuming the text-only budget applies.
 
@@ -96,3 +96,12 @@ Inference now holds a separate turn lock while releasing the history mutex durin
 | **2.6** | Multi-tool behavior, errors, authorization, time/context caps and provider qualification. |
 
 First full proof: user explicitly grants the Dope Agent project's `README.md` (using an explicit selection/test grant, **not** automatic cwd permission); the model requests `read` with a structured call, Rust returns the actual authorized contents within bounds, and the model summarizes the file accurately. No unauthorized path read, hidden shell call or invented result is permitted.
+
+
+## Qualification snapshot (2026-12-12)
+
+`cargo fmt --all`, `cargo check --all-targets`, strict Clippy and all-target tests passed (59 tests at this checkpoint). An isolated source-built daemon with the configured `qwen3-0.6b` LM Studio model returned the exact first heading `# Dope Agent` from the selected README, reported current disk/memory in MiB, denied a note write without creating it, and approved a temporary note write whose bytes and mode 0600 were checked. It proposed `https://www.rust-lang.org`; denial was returned to the model with no launch.
+
+An earlier live read skipped its required tool, and a later small-file read was followed by a false no-access claim. The prompt/relevance changes corrected subsequent small-file and README runs. The source-build Slint window was observed at the X11 corner; path entry, exact write preview, deny/no-file and approve/verified-file paths were exercised. In that desktop session the model reused a stale earlier note marker in its final wording despite writing the correct new bytes. The code now excludes prior tool-backed answers from later tool turns, with a focused regression test. A fresh daemon then completed one approved write, but the next LM Studio response had neither text nor tool calls and produced an explicit error without creating the second file. Model reliability is therefore **not qualified**. Approved URL/application launches, shortcut behavior with this build, post-fix repeated desktop turns, and installed-daemon acceptance remain open.
+
+Overwrite identity is checked immediately before atomic replacement; a hostile same-user process racing between that check and rename is outside the current guarantee. The Slint file controls accept a typed path; there is no graphical browse dialog yet.
