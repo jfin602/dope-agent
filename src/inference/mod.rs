@@ -54,6 +54,50 @@ pub(crate) fn ask(
     Ok(answer)
 }
 
+fn execute_read_round(
+    calls: &[provider::ToolCall],
+    grant: &mut crate::tools::read::ReadGrant,
+) -> io::Result<Vec<serde_json::Value>> {
+    // Only support one tool call per round for now.
+    if calls.len() != 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Expected exactly one tool call",
+        ));
+    }
+
+    // Execute the authorized tool.
+    let result = dispatch_read(&calls[0], grant)?;
+
+    // Preserve the assistant's original tool request.
+    let assistant = request::assistant_tool_calls(calls);
+
+    // Return both messages in the correct order.
+    Ok(vec![assistant, result])
+}
+
+fn dispatch_read(
+    call: &provider::ToolCall,
+    grant: &mut crate::tools::read::ReadGrant,
+) -> io::Result<serde_json::Value> {
+    if !call.has_valid_shape() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Malformed tool call",
+        ));
+    }
+
+    match call.name() {
+        "read" => {
+            let content = crate::tools::read::execute_read(grant, call.arguments(), 4096)?;
+
+            Ok(request::tool_result(call.id(), &content))
+        }
+
+        _ => Err(io::Error::new(io::ErrorKind::Unsupported, "Unknown tool")),
+    }
+}
+
 // Shared conversation state across daemon worker threads
 static CONVERSATION: OnceLock<Mutex<AgentContext>> = OnceLock::new();
 
@@ -65,6 +109,7 @@ fn conversation() -> &'static Mutex<AgentContext> {
 mod tests {
     use super::*;
     use crate::context::context_budget::ContextBudget;
+    use std::fs;
 
     #[test]
     fn ask_propagates_context_budget_error_before_request() {
@@ -79,5 +124,40 @@ mod tests {
             error.downcast_ref::<io::Error>().unwrap().kind(),
             io::ErrorKind::InvalidInput
         );
+    }
+
+    #[test]
+    fn dispatches_authorized_read_tool() {
+        // Create a real temporary file.
+        let filename = format!("dope-agent-dispatch-{}.txt", std::process::id());
+
+        let path = std::env::temp_dir().join(&filename);
+
+        fs::write(&path, "Hello from the Rust tool!").unwrap();
+
+        // Simulate an explicit user authorization.
+        let mut grant = crate::tools::read::ReadGrant::from_user_selection(&path).unwrap();
+
+        // Simulate a structured tool call from the model.
+        let call: provider::ToolCall = serde_json::from_value(serde_json::json!({
+            "id": "call_001",
+            "type": "function",
+            "function": {
+                "name": "read",
+                "arguments": serde_json::json!({
+                    "path": filename
+                }).to_string()
+            }
+        }))
+        .unwrap();
+
+        // Dispatch the tool and inspect its result.
+        let result = dispatch_read(&call, &mut grant).unwrap();
+
+        assert_eq!(result["role"], "tool");
+        assert_eq!(result["tool_call_id"], "call_001");
+        assert_eq!(result["content"], "Hello from the Rust tool!");
+
+        fs::remove_file(path).unwrap();
     }
 }
