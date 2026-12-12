@@ -66,10 +66,10 @@ pub(super) fn build_with_tools(
                 json!({"type":"function","function":{"name":"inspect","description":"Inspect current Linux system status","parameters":{"type":"object","properties":{"topic":{"type":"string","enum":["os","memory","cpu","disk","uptime","processes"]}},"required":["topic"],"additionalProperties":false}}})
             }
             "open" => {
-                json!({"type":"function","function":{"name":"open","description":"Propose opening a website or installed desktop application; user confirmation required","parameters":{"type":"object","properties":{"kind":{"type":"string","enum":["url","application"]},"url":{"type":"string"},"id":{"type":"string"}},"required":["kind"]}}})
+                json!({"type":"function","function":{"name":"open","description":"Propose opening a website or installed desktop application; user confirmation required","parameters":{"type":"object","properties":{"kind":{"type":"string","enum":["url","application"]},"url":{"type":"string"},"id":{"type":"string"}},"required":["kind"],"additionalProperties":false}}})
             }
             "write" => {
-                json!({"type":"function","function":{"name":"write","description":"Write text to the user-selected destination after confirmation","parameters":{"type":"object","properties":{"content":{"type":"string"}},"required":["content"],"additionalProperties":false}}})
+                json!({"type":"function","function":{"name":"write","description":"Write text to the user-selected destination after confirmation","parameters":{"type":"object","properties":{"content":{"type":"string","maxLength":2048}},"required":["content"],"additionalProperties":false}}})
             }
             _ => continue,
         };
@@ -211,5 +211,41 @@ mod tests {
         assert!(message["content"].is_null());
         assert_eq!(message["tool_calls"][0]["id"], "call_001");
         assert_eq!(message["tool_calls"][0]["function"]["name"], "read");
+    }
+
+    #[test]
+    fn advertises_exactly_the_selected_four_schemas() {
+        let context = AgentContext::new();
+        let messages = context
+            .build_prompt(
+                "Check status and save a note",
+                &ContextBudget::new(8192, 512, 512),
+            )
+            .unwrap();
+        let body = build_with_tools(
+            "test-model",
+            &messages,
+            512,
+            &["read", "inspect", "open", "write"],
+            true,
+            &[],
+        );
+        let tools = body["tools"].as_array().unwrap();
+        let names: Vec<_> = tools
+            .iter()
+            .map(|tool| tool["function"]["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["read", "inspect", "open", "write"]);
+        assert_eq!(body["tool_choice"], "required");
+        for tool in tools {
+            assert_eq!(
+                tool["function"]["parameters"]["additionalProperties"],
+                false
+            );
+        }
+        assert_eq!(
+            tools[3]["function"]["parameters"]["properties"]["content"]["maxLength"],
+            2048
+        );
     }
 }
