@@ -1,6 +1,6 @@
 # Agent tools and Rust-native loop
 
-**Status: Approved design for MVP 2 — not implemented yet.** This is the canonical specification for tool names, semantics, authorization, context and agent-loop behavior. See [ROADMAP.md](ROADMAP.md), [COURSE.md](COURSE.md), [ARCHITECTURE.md](ARCHITECTURE.md) and [MEMORY.md](MEMORY.md).
+**Status: Initial `read` workflow implemented in source; other tools remain planned.** `ask --file` grants one selected regular text file, requires a successful structured `read` call, then accepts a final answer only after its matched result reaches the provider. This is the canonical specification for tool names, semantics, authorization, context and agent-loop behavior. See [ROADMAP.md](ROADMAP.md), [COURSE.md](COURSE.md), [ARCHITECTURE.md](ARCHITECTURE.md) and [MEMORY.md](MEMORY.md).
 
 ## Principles
 
@@ -21,7 +21,7 @@ Advertise only the enabled relevant schemas, initially `read`. One model-facing 
 
 ## OpenAI-compatible structured protocol
 
-The provider will eventually send concise `tools` schemas, and parse model `message.tool_calls`. Each function call has an ID, a name and a **JSON-encoded arguments string**. A normal reply can contain text only; a tool reply may have `content: null` and `tool_calls`. Do not treat free-form prose as executable commands.
+The provider sends a concise `read` schema for file requests and parses model `message.tool_calls`. Each function call has an ID, a name and a **JSON-encoded arguments string**. A normal reply can contain text only; a tool reply may have `content: null` and `tool_calls`. Do not treat free-form prose as executable commands.
 
 Illustrative tool-call response:
 
@@ -59,14 +59,14 @@ Keep IDs and ordering, including multiple calls in one response. Unknown functio
 
 ## Bounded sequential turn
 
-1. Receive `Request::Ask`. Rust resolves explicit grants/selected files. A prompt's words or a model's proposed path alone **do not** confer filesystem permission.
+1. Receive `Request::Ask` for normal chat or `Request::AskWithFile` for one user-selected file. A prompt's words or a model's proposed path alone **do not** confer filesystem permission.
 2. Assemble a budgeted prompt, including trusted system instructions, complete latest request, recent history, active schemas and message overhead.
-3. Call provider. On final text: return the answer and append the successful user/final-answer pair.
+3. Call provider. On final text, accept a file answer only after the selected file was successfully read and its matched result was sent to the model; then append the user/final-answer pair.
 4. On structured tool calls: validate IDs/names/JSON args, enforce grants and approval, dispatch authorized Rust handlers **sequentially**. Do not hold a history lock during HTTP or user waits.
 5. Append the assistant tool-call message and corresponding `role: "tool"` results to a **temporary current-turn** transcript; bound results and mark partial file reads explicitly (e.g., `truncated` and a range).
 6. Rebudget and request the next model response; stop on final answer, a clear failure or a hard limit.
 
-**Proposed initial caps (not implemented config):** up to 4 tool-execution rounds and 8 tool calls per user request, sequential at first. Set explicit per-result byte/token ceilings during `read` implementation, and include tool schema cost, transcript, and reserved output in the budget. If a necessary assistant-call/tool-result pair cannot fit, fail explicitly rather than silently dropping it.
+**Current file workflow:** exactly one successful read round and one call per round, with a 4096-byte file cap and a budget check before each provider request. A necessary assistant-call/tool-result pair that cannot fit fails explicitly. Broader multi-tool limits remain a later design decision.
 
 ## Safety and privacy contract
 
@@ -78,11 +78,11 @@ Keep IDs and ordering, including multiple calls in one response. Unknown functio
 
 ## Context/history and source impact
 
-Today `src/context/agent_context.rs` stores up to five *complete user/assistant exchanges* and `src/inference/provider.rs` returns only assistant text. Tool calls/results should remain current-turn transient messages, **not** be inserted into `AgentContext::messages`. After a successful tool-enabled turn, store just the user request and final answer using the existing history interface. Future durable memory is separate.
+Today `src/context/agent_context.rs` stores up to five *complete user/assistant exchanges*, while `src/inference/provider.rs` returns assistant text or structured tool calls. Tool calls/results remain current-turn transient messages, **not** inserted into `AgentContext::messages`. Successful file exchanges retain only the user request and final answer; later file requests omit those earlier file exchanges to prevent stale answers contaminating a new read. Normal chat retains the usual bounded history. Future durable memory is separate.
 
-Initial source evolution: `src/inference/provider.rs` parses structured calls; `src/inference/request.rs` eventually advertises schemas; `src/inference/mod.rs` owns the bounded loop; small `src/tools/` handlers own validation and execution; `src/protocol.rs` only changes for genuine IPC functionality such as explicit grants and approval outcomes. No code changes are part of this documentation update.
+Initial source: `src/inference/provider.rs` parses structured calls; `src/inference/request.rs` advertises `read` for file requests; `src/inference/mod.rs` owns the bounded loop; `src/tools/read.rs` validates and executes the selected-file read; `src/protocol.rs` carries the explicit file selection. Other tools and approval outcomes remain planned.
 
-The current `inference::ask` locks conversation history across blocking HTTP; before multiple rounds/approval, use the smallest turn-ordering mechanism that releases that mutex during model/approval waits. The 4096-byte IPC cap and conservative byte-based context estimator remain constraints; count schemas/calls/results rather than assuming the existing text-only budget applies.
+Inference now holds a separate turn lock while releasing the history mutex during HTTP. The 4096-byte IPC cap and conservative byte-based context estimator remain constraints; count schemas/calls/results rather than assuming the text-only budget applies.
 
 ## Course and acceptance
 

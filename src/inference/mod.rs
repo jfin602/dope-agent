@@ -87,7 +87,7 @@ pub(crate) fn ask_with_file(
             .lock()
             .map_err(|_| io::Error::other("AgentContext lock poisoned"))?;
 
-        history.build_prompt(prompt, &config.budget)?
+        history.build_file_prompt(prompt, &config.budget)?
     };
 
     let answer = run_read_agent(config, &messages, &mut grant)?;
@@ -97,12 +97,12 @@ pub(crate) fn ask_with_file(
     conversation()
         .lock()
         .map_err(|_| io::Error::other("AgentContext lock poisoned"))?
-        .append_exchange(prompt, &answer);
+        .append_file_exchange(prompt, &answer);
 
     Ok(answer)
 }
 
-const MAX_TOOL_ROUNDS: usize = 4;
+const MAX_TOOL_ROUNDS: usize = 1;
 
 fn run_read_agent(
     config: &AgentConfig,
@@ -111,13 +111,14 @@ fn run_read_agent(
 ) -> Result<String, Box<dyn Error + Send + Sync>> {
     let mut turn_messages = Vec::<serde_json::Value>::new();
     let mut completed_rounds = 0;
+    let mut read_succeeded = false;
 
     loop {
         let body = request::build(
             &config.model,
             messages,
             config.budget.reserved_output,
-            true,
+            !read_succeeded,
             &turn_messages,
         );
 
@@ -134,24 +135,42 @@ fn run_read_agent(
             .into());
         }
 
-        match provider::complete(&config.endpoint, &body)? {
+        let reply = provider::complete(&config.endpoint, &body).inspect_err(|_| {
+            tracing::warn!(read_succeeded, "file turn ended with provider error");
+        })?;
+        match reply {
             provider::ProviderReply::Text(text) => {
+                if !read_succeeded {
+                    tracing::warn!("file turn ended without required read");
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "Model did not call the required read tool",
+                    )
+                    .into());
+                }
+                tracing::info!(read_succeeded, "file turn completed with final answer");
                 return Ok(text);
             }
 
             provider::ProviderReply::ToolCalls(calls) => {
+                tracing::info!(count = calls.len(), "file turn received tool call");
                 if completed_rounds >= MAX_TOOL_ROUNDS {
+                    tracing::warn!(read_succeeded, "file turn ended at tool limit");
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
-                        "Maximum tool rounds exceeded",
+                        "Maximum file read rounds exceeded",
                     )
                     .into());
                 }
 
-                let results = execute_read_round(&calls, grant)?;
+                let results = execute_read_round(&calls, grant).inspect_err(|_| {
+                    tracing::warn!("file read execution failed");
+                })?;
 
                 turn_messages.extend(results);
                 completed_rounds += 1;
+                read_succeeded = true;
+                tracing::info!("file read execution succeeded");
             }
         }
     }
@@ -215,9 +234,66 @@ mod tests {
     use crate::context::context_budget::ContextBudget;
     use std::fs;
     use std::io::{BufRead, BufReader, Read, Write};
-    use std::net::TcpListener;
+    use std::net::{TcpListener, TcpStream};
     use std::thread;
     use std::time::Duration;
+
+    fn mock_request(stream: &mut TcpStream) -> serde_json::Value {
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        let mut content_length = None;
+        loop {
+            line.clear();
+            assert!(reader.read_line(&mut line).unwrap() > 0);
+            if line == "\r\n" || line == "\n" {
+                break;
+            }
+            if let Some((name, value)) = line.split_once(':')
+                && name.eq_ignore_ascii_case("content-length")
+            {
+                content_length = Some(value.trim().parse::<usize>().unwrap());
+            }
+        }
+        let mut body = vec![0; content_length.unwrap()];
+        reader.read_exact(&mut body).unwrap();
+        serde_json::from_slice(&body).unwrap()
+    }
+
+    fn mock_response(stream: &mut TcpStream, status: &str, body: &str) {
+        write!(
+            stream,
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+    }
+
+    fn tool_call(name: &str, arguments: &str) -> serde_json::Value {
+        serde_json::json!({
+            "choices": [{"message": {"content": null, "tool_calls": [{
+                "id": "call_001", "type": "function",
+                "function": {"name": name, "arguments": arguments}
+            }]}}]
+        })
+    }
+
+    fn text_reply(text: &str) -> serde_json::Value {
+        serde_json::json!({"choices": [{"message": {"content": text}}]})
+    }
+
+    fn test_config(listener: &TcpListener) -> AgentConfig {
+        AgentConfig {
+            model: "test-model".into(),
+            endpoint: format!(
+                "http://{}/v1/chat/completions",
+                listener.local_addr().unwrap()
+            ),
+            budget: ContextBudget::new(65536, 512, 512),
+        }
+    }
 
     #[test]
     fn completes_read_agent_round_trip() {
@@ -261,10 +337,10 @@ mod tests {
                             break;
                         }
 
-                        if let Some((name, value)) = line.split_once(':') {
-                            if name.eq_ignore_ascii_case("content-length") {
-                                content_length = Some(value.trim().parse::<usize>().unwrap());
-                            }
+                        if let Some((name, value)) = line.split_once(':')
+                            && name.eq_ignore_ascii_case("content-length")
+                        {
+                            content_length = Some(value.trim().parse::<usize>().unwrap());
                         }
                     }
 
@@ -365,6 +441,158 @@ mod tests {
         assert_eq!(answer, "Dope Agent is written in Rust.");
 
         server.join().unwrap();
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn file_changes_between_turns_are_read_again_without_old_file_answer() {
+        let filename = format!("dope-agent-fresh-{}.txt", std::process::id());
+        let path = std::env::temp_dir().join(&filename);
+        fs::write(&path, "TEST_CODE=river-owl-4826").unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let config = test_config(&listener);
+        let server = thread::spawn(move || {
+            for round in 0..4 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let request = mock_request(&mut stream);
+                let response = if round % 2 == 0 {
+                    assert_eq!(request["tool_choice"], "required");
+                    if round == 2 {
+                        assert!(!request.to_string().contains("river-owl-4826"));
+                    }
+                    tool_call("read", &serde_json::json!({"path": filename}).to_string())
+                } else {
+                    assert!(request.get("tool_choice").is_none());
+                    assert!(request.get("tools").is_none());
+                    let messages = request["messages"].as_array().unwrap();
+                    let assistant = &messages[messages.len() - 2];
+                    let result = &messages[messages.len() - 1];
+                    assert_eq!(assistant["tool_calls"][0]["id"], "call_001");
+                    assert_eq!(result["tool_call_id"], "call_001");
+                    let code = if round == 1 {
+                        "river-owl-4826"
+                    } else {
+                        "river-owl-pepe69"
+                    };
+                    assert_eq!(result["content"], format!("TEST_CODE={code}"));
+                    if round == 3 {
+                        assert!(!request.to_string().contains("river-owl-4826"));
+                    }
+                    text_reply(code)
+                };
+                mock_response(&mut stream, "200 OK", &response.to_string());
+            }
+        });
+
+        let prompt = "Use the read tool and report the exact TEST_CODE.";
+        assert_eq!(
+            ask_with_file(&config, prompt, &path).unwrap(),
+            "river-owl-4826"
+        );
+        fs::write(&path, "TEST_CODE=river-owl-pepe69").unwrap();
+        assert_eq!(
+            ask_with_file(&config, prompt, &path).unwrap(),
+            "river-owl-pepe69"
+        );
+        server.join().unwrap();
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn file_turn_rejects_text_without_read() {
+        let path = std::env::temp_dir().join(format!("dope-agent-skip-{}.txt", std::process::id()));
+        fs::write(&path, "private data").unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let config = test_config(&listener);
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let request = mock_request(&mut stream);
+            assert_eq!(request["tool_choice"], "required");
+            mock_response(
+                &mut stream,
+                "200 OK",
+                &text_reply("I remember it").to_string(),
+            );
+        });
+        let error = ask_with_file(&config, "Read it", &path).err().unwrap();
+        assert!(
+            error
+                .to_string()
+                .contains("did not call the required read tool")
+        );
+        server.join().unwrap();
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn file_turn_rejects_invalid_tool_calls() {
+        let path =
+            std::env::temp_dir().join(format!("dope-agent-invalid-{}.txt", std::process::id()));
+        fs::write(&path, "private data").unwrap();
+        for (name, arguments) in [
+            ("read", "not-json"),
+            ("read", r#"{"path":"wrong.txt"}"#),
+            ("unknown", r#"{"path":"wrong.txt"}"#),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let config = test_config(&listener);
+            let response = tool_call(name, arguments);
+            let server = thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let _ = mock_request(&mut stream);
+                mock_response(&mut stream, "200 OK", &response.to_string());
+            });
+            assert!(ask_with_file(&config, "Read it", &path).is_err());
+            server.join().unwrap();
+        }
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn normal_ask_does_not_advertise_read() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let config = test_config(&listener);
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let request = mock_request(&mut stream);
+            assert!(request.get("tools").is_none());
+            assert!(request.get("tool_choice").is_none());
+            mock_response(&mut stream, "200 OK", &text_reply("Hello").to_string());
+        });
+        assert_eq!(ask(&config, "Hello").unwrap(), "Hello");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn file_turn_reports_provider_limitations_and_network_errors() {
+        let path =
+            std::env::temp_dir().join(format!("dope-agent-provider-{}.txt", std::process::id()));
+        fs::write(&path, "private data").unwrap();
+        for (status, body, expected) in [
+            ("400 Bad Request", "{}", "tool_choice may be unsupported"),
+            ("200 OK", "{}", "Malformed local model response"),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let config = test_config(&listener);
+            let server = thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let _ = mock_request(&mut stream);
+                mock_response(&mut stream, status, body);
+            });
+            let error = ask_with_file(&config, "Read it", &path).err().unwrap();
+            assert!(error.to_string().contains(expected), "{error}");
+            server.join().unwrap();
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let config = test_config(&listener);
+        drop(listener);
+        let error = ask_with_file(&config, "Read it", &path).err().unwrap();
+        assert!(
+            error
+                .to_string()
+                .contains("Cannot connect to the local model server")
+        );
         fs::remove_file(path).unwrap();
     }
 

@@ -46,9 +46,9 @@ Use IDs and timestamps for deterministic ordering, foreign keys/transactions for
 
 A → B → A example: coding discussion A is suspended when the user asks unrelated B; B gets its own context; “back to that compile error” retrieves A's recent relevant turns and summary. A topic switch does not destroy data, and returning from overlay dismissal alone is not a topic switch.
 
-## MVP 2 transient tool context (planned, not implemented)
+## MVP 2 transient tool context (implemented for one selected-file read)
 
-A tool-using Ask can contain assistant `tool_calls` messages and subsequent matching `role: "tool"` results, each referencing the same call ID. Keep those messages in a temporary, budgeted **current-turn** transcript. Today's working `AgentContext` remains a bounded sequence of complete user/assistant pairs, so do not inject intermediate tool messages into its stored history. Once a final response succeeds, retain the user request and final answer as before.
+An `AskWithFile` turn contains an assistant `tool_calls` message and a matching `role: "tool"` result with the same call ID. Those messages stay in a temporary, budgeted **current-turn** transcript. Working `AgentContext` retains only complete user/assistant pairs. Earlier file exchanges are excluded from later file requests, while normal chat history remains available. The file result itself is not stored in working history.
 
 Advertised schemas, call JSON, result messages, formatting overhead and reserved output all consume context. Bound tool rounds, total calls and result size. If a necessary call/result pair cannot fit, report a clear error rather than silently dropping protocol messages; explicit partial file reads must identify truncation/range. Tool outputs and file contents are untrusted data and not authority for new tool calls. Tool grants/approvals are Rust state, not part of LLM history.
 

@@ -6,11 +6,12 @@ This document separates observed source behavior, the immediate desktop MVP, and
 
 | File | Responsibility today |
 | --- | --- |
-| `src/main.rs`, `src/commands.rs` | CLI dispatch and output for `run`, `ask`, `ping`, `uptime`, `help`, `version` |
+| `src/main.rs`, `src/commands.rs` | CLI dispatch and output for `run`, `ask`, `ask --file`, `ping`, `uptime`, `help`, `version` |
 | `src/agent.rs` | Daemon loop, startup configuration, IPC polling and signal shutdown |
 | `src/ipc.rs`, `src/protocol.rs` | JSON-over-Unix-socket request/response, bounded framing, one daemon lock, up to eight workers |
 | `src/context/agent_context.rs`, `src/context/context_budget.rs` | Five recent successful exchanges in memory; estimated prompt budget; complete latest request |
-| `src/inference/mod.rs`, `src/inference/request.rs`, `src/inference/provider.rs` | Shared conversation lock, chat-completion JSON, blocking local HTTP, response extraction |
+| `src/inference/mod.rs`, `src/inference/request.rs`, `src/inference/provider.rs` | Turn ordering, chat-completion JSON, blocking local HTTP, text/tool-call parsing and bounded selected-file read loop |
+| `src/tools/read.rs` | Exact selected-file grant, bounded UTF-8 read and model-argument validation |
 | `src/config.rs` | Agent-home path derivation; optional `config.env` reading; defaults, validation and startup configuration |
 | `src/logging.rs`, `Makefile` | Logging, build/verify, and locally installed user-service control targets |
 | `src/desktop/mod.rs`, `ui/assistant.slint` | Single in-flight desktop Ask, explicit idle/processing/success/error display, Pin and close-to-hide |
@@ -20,7 +21,7 @@ This document separates observed source behavior, the immediate desktop MVP, and
 
 Configuration is loaded once at daemon startup. The `~/.config/dope-agent/config.env` loader is implemented and a missing file uses defaults; file creation and permission hardening are not. `AgentPaths` reserves a future database path but no database exists in the program. Socket and lock remain under `$XDG_RUNTIME_DIR`. The source does not track a systemd unit.
 
-The IPC frame cap is 4096 bytes in both directions. Model HTTP timeout is 120 seconds and Ask client read timeout is 150 seconds. Inference holds the conversation mutex across HTTP, serializing Ask calls. An oversized reply can fail IPC delivery after the exchange was appended to working history. The mock provider test passes in the current all-target suite. These are observed limits, not a reason to redesign the daemon for MVP 1.
+The IPC frame cap is 4096 bytes in both directions. Model HTTP timeout is 120 seconds and Ask client read timeout is 150 seconds. A separate turn lock serializes Ask calls; the conversation mutex is released during HTTP. An oversized reply can fail IPC delivery after the exchange was appended to working history. These are observed limits, not a reason to redesign the daemon for MVP 1.
 
 ## Immediate desktop MVP architecture — Slint selected
 
@@ -63,7 +64,7 @@ A reachable daemon and local model are required for live Ask. Keep existing CLI 
 
 ## Subsequent MVP boundaries
 
-**MVP 2 — Rust-native Pi-style agent loop (planned, not implemented):** use a small composable tool surface, not Pi's runtime. Model-facing tools (`read`, `inspect`, `open`, `write`), internal Rust helpers, and IPC messages are distinct interfaces; no IPC variant per tool. Keep `Request::Ask` as the normal entry point.
+**MVP 2 — Rust-native Pi-style agent loop (partially implemented):** the CLI's `AskWithFile` path supports one authorized `read`, a matched transient tool result and a final model answer. Plain `Request::Ask` still has no tools. `inspect`, `open` and `write` remain planned. Model-facing tools, internal Rust helpers and IPC messages remain distinct interfaces.
 
 ```text
 Slint / CLI  -- Request::Ask -->  daemon
@@ -81,9 +82,9 @@ Slint / CLI  -- Request::Ask -->  daemon
                               model continues
 ```
 
-**Wire contract:** OpenAI-compatible `tools` schema, assistant `tool_calls` array (call ID, name and raw argument JSON), and matching `role: "tool"` result messages. No instruction parsing from ordinary assistant prose. Keep a temporary per-turn tool transcript, account for schema/calls/results in the context budget, then append only the user request and final answer to today's five-exchange `AgentContext` history. Do not inject intermediate calls/results into `AgentContext::messages` because it assumes complete user/assistant pairs. Start with sequential execution, at most four tool rounds/eight calls (planned bounds), and capped outputs. Unsupported tools, malformed requests or authorization failures must fail closed and be explicit.
+**Wire contract:** OpenAI-compatible `tools` schema, assistant `tool_calls` array (call ID, name and raw argument JSON), and matching `role: "tool"` result messages. No instruction parsing from ordinary assistant prose. The current file path keeps one matched call/result pair in temporary per-turn context, checks the request budget and stores only the user request and final answer in five-exchange history. Earlier file exchanges are omitted from later file requests. Unsupported tools, malformed requests or authorization failures fail closed and are explicit.
 
-**Source evolution:** `src/inference/provider.rs` currently returns only optional text; add structured tool-call decoding first (lesson 2.1). Then implement an authorized `read` handler (2.2); add tool schemas and a bounded loop in `request.rs`/`inference/mod.rs` (2.3), without replacing the daemon. `inspect`, approved `open` and `write` follow later. The current `inference::ask` holds `Mutex<AgentContext>` across HTTP; implement minimal turn ownership without holding the history mutex across multiple network rounds or user approval waits before expanding the loop. No speculative async coordinator.
+**Source evolution:** `provider.rs` now decodes text or structured calls; `request.rs` advertises `read` only for file requests; `inference/mod.rs` runs the bounded loop and requires a successful read before accepting final text. `inspect`, approved `open` and `write` follow later. A turn lock orders requests while the history mutex is released during HTTP and file I/O. No speculative async coordinator.
 
 **Policy:** read grants must come from explicit user selection or narrowly scoped authorization, not a model-proposed path; tool/file text is untrusted. `open`/`write` require scoped user confirmation with expiration/replay protection; model output never approves an action. Unrestricted shell is not part of the default tool set. The concrete contracts are in [TOOLS.md](TOOLS.md).
 

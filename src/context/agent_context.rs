@@ -14,6 +14,7 @@ pub(crate) struct ChatMessage {
 
 pub(crate) struct AgentContext {
     messages: Vec<ChatMessage>,
+    file_exchanges: Vec<bool>,
 }
 
 impl AgentContext {
@@ -23,6 +24,7 @@ impl AgentContext {
                 role: "system".into(),
                 content: SYSTEM_PROMPT.into(),
             }],
+            file_exchanges: Vec::new(),
         }
     }
 
@@ -31,6 +33,23 @@ impl AgentContext {
         &self,
         prompt: &str,
         budget: &ContextBudget,
+    ) -> io::Result<Vec<ChatMessage>> {
+        self.build_prompt_inner(prompt, budget, true)
+    }
+
+    pub(crate) fn build_file_prompt(
+        &self,
+        prompt: &str,
+        budget: &ContextBudget,
+    ) -> io::Result<Vec<ChatMessage>> {
+        self.build_prompt_inner(prompt, budget, false)
+    }
+
+    fn build_prompt_inner(
+        &self,
+        prompt: &str,
+        budget: &ContextBudget,
+        include_file_exchanges: bool,
     ) -> io::Result<Vec<ChatMessage>> {
         // Calculate available input capacity
         let available = budget
@@ -55,7 +74,16 @@ impl AgentContext {
         let mut remaining = available - required_tokens;
         let mut selected = Vec::new();
 
-        for exchange in self.messages[1..].as_chunks::<2>().0.iter().rev() {
+        for (exchange, is_file) in self.messages[1..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .zip(&self.file_exchanges)
+            .rev()
+        {
+            if !include_file_exchanges && *is_file {
+                continue;
+            }
             let user_message = &exchange[0];
             let assistant_message = &exchange[1];
 
@@ -92,6 +120,14 @@ impl AgentContext {
 
     // Save the user prompt and assistant response
     pub(crate) fn append_exchange(&mut self, prompt: &str, answer: &str) {
+        self.append(prompt, answer, false);
+    }
+
+    pub(crate) fn append_file_exchange(&mut self, prompt: &str, answer: &str) {
+        self.append(prompt, answer, true);
+    }
+
+    fn append(&mut self, prompt: &str, answer: &str, is_file: bool) {
         self.messages.push(ChatMessage {
             role: "user".into(),
             content: prompt.into(),
@@ -101,10 +137,12 @@ impl AgentContext {
             role: "assistant".into(),
             content: answer.into(),
         });
+        self.file_exchanges.push(is_file);
 
         // If messages is over 5 exchanges or 10 chatmessages
         if self.messages.len() > 1 + (2 * MAX_RECENT_EXCHANGES) {
             self.messages.drain(1..3); // Removes the oldest 2 messages
+            self.file_exchanges.remove(0);
         }
     }
 }
@@ -141,6 +179,32 @@ mod tests {
         assert_eq!(messages[1].content, "hello");
         // actual messages remains 1
         assert_eq!(cv.messages.len(), 1);
+    }
+
+    #[test]
+    fn file_prompt_skips_previous_file_answers_but_keeps_normal_history() {
+        let mut context = AgentContext::new();
+        context.append_exchange("What is Rust?", "A language");
+        context.append_file_exchange("Read the file", "OLD_CODE");
+        let budget = ContextBudget::new(8192, 512, 512);
+
+        let file_prompt = context.build_file_prompt("Read it again", &budget).unwrap();
+        let contents: Vec<_> = file_prompt
+            .iter()
+            .map(|message| message.content.as_str())
+            .collect();
+        assert_eq!(
+            contents,
+            [
+                SYSTEM_PROMPT,
+                "What is Rust?",
+                "A language",
+                "Read it again"
+            ]
+        );
+
+        let normal = context.build_prompt("What did it say?", &budget).unwrap();
+        assert!(normal.iter().any(|message| message.content == "OLD_CODE"));
     }
 
     #[test]

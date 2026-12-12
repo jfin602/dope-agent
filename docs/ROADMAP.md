@@ -4,7 +4,7 @@
 
 Build one local-first assistant for Linux Mint/X11. A configurable global shortcut summons a small popup; the user types a request, sees a local model response, and can dismiss and reopen the popup without resetting the daemon's working conversation. The daemon owns conversation state. Clients are replaceable; there is no mandatory chat or session selector.
 
-**Implemented in source:** the `run`, `ask`, `ping`, `uptime`, `help`, `version`, and `desktop` commands; one daemon with JSON-over-Unix-socket IPC; blocking requests to a configured local chat-completion endpoint; a five-exchange in-memory history; and bounded prompt selection that preserves the latest request. `config.env` loading and path derivation exist, but config-file creation, permission hardening, and a tracked service unit do not. The user has an installed desktop executable and Cinnamon shortcut; this pass has not installed its new source build. See [ARCHITECTURE.md](ARCHITECTURE.md).
+**Implemented in source:** the `run`, `ask`, `ask --file`, `ping`, `uptime`, `help`, `version`, and `desktop` commands; one daemon with JSON-over-Unix-socket IPC; blocking requests to a configured local chat-completion endpoint; a five-exchange in-memory history; and bounded prompt selection that preserves the latest request. The file command requires a successful authorized `read` before accepting a model answer. `config.env` loading and path derivation exist, but config-file creation, permission hardening, and a tracked service unit do not. The user has an installed desktop executable and Cinnamon shortcut; this pass has not installed its new source build. See [ARCHITECTURE.md](ARCHITECTURE.md).
 
 **UI decision:** Slint is selected for the real desktop interface from the first lesson; do not build a disposable Zenity dialog first. The .slint layer renders the GUI, Rust handles window logic/IPC, and the existing daemon handles inference. See [Slint's Rust integration guide](https://docs.slint.dev/latest/docs/rust/slint/).
 
@@ -42,17 +42,17 @@ Voice, speech synthesis, topic routing, summaries, semantic facts, embeddings, p
 
 Reference docs: [Window properties](https://docs.slint.dev/latest/docs/slint/reference/window/window/), [WindowMoveArea](https://docs.slint.dev/latest/docs/slint/reference/window/windowmovearea/), [Rust window positioning](https://docs.slint.dev/latest/docs/rust/slint/struct.Window).
 
-The CLI-to-provider path exists but needs a live acceptance check. Existing IPC frames are capped at 4096 bytes and inference holds the conversation mutex during HTTP; fix either only if it blocks ordinary MVP usage.
+The CLI-to-provider path exists. Existing IPC frames are capped at 4096 bytes; a separate turn lock orders requests while the conversation mutex is released during HTTP.
 
-## MVP 2 — small Rust-native tool loop (planned)
+## MVP 2 — small Rust-native tool loop (initial `read` slice implemented)
 
-- **Model-facing tools:** planned `read`, `inspect`, `open` and `write`. Expose only relevant enabled tool schemas and keep their parameters concise. Internal Rust helpers need not be separate model tools. Begin with the real `read` feature.
+- **Model-facing tools:** `read` is implemented for an explicitly selected file; `inspect`, `open` and `write` remain planned. Expose only relevant enabled tool schemas and keep their parameters concise.
 - **Protocol:** OpenAI-compatible `tools` definitions, assistant `tool_calls` with IDs and JSON argument strings, and matching `role: "tool"` responses. Never scrape command syntax from free-form assistant text.
 - **Cycle:** within an Ask, build budgeted context, request a model response, validate calls and grants, run permitted operations sequentially, append compact matched results *to the current turn*, and repeat until a final text response or explicit limit/error. Keep historical working context as bounded user/final-answer pairs.
-- **Limits:** proposed first defaults are four tool rounds and eight calls per request, plus bounded tool output and budget accounting for schema bytes, calls, results and reserved output. These are design values, not implemented config. No silent truncation of required call/result messages.
+- **Limits:** the current file workflow permits one read call and caps file output at 4096 bytes. It checks the request budget before each provider round and fails if a required call/result pair cannot fit. Broader multi-tool limits remain planned.
 - **Permissions:** a model-proposed file path does not grant read permission. First `read` requires an explicit file selection/grant. `open` and `write` require explicit, scoped user confirmation; approval cannot come from the model itself. No arbitrary shell tool.
 - **Course order:** 2.1 parse structured provider responses; 2.2 real authorized `read`; 2.3 bounded read-enabled loop; 2.4 `inspect`; 2.5 `open` and `write` with approval; 2.6 multi-tool qualification.
-- **Ownership:** keep `Request::Ask`, Slint, daemon and config intact. Address the history mutex held during HTTP before long-running tool rounds or approval waits; use a minimal turn-ownership mechanism, not an async framework.
+- **Ownership:** keep `Request::Ask`, Slint, daemon and config intact. The current turn lock releases the history mutex during HTTP; future approval waits should preserve that separation without an async framework.
 
 See [TOOLS.md](TOOLS.md) for the canonical model/tool contract and [COURSE.md](COURSE.md) for hands-on lessons.
 

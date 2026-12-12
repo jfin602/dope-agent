@@ -41,6 +41,7 @@ pub fn help() {
             "Dope Agent Commands:\n\n",
             "run      Run the agent in the foreground\n",
             "ask      Ask the agent a question\n",
+            "ask --file <path> <message>  Ask about a selected file\n",
             "ping     Check the agent connection\n",
             "uptime   Show agent uptime\n",
             "version  Show package version\n",

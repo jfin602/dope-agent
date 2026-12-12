@@ -24,6 +24,7 @@ pub(super) fn build(
 
     // Only advertise read when Rust has enabled it.
     if read_enabled {
+        body["tool_choice"] = json!("required");
         body["tools"] = json!([
             {
                 "type": "function",
@@ -149,6 +150,7 @@ mod tests {
         let enabled = build("test-model", &messages, 512, true, &[]);
 
         assert_eq!(enabled["tools"][0]["function"]["name"], "read");
+        assert_eq!(enabled["tool_choice"], "required");
 
         assert_eq!(
             enabled["tools"][0]["function"]["parameters"]["required"][0],

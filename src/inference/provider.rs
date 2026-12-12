@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::io;
 use std::time::Duration;
 
 #[derive(Deserialize)]
@@ -72,12 +73,34 @@ pub(super) fn complete(
         .timeout(Duration::from_secs(120))
         .build()?;
 
-    let response: Completion = client
-        .post(endpoint)
-        .json(body)
-        .send()?
-        .error_for_status()?
-        .json()?;
+    let response = client.post(endpoint).json(body).send().map_err(|error| {
+        let message = if error.is_connect() {
+            "Cannot connect to the local model server"
+        } else if error.is_timeout() {
+            "Local model server timed out"
+        } else {
+            "Local model request failed"
+        };
+        io::Error::other(format!("{message}: {error}"))
+    })?;
+    if !response.status().is_success() {
+        let status = response.status();
+        let detail =
+            if status == reqwest::StatusCode::BAD_REQUEST && body["tool_choice"] == "required" {
+                "; required tool_choice may be unsupported by this LM Studio engine"
+            } else {
+                ""
+            };
+        return Err(
+            io::Error::other(format!("Local model server returned HTTP {status}{detail}")).into(),
+        );
+    }
+    let response: Completion = response.json().map_err(|error| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("Malformed local model response: {error}"),
+        )
+    })?;
 
     let choice = response
         .choices
