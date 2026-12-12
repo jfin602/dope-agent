@@ -80,7 +80,7 @@ Keep IDs and ordering, including multiple calls in one response. Unknown functio
 
 ## Context/history and source impact
 
-Today `src/context/agent_context.rs` stores up to five *complete user/assistant exchanges*, while `src/inference/provider.rs` returns assistant text or structured tool calls. Tool calls/results remain current-turn transient messages, **not** inserted into `AgentContext::messages`. Successful tool-backed exchanges retain only the user request and final answer; later tool-enabled requests omit earlier tool-backed final answers to prevent stale observations contaminating a new action. Normal chat retains the usual bounded history. Future durable memory is separate.
+Today `src/context/agent_context.rs` stores up to five *complete user/assistant exchanges*, while `src/inference/provider.rs` returns assistant text or structured tool calls. Tool calls/results remain current-turn transient messages, **not** inserted into `AgentContext::messages`. Successful tool-backed exchanges retain only the user request and final answer; later tool-enabled requests omit earlier tool-backed final answers to prevent stale observations contaminating a new action. Normal chat retains the usual bounded history. Durable memory is separate; its list/delete IPC commands are user controls and are never advertised to the model.
 
 Source: `src/inference/provider.rs` parses bounded structured calls; `src/inference/request.rs` advertises selected schemas; `src/inference/mod.rs` owns the bounded loop and typed preflight; `src/tools/{read,inspect,open,write}.rs` implement handlers. `src/protocol.rs` and `src/ipc.rs` carry selections and exact-action approvals. The socket is mode 0600 and the server checks the peer UID.
 

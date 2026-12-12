@@ -2,11 +2,11 @@
 
 A local-first, general-purpose Linux computer assistant written in Rust, and a hands-on course in building it yourself.
 
-The first target is a Linux Mint/Cinnamon/X11 desktop assistant built with **Slint + Rust**. It has a frameless popup, text requests and replies, a drag header, bottom-left placement, independent Pin and Sticky controls, and a single-instance activation socket for a Cinnamon shortcut. A bounded Rust-native tool loop supports read, inspect, open and write; opt-in recent-history restoration is implemented in MVP 3. Voice and advanced context management are deferred. There is no mandatory chat selection.
+The first target is a Linux Mint/Cinnamon/X11 desktop assistant built with **Slint + Rust**. It has a frameless popup, text requests and replies, a drag header, bottom-left placement, independent Pin and Sticky controls, and a single-instance activation socket for a Cinnamon shortcut. A bounded Rust-native tool loop supports read, inspect, open and write; MVP 3 adds opt-in durable history with inspect/delete controls. Voice and advanced context management are deferred. There is no mandatory chat selection.
 
 ## Current state
 
-The source has a CLI, long-running daemon, JSON-over-Unix-socket IPC, bounded worker threads, structured logging, blocking local chat completions, and a Slint desktop client. The desktop has Ask/reply/error states, path fields for per-turn file selection, exact-action approval/denial, a drag header, Pin, X11 Sticky, bottom-left placement, and close-to-hide activation. The CLI supports `ask --file <path>`, `ask --output <path.txt|path.md>`, and both options together. The user’s installed executable and Cinnamon shortcut have **not** been replaced by this source build. The five most recent exchanges remain in daemon working memory; with SQLite enabled, restarting restores the newest five completed successful pairs. Topic routing and voice remain future work.
+The source has a CLI, long-running daemon, JSON-over-Unix-socket IPC, bounded worker threads, structured logging, blocking local chat completions, and a Slint desktop client. The desktop has Ask/reply/error states, path fields for per-turn file selection, exact-action approval/denial, a drag header, Pin, X11 Sticky, bottom-left placement, close-to-hide activation, and an optional saved-memory inspector. The CLI supports `ask --file <path>`, `ask --output <path.txt|path.md>`, and both options together. The user’s installed executable and Cinnamon shortcut have **not** been replaced by this source build. The five most recent exchanges remain in daemon working memory; with SQLite enabled, restarting restores the newest five completed successful pairs. Topic routing and voice remain future work.
 
 Automated source checks pass. An isolated daemon using the configured LM Studio model completed a selected README read, system inspection, denied write, and approved temporary-file write; exact outcomes are in [TOOLS.md](docs/TOOLS.md). The current desktop approval flow and installed build still need graphical acceptance.
 
@@ -16,11 +16,13 @@ Automated source checks pass. An isolated daemon using the configured LM Studio 
 
 ## MVP 2 — Rust-native tool agent
 
-The source implements four model-facing tools: `read` for one user-selected UTF-8 file (first 4096 bytes, explicitly marked if truncated), `inspect` for Linux system facts, `open` for validated websites and installed desktop application IDs, and `write` for up to 2048 bytes at a user-selected `.txt` or `.md` destination. Open and write require an exact-action, expiring one-use confirmation from the CLI or Slint client. The loop validates structured calls and Gemma 4 native call markup, executes sequentially, returns matched results, and keeps tool traffic transient. The transcript messages can be selected and copied. No unrestricted shell execution. [TOOLS.md](docs/TOOLS.md) defines the contract; [COURSE.md](docs/COURSE.md) starts the next hands-on phase at MVP 3.2.
+The source implements four model-facing tools: `read` for one user-selected UTF-8 file (first 4096 bytes, explicitly marked if truncated), `inspect` for Linux system facts, `open` for validated websites and installed desktop application IDs, and `write` for up to 2048 bytes at a user-selected `.txt` or `.md` destination. Open and write require an exact-action, expiring one-use confirmation from the CLI or Slint client. The loop validates structured calls and Gemma 4 native call markup, executes sequentially, returns matched results, and keeps tool traffic transient. The transcript messages can be selected and copied. No unrestricted shell execution. [TOOLS.md](docs/TOOLS.md) defines the contract; [COURSE.md](docs/COURSE.md) starts the next hands-on phase at MVP 4.1.
 
 ## Locked agent home
 
 Dope Agent uses one per-user home at `~/.config/dope-agent/`: an optional human-editable `config.env`, opt-in SQLite `memory.db`, and optional `logs/`. Add `DOPE_MEMORY_ENABLED=true` to `config.env` and restart the source-built daemon to save up to 500 completed successful exchanges and restore the newest five on later starts. Memory defaults off, so normal startup does not create the database or application directory. The existing IPC socket/lock remain in `$XDG_RUNTIME_DIR`, independent of the current working directory. See [Filesystem/configuration contract](docs/CONFIG.md).
+
+Saved memory can be inspected as short previews with `dope-agent memory list [before-id]` or the popup's **Memory** button. Select an ID in the popup and confirm deletion, or run `dope-agent memory delete <id>` in an interactive terminal and type `yes`. Both clients also complete the daemon's one-use approval exchange. Deletion removes one complete exchange from the database and, when persistence is enabled, rebuilds current working context before another Ask. While persistence is disabled, listing/deletion can still open a previously saved database, but never create one; disabled working history remains in memory only. A missing or invalid database reports an error. These commands are user controls, not model-facing tools. See [Memory and context](docs/MEMORY.md) for privacy and deletion limits.
 
 ## Run the current program
 
@@ -41,6 +43,8 @@ cargo run -- ask "Hello"
 cargo run -- ask --file README.md "Summarize the beginning of this file"
 cargo run -- ask --output /tmp/my-note.txt "Save a short note"
 cargo run -- ask --file README.md --output /tmp/summary.md "Summarize and save it"
+cargo run -- memory list
+cargo run -- memory delete 1
 ```
 
 The CLI also supports `help` and `version`. Stop a foreground daemon with Ctrl-C. Service management remains available through the existing Makefile targets when a user service is installed.

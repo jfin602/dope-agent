@@ -1,6 +1,6 @@
 # Agent home and configuration — locked decision
 
-Status: **Approved architectural decision (2026-12-10)**. `AgentPaths` and optional `config.env` parsing are implemented in `src/config.rs`. The daemon opens the private, versioned SQLite store only when memory is explicitly enabled. Optional file logs are not implemented. A missing config file uses built-in defaults, including memory disabled.
+Status: **Approved architectural decision (2026-12-10)**. `AgentPaths` and optional `config.env` parsing are implemented in `src/config.rs`. The daemon opens the private, versioned SQLite store at startup only when memory is explicitly enabled; user-initiated inspection/deletion may open an existing store while writes are disabled. Optional file logs are not implemented. A missing config file uses built-in defaults, including memory disabled.
 
 ## One persistent agent home
 
@@ -44,14 +44,16 @@ Current resolution: built-in defaults are overridden by values in `config.env`; 
 
 - The program does not create `config.env` or `logs/`. When memory is disabled, it does not create the application directory or `memory.db`; when enabled, it creates/opens the private store at startup. An existing `~/.config` parent is required.
 - Restrict the persistent home and logs directory to the current user (target mode `0700`) and private files to the current user (target mode `0600`); validate ownership and unsafe filesystem substitutions at appropriate boundaries.
-- The database holds up to 500 completed user/final-answer pairs. It rejects prompts over 4096 bytes and final answers over 32 KiB instead of truncating them. On enabled startup, the newest five complete pairs are restored into bounded working context before IPC starts. Prompt budgeting can omit older pairs without deleting persisted history; an invalid database stops startup.
+- The schema is version 1: one row per complete exchange with a stable integer ID, UTC creation time, original user prompt, final answer and `tool_backed` marker. The database holds up to 500 completed pairs and rejects prompts over 4096 bytes or final answers over 32 KiB. Enabled startup restores the newest five before IPC starts; prompt budgeting can omit older pairs without deleting persisted history. Unknown schemas and corrupt databases are rejected without reset or migration.
+- `memory list [before-id]` and the popup inspector show ten records per page, newest first, with at most 48 bytes of each prompt/answer preview. `memory delete <id>` and popup deletion require user confirmation and the daemon's one-use approval. Deletion removes one complete row transactionally and rebuilds enabled working history from surviving saved pairs before another Ask. A missing ID is an error. With writes disabled, existing saved data can still be listed/deleted; a missing database reports an error and is never created by those commands. Disabled working history is not hydrated from storage.
+- Deletion is a logical SQLite deletion, not guaranteed secure wiping of journal files, backups or filesystem remnants. No automatic backup or migration exists; preserve a separate backup before any future schema move. SQLite is not encryption.
 - Never commit live `config.env`, `memory.db`, or log data. Provide an example config without secrets when implementing this feature, plus suitable ignore rules and a migration/backup story before supporting moves.
-- MVP 3 includes basic inspect/delete and bounded restore. Add correction, private-mode policy and richer retention before offering stronger memory guarantees. SQLite itself is not encryption.
+- MVP 3 includes basic inspect/delete and bounded restore. Add correction, private-mode policy and richer retention before offering stronger memory guarantees.
 
 ## Course integration and verification
 
 - **MVP 1:** use existing configuration and IPC while building the visible desktop slice. A model-server context limit still needs a real-model check.
-- **MVP 3:** `MemoryStore::open_at` opens an existing private parent; when enabled, `open_for_paths` creates only the application directory at daemon startup. The store checks ownership, modes, path types, corruption and schema version without data loss. Completed successful exchanges are inserted and old complete rows pruned in one transaction. Startup restores the newest five complete pairs; inspection and deletion controls remain future work.
+- **MVP 3:** `MemoryStore::open_at` opens an existing private parent; when enabled, `open_for_paths` creates only the application directory at daemon startup. The store checks ownership, modes, path types, corruption and schema version without data loss. Completed successful exchanges are inserted and old complete rows pruned in one transaction. Startup restores the newest five; typed owner-only IPC supports bounded inspection and one-ID deletion with immediate working-context rebuild.
 - **Later:** decide whether environment overrides are needed; verify service startup from any working directory and harden file ownership/permissions.
 
-This stage creates no real agent-home files. See [ARCHITECTURE.md](ARCHITECTURE.md), [MEMORY.md](MEMORY.md), [ROADMAP.md](ROADMAP.md), [COURSE.md](COURSE.md), [../AGENTS.md](../AGENTS.md), and [../README.md](../README.md).
+Automated tests and isolated qualification use temporary agent homes; the installed service was not replaced. See [ARCHITECTURE.md](ARCHITECTURE.md), [MEMORY.md](MEMORY.md), [ROADMAP.md](ROADMAP.md), [COURSE.md](COURSE.md), [../AGENTS.md](../AGENTS.md), and [../README.md](../README.md).

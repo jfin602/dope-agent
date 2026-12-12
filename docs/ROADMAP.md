@@ -4,11 +4,11 @@
 
 Build one local-first assistant for Linux Mint/X11. A configurable global shortcut summons a small popup; the user types a request, sees a local model response, and can dismiss and reopen the popup without resetting the daemon's working conversation. The daemon owns conversation state. Clients are replaceable; there is no mandatory chat or session selector.
 
-**Implemented in source:** the `run`, `ask`, `ask --file`, `ping`, `uptime`, `help`, `version`, and `desktop` commands; one daemon with JSON-over-Unix-socket IPC; blocking requests to a configured local chat-completion endpoint; a five-exchange in-memory history; and bounded prompt selection that preserves the latest request. A selected-file command requires a successful authorized `read` before accepting a model answer; `inspect`, `open` and `write` are also implemented in source. `config.env` loading and path derivation exist, but config-file creation and a tracked service unit do not; the IPC socket is now mode 0600 and checks the same-user peer. The user has an installed desktop executable and Cinnamon shortcut; this pass has not installed its new source build. See [ARCHITECTURE.md](ARCHITECTURE.md).
+**Implemented in source:** the `run`, `ask`, `ask --file`, `memory list/delete`, `ping`, `uptime`, `help`, `version`, and `desktop` commands; one daemon with JSON-over-Unix-socket IPC; blocking requests to a configured local chat-completion endpoint; a five-exchange in-memory history; and bounded prompt selection that preserves the latest request. A selected-file command requires a successful authorized `read` before accepting a model answer; `inspect`, `open` and `write` are also implemented in source. `config.env` loading and path derivation exist, but config-file creation and a tracked service unit do not; the IPC socket is mode 0600 and checks the same-user peer. The user has an installed desktop executable and Cinnamon shortcut; this pass has not installed its new source build. See [ARCHITECTURE.md](ARCHITECTURE.md).
 
 **UI decision:** Slint is selected for the real desktop interface from the first lesson; do not build a disposable Zenity dialog first. The .slint layer renders the GUI, Rust handles window logic/IPC, and the existing daemon handles inference. See [Slint's Rust integration guide](https://docs.slint.dev/latest/docs/rust/slint/).
 
-**First functional vertical slice:** Slint popup → existing IPC → local LLM → visible response in the same window. The window controls and activation path are implemented; full live model and installed-desktop acceptance is still open. Opt-in completed-exchange SQLite writes and bounded restart recall are present; voice and topic routing follow later milestones. Controlled actions are now in the source.
+**First functional vertical slice:** Slint popup → existing IPC → local LLM → visible response in the same window. The window controls and activation path are implemented; full live model and installed-desktop acceptance is still open. MVP 3 opt-in SQLite writes, bounded restart recall and user-controlled inspection/deletion are present; voice and topic routing follow later milestones. Controlled actions are now in the source.
 
 | Status for the first slice | Requirements |
 | --- | --- |
@@ -16,7 +16,7 @@ Build one local-first assistant for Linux Mint/X11. A configurable global shortc
 | Verified by automated checks | Formatting, all-target compile, strict Clippy, and 31 tests passed in the MVP 1 completion pass; the mock provider test now passes |
 | Verified on Cinnamon/X11 in this source build | Corner placement, header drag, independent Pin/Sticky X11 states, visible Sticky window on Workspace 2, normal workspace behavior after disabling Sticky, and hide/reopen of the same desktop process with Pin/Sticky restored |
 | Still awaiting acceptance | A live local-model response in this desktop build, slow-request and failure interactions, installed-binary requalification, and the user's actual Cinnamon shortcut with this build |
-| Deferred from MVP 1 | Memory controls, voice, topic routing, summaries, embeddings, environment observation and speculative GUI frameworks |
+| Deferred from MVP 1 | Voice, topic routing, summaries, embeddings, environment observation and speculative GUI frameworks; memory controls were added in MVP 3 |
 
 ## MVP milestones
 
@@ -38,7 +38,7 @@ Voice, speech synthesis, topic routing, summaries, semantic facts, embeddings, p
 - **IPC:** reuse `src/ipc.rs::request`, `Request::Ask` and `Response`. The daemon alone owns conversation context; hiding or closing the popup must not clear it. No protocol redesign for the first desktop slice.
 - **Activation:** an existing Cinnamon custom shortcut runs `dope-agent desktop`; a second invocation toggles the existing process through its activation socket. Installing a new executable does not replace that running desktop process.
 - **Responsiveness:** block-free Slint UI event loop. Run the existing synchronous IPC Ask on a worker thread, then deliver the result through a UI-safe mechanism; surface busy/connection/provider/oversize errors. Ask can wait up to 150 seconds.
-- **Build order:** MVP 1 source features are present. Finish the remaining live and installed-desktop acceptance separately. MVP 2 source work and the MVP 3 schema/open, opt-in write and bounded restore stages were explicitly authorized. The next hands-on learner checkpoint is inspect/delete controls. MVP 1 acceptance does not block MVP 2 learning.
+- **Build order:** MVP 1 source features are present. Finish the remaining live and installed-desktop acceptance separately. MVP 2 source work and MVP 3 persistence, restore and inspect/delete stages were explicitly authorized. The next hands-on learner checkpoint is MVP 4.1. Earlier live/installed qualification gaps remain visible.
 
 Reference docs: [Window properties](https://docs.slint.dev/latest/docs/slint/reference/window/window/), [WindowMoveArea](https://docs.slint.dev/latest/docs/slint/reference/window/windowmovearea/), [Rust window positioning](https://docs.slint.dev/latest/docs/rust/slint/struct.Window).
 
@@ -51,7 +51,11 @@ The CLI-to-provider path exists. Existing IPC frames are capped at 4096 bytes; a
 - **Limits:** four tool rounds, eight calls, 64 KiB provider reply, 8192-byte argument string/result, 4096-byte read prefix, 2048-byte write content and a conservative full-request budget check. Complete call/result pairs stay transient; previous tool-backed answers are omitted from later tool-enabled turns.
 - **Permissions:** selected paths come from an authenticated same-user IPC client, never from model text. `open` and `write` require precise one-use approval with a 60-second expiry. No arbitrary shell tool.
 - **Evidence:** all-target source checks and 60 tests passed. An isolated live LM Studio run completed selected README read and system inspection, denied a write without a file, and approved a temporary note whose bytes were verified. Approved launch and post-fix repeated graphical turns remain unqualified; source-build Slint path entry and write approval/denial were exercised on Cinnamon/X11; the installed daemon has not been replaced. See [TOOLS.md](TOOLS.md).
-- **Next course phase:** MVP 3.3 adds inspect/delete controls. Bounded startup restore from the opt-in SQLite store is implemented in source.
+- **Next course phase:** MVP 4.1 polishes status and cancellation. MVP 3 memory controls are user-initiated IPC operations, separate from the four model-facing tools.
+
+## MVP 3 qualification (2026-12-12)
+
+The source-built daemon saved two synthetic complete exchanges in an isolated home; the CLI listed bounded previews, denied non-interactive deletion, accepted a one-use terminal confirmation, removed the selected pair from the next provider prompt, and kept it absent after daemon restart. Mock-provider capture verified exact prompt contents. A separate isolated Ask reached the loaded LM Studio Gemma 4 model and created a saved row. On Mint/Cinnamon/X11, the source-built Slint popup displayed a saved preview, cancellation preserved it, and confirmed deletion removed it from the view and database. Automated tests cover ordering, prompt budgeting, transaction rollback, tool-backed flags and existing action behavior. This meets MVP 3's basic persistence/restore/delete gate. The installed desktop/service, actual shortcut and live-model recall after restart remain unqualified.
 
 ## Locked local filesystem decision
 
