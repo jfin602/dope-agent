@@ -1,6 +1,6 @@
 # MVP 4 — voice experience prompt stack
 
-Status: P1 PASS for source and isolated live runtime probes; P2–P7 WAITING, 2026-12-12. Baseline MVP 3 basic persistence is qualified; prior installed/native/live gaps remain. Read [product principles](../../PRINCIPLES.md), [voice contract](../../VOICE.md), [configuration](../../CONFIG.md), and the [orchestration progress log](qualification/orchestration-progress.md). The owner explicitly authorized sequential execution and boundary commits for this run. A blocked gate stops progression; mock-only work never counts as live acceptance.
+Status: P1 PASS; P2 PASS by owner acceptance; P3–P7 WAITING, 2026-12-12. P2 source checks and an isolated monitor-input spoken preview passed. The earlier physical microphone attempt returned an empty final and remains documented; the owner then accepted the P2 gate and directed progression. Baseline MVP 3 basic persistence is qualified; prior installed/native/live gaps remain. Read [product principles](../../PRINCIPLES.md), [voice contract](../../VOICE.md), [configuration](../../CONFIG.md), and the [orchestration progress log](qualification/orchestration-progress.md). The owner explicitly authorized sequential execution and boundary commits for this run. A blocked gate stops progression; mock-only work never counts as live acceptance.
 
 | Prompt | Lessons | Gate |
 | --- | --- | --- |

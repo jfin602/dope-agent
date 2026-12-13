@@ -147,6 +147,12 @@ fn exact_url(value: &str, route: &str) -> io::Result<Url> {
 }
 
 impl VoiceConfig {
+    pub(crate) fn enabled(&self) -> bool {
+        self.enabled
+    }
+    pub(crate) fn input_device(&self) -> &str {
+        &self.input
+    }
     pub(crate) fn capability_report(&self) -> String {
         if !self.enabled {
             return "Voice disabled; text Ask remains available".to_owned();

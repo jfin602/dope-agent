@@ -1,5 +1,7 @@
 use slint::{ComponentHandle, ModelRc, VecModel};
+use std::cell::RefCell;
 use std::io;
+use std::rc::Rc;
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicU64, Ordering},
@@ -7,6 +9,7 @@ use std::sync::{
 };
 
 use crate::protocol::{MemoryEntry, Request, Response};
+use crate::voice_capture::{Capture, Phase, VoiceState};
 
 mod activation;
 mod x11_position;
@@ -210,6 +213,23 @@ fn should_apply_result(active_id: u64, result_id: u64, state: &str) -> bool {
 pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
     let window = AssistantWindow::new()?;
     let pending = Arc::new(Mutex::new(None::<mpsc::Sender<bool>>));
+    let voice_state = Arc::new(Mutex::new(VoiceState::new()));
+    let voice_capture = Rc::new(RefCell::new(None::<(u64, Capture)>));
+    let voice_config = crate::config::AgentPaths::new()
+        .map_err(io::Error::other)
+        .and_then(|paths| crate::config::AgentConfig::load(&paths))
+        .map(|settings| settings.voice);
+    let voice_config = match voice_config {
+        Ok(config) if config.enabled() => {
+            window.set_voice_available(true);
+            Some(config)
+        }
+        Ok(_) => None,
+        Err(error) => {
+            window.set_voice_status(format!("Voice unavailable: {error}").into());
+            None
+        }
+    };
 
     let _activation_guard = match activation::start(window.as_weak())? {
         activation::Startup::AlreadyRunning => {
@@ -224,7 +244,15 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     let close_window = window.as_weak();
     let close_pending = pending.clone();
+    let close_voice_state = voice_state.clone();
+    let close_voice_capture = voice_capture.clone();
     window.on_close_window(move || {
+        close_voice_state.lock().unwrap().cancel();
+        if let Some((_, capture)) = close_voice_capture.borrow_mut().take() {
+            let _ = std::thread::Builder::new()
+                .name("voice-close".into())
+                .spawn(move || capture.cancel());
+        }
         if let Some(sender) = close_pending.lock().ok().and_then(|mut p| p.take()) {
             let _ = sender.send(false);
         }
@@ -236,6 +264,116 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
         if let Some(ui) = close_window.upgrade() {
             ui.set_memory_open(false);
             ui.set_memory_confirming(false);
+            ui.set_voice_state("idle".into());
+        }
+    });
+
+    let press_window = window.as_weak();
+    let press_state = voice_state.clone();
+    let press_capture = voice_capture.clone();
+    let press_config = voice_config.clone();
+    window.on_voice_press(move || {
+        let Some(config) = press_config.as_ref() else {
+            return;
+        };
+        let Some(ui) = press_window.upgrade() else {
+            return;
+        };
+        if ui.get_inference_state() == "processing" || ui.get_inference_state() == "approval" {
+            return;
+        }
+        let Some(id) = press_state.lock().unwrap().press() else {
+            return;
+        };
+        ui.set_voice_preview("".into());
+        ui.set_voice_status("".into());
+        match Capture::start(config.input_device()) {
+            Ok(capture) => {
+                *press_capture.borrow_mut() = Some((id, capture));
+                ui.set_voice_state("listening".into());
+                let timer_window = press_window.clone();
+                let timer_state = press_state.clone();
+                slint::Timer::single_shot(std::time::Duration::from_secs(30), move || {
+                    if timer_state.lock().unwrap().is(id, Phase::Listening)
+                        && let Some(ui) = timer_window.upgrade()
+                    {
+                        ui.invoke_voice_release();
+                    }
+                });
+            }
+            Err(error) => {
+                press_state.lock().unwrap().fail(id);
+                ui.set_voice_state("error".into());
+                ui.set_voice_status(format!("Microphone unavailable: {error}").into());
+            }
+        }
+    });
+
+    let release_window = window.as_weak();
+    let release_state = voice_state.clone();
+    let release_capture = voice_capture.clone();
+    let release_config = voice_config.clone();
+    window.on_voice_release(move || {
+        let Some((id, capture)) = release_capture.borrow_mut().take() else {
+            return;
+        };
+        if !release_state.lock().unwrap().release(id) {
+            capture.cancel();
+            return;
+        }
+        let Some(ui) = release_window.upgrade() else {
+            capture.cancel();
+            return;
+        };
+        ui.set_voice_state("transcribing".into());
+        let worker_window = release_window.clone();
+        let worker_state = release_state.clone();
+        let config = release_config.as_ref().unwrap().clone();
+        let spawn = std::thread::Builder::new()
+            .name("voice-transcribe".into())
+            .spawn(move || {
+                let result = capture.stop().and_then(|wav| config.transcribe(&wav));
+                let _ = worker_window.upgrade_in_event_loop(move |ui| {
+                    if !worker_state.lock().unwrap().complete(id, result.is_ok()) {
+                        return;
+                    }
+                    match result {
+                        Ok(text) => {
+                            ui.set_voice_preview(text.into());
+                            ui.set_voice_status("Review transcript; it was not sent.".into());
+                            ui.set_voice_state("preview".into());
+                        }
+                        Err(error) => {
+                            ui.set_voice_status(
+                                format!("Voice transcription failed: {error}").into(),
+                            );
+                            ui.set_voice_state("error".into());
+                        }
+                    }
+                });
+            });
+        if let Err(error) = spawn {
+            release_state.lock().unwrap().fail(id);
+            ui.set_voice_state("error".into());
+            ui.set_voice_status(format!("Could not start transcription: {error}").into());
+        }
+    });
+
+    let cancel_window = window.as_weak();
+    let cancel_state = voice_state.clone();
+    let cancel_capture = voice_capture.clone();
+    window.on_voice_cancel(move || {
+        cancel_state.lock().unwrap().cancel();
+        if let Some((_, capture)) = cancel_capture.borrow_mut().take() {
+            let _ = std::thread::Builder::new()
+                .name("voice-cancel".into())
+                .spawn(move || capture.cancel());
+        }
+        if let Some(ui) = cancel_window.upgrade() {
+            ui.set_voice_state("idle".into());
+            ui.set_voice_status(
+                "Voice capture stopped; any in-flight transcription is ignored.".into(),
+            );
         }
     });
 

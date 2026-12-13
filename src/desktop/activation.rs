@@ -170,6 +170,11 @@ pub(super) fn start(window: slint::Weak<super::AssistantWindow>) -> io::Result<S
                         Ok(()) if &command == TOGGLE => {
                             if let Err(error) = window.upgrade_in_event_loop(|ui| {
                                 let result = if ui.window().is_visible() {
+                                    if ui.get_voice_state() == "listening"
+                                        || ui.get_voice_state() == "transcribing"
+                                    {
+                                        ui.invoke_voice_cancel();
+                                    }
                                     ui.window().hide()
                                 } else {
                                     let shown = ui.window().show();

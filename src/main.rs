@@ -10,6 +10,7 @@ mod memory;
 mod protocol;
 mod tools;
 mod voice;
+mod voice_capture;
 
 use agent::Agent;
 use std::env;

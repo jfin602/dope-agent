@@ -25,6 +25,9 @@ export component AssistantWindow inherits Window {
     callback load-memory();
     callback more-memory();
     callback delete-memory();
+    callback voice-press();
+    callback voice-release();
+    callback voice-cancel();
     focus-input => { input.focus(); }
     in-out property <bool> pinned: false;
     in-out property <bool> sticky: false;
@@ -43,11 +46,16 @@ export component AssistantWindow inherits Window {
     in-out property <string> memory-status: "";
     in-out property <string> memory-selected-id: "";
     in-out property <string> memory-next-before: "";
+    in-out property <bool> voice-available: false;
+    in-out property <string> voice-state: "idle";
+    in-out property <string> voice-preview: "";
+    in-out property <string> voice-status: "";
     in-out property <[MemoryRow]> memory-rows: [];
     private property <string> transcript-text:
         (root.approval-summary == "" ? "" : "ACTION APPROVAL\n" + root.approval-summary + "\n\n")
         + (root.user-message == "" ? "" : "YOU\n" + root.user-message + "\n\n")
-        + (root.reply == "" ? "" : "DOPE AGENT\n" + root.reply);
+        + (root.reply == "" ? "" : "DOPE AGENT\n" + root.reply + "\n\n")
+        + (root.voice-preview == "" ? "" : "VOICE PREVIEW (not sent)\n" + root.voice-preview);
 
     changed reply => { response-scroll.content-y = 0px; }
 
@@ -211,7 +219,7 @@ export component AssistantWindow inherits Window {
         border-radius: 10px;
         clip: true;
 
-        if root.reply == "" && root.user-message == "" && root.approval-summary == "": VerticalLayout {
+        if root.reply == "" && root.user-message == "" && root.approval-summary == "" && root.voice-preview == "": VerticalLayout {
             padding: 20px;
             spacing: 7px;
             alignment: center;
@@ -236,7 +244,7 @@ export component AssistantWindow inherits Window {
             y: 12px;
             width: parent.width - 24px;
             height: parent.height - 24px;
-            visible: root.reply != "" || root.user-message != "" || root.approval-summary != "";
+            visible: root.reply != "" || root.user-message != "" || root.approval-summary != "" || root.voice-preview != "";
 
             transcript-input := TextInput {
                 width: parent.width - 12px;
@@ -392,8 +400,8 @@ export component AssistantWindow inherits Window {
         y: root.height - 84px;
         width: root.width - 36px;
         height: 19px;
-        text: root.inference-state == "approval" ? "Approve or deny this exact action (expires in 60s)" : (root.inference-state == "processing" ? "Thinking..." : root.status);
-        color: root.inference-state == "error" ? #f1a5a5 : #929eaf;
+        text: root.inference-state == "approval" ? "Approve or deny this exact action (expires in 60s)" : (root.voice-state == "listening" ? "Listening... release to transcribe" : (root.voice-state == "transcribing" ? "Transcribing..." : (root.inference-state == "processing" ? "Thinking..." : (root.voice-status != "" ? root.voice-status : root.status))));
+        color: root.voice-state == "error" || root.inference-state == "error" ? #f1a5a5 : #929eaf;
         font-size: 11px;
         vertical-alignment: center;
         overflow: elide;
@@ -411,7 +419,7 @@ export component AssistantWindow inherits Window {
 
         if input.text == "": Text {
             x: 14px;
-            width: parent.width - 72px;
+            width: parent.width - 112px;
             height: parent.height;
             text: "Ask anything...";
             color: #929eaf;
@@ -421,7 +429,7 @@ export component AssistantWindow inherits Window {
 
         input := TextInput {
             x: 14px;
-            width: parent.width - 72px;
+            width: parent.width - 112px;
             height: parent.height;
             color: #f2f4f8;
             font-size: 13px;
@@ -431,6 +439,46 @@ export component AssistantWindow inherits Window {
                 if (self.text != "" && root.inference-state != "processing" && root.inference-state != "approval") {
                     root.submit(self.text);
                     self.text = "";
+                }
+            }
+        }
+
+        Rectangle {
+            x: parent.width - 82px;
+            y: 7px;
+            width: 32px;
+            height: 32px;
+            border-radius: 7px;
+            background: root.voice-state == "listening" ? #b14f55 : (voice-touch.has-hover && root.voice-available ? #8ea3e9 : #363d49);
+            accessible-role: button;
+            accessible-label: !root.voice-available ? "Voice unavailable" : (root.voice-state == "listening" ? "Finish recording" : (root.voice-state == "transcribing" ? "Cancel transcription" : "Start listening"));
+            accessible-action-default => {
+                if (root.voice-available && root.inference-state != "processing" && root.inference-state != "approval") {
+                    if (root.voice-state == "listening") { root.voice-release(); }
+                    else if (root.voice-state == "transcribing") { root.voice-cancel(); }
+                    else { root.voice-press(); }
+                }
+            }
+
+            Text {
+                text: "🎙";
+                color: root.voice-available ? #f2f4f8 : #687282;
+                font-size: 16px;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+
+            voice-touch := TouchArea {
+                enabled: root.voice-available && root.inference-state != "processing" && root.inference-state != "approval";
+                pointer-event(event) => {
+                    if (event.kind == PointerEventKind.down) {
+                        if (root.voice-state == "transcribing") { root.voice-cancel(); }
+                        else { root.voice-press(); }
+                    } else if (event.kind == PointerEventKind.up) {
+                        if (root.voice-state == "listening") { root.voice-release(); }
+                    } else if (event.kind == PointerEventKind.cancel) {
+                        root.voice-cancel();
+                    }
                 }
             }
         }
