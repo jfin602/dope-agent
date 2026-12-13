@@ -23,6 +23,12 @@ pub enum Request {
         read_path: Option<String>,
         write_path: Option<String>,
     },
+    CancelTurn {
+        turn_id: u64,
+    },
+    TurnStatus {
+        turn_id: u64,
+    },
     MemoryList {
         before_id: Option<i64>,
     },
@@ -56,6 +62,10 @@ pub enum Response {
         event_id: u64,
         event: StreamEvent,
     },
+    TurnStatus {
+        turn_id: u64,
+        state: TurnState,
+    },
     Approval {
         id: String,
         summary: String,
@@ -70,6 +80,15 @@ pub enum Response {
     Error {
         message: String,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnState {
+    Active,
+    CancelRequested,
+    Settled,
+    Unknown,
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -89,7 +108,7 @@ pub struct Decision {
 
 #[cfg(test)]
 mod tests {
-    use super::{MemoryEntry, Request, Response, StreamEvent};
+    use super::{MemoryEntry, Request, Response, StreamEvent, TurnState};
 
     #[test]
     fn requests_round_trip() {
@@ -114,6 +133,8 @@ mod tests {
                 read_path: None,
                 write_path: None,
             },
+            Request::CancelTurn { turn_id: 9 },
+            Request::TurnStatus { turn_id: 9 },
             Request::MemoryList {
                 before_id: Some(21),
             },
@@ -139,6 +160,10 @@ mod tests {
                 turn_id: 9,
                 event_id: 1,
                 event: StreamEvent::Delta { text: "Hi".into() },
+            },
+            Response::TurnStatus {
+                turn_id: 9,
+                state: TurnState::CancelRequested,
             },
             Response::Approval {
                 id: "one-use".into(),

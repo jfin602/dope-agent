@@ -1,6 +1,7 @@
 //! Bounded OpenAI-style SSE assembly. Only final, complete tool batches leave this module.
 
 use std::io::{self, BufRead, Read};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde_json::Value;
 
@@ -43,6 +44,7 @@ fn append_field(target: &mut String, value: Option<&str>, limit: usize) -> io::R
 pub(super) fn decode<R: BufRead>(
     reader: &mut R,
     answer_only: bool,
+    cancelled: Option<&AtomicBool>,
     on_answer: &mut dyn FnMut(&str) -> io::Result<()>,
 ) -> io::Result<StreamOutput> {
     let mut wire_bytes = 0;
@@ -53,12 +55,24 @@ pub(super) fn decode<R: BufRead>(
     let mut finish = None::<String>;
     let mut done = false;
     loop {
+        if cancelled.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "Model stream cancelled",
+            ));
+        }
         line.clear();
         let read = reader
             .take((MAX_LINE + 1) as u64)
             .read_until(b'\n', &mut line)?;
         if read == 0 {
             break;
+        }
+        if cancelled.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "Model stream cancelled",
+            ));
         }
         wire_bytes += read;
         if wire_bytes > MAX_WIRE || read > MAX_LINE || !line.ends_with(b"\n") {
@@ -184,10 +198,15 @@ mod tests {
 
     fn parse(bytes: &[u8]) -> io::Result<(StreamOutput, String)> {
         let mut emitted = String::new();
-        let result = decode(&mut BufReader::with_capacity(1, bytes), true, &mut |text| {
-            emitted.push_str(text);
-            Ok(())
-        })?;
+        let result = decode(
+            &mut BufReader::with_capacity(1, bytes),
+            true,
+            None,
+            &mut |text| {
+                emitted.push_str(text);
+                Ok(())
+            },
+        )?;
         Ok((result, emitted))
     }
 
@@ -203,13 +222,34 @@ mod tests {
     fn unclassified_stream_keeps_answer_for_final_only() {
         let bytes = b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Final text.\"}}]}\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
         let mut emitted = String::new();
-        let result = decode(&mut BufReader::new(&bytes[..]), false, &mut |delta| {
+        let result = decode(&mut BufReader::new(&bytes[..]), false, None, &mut |delta| {
             emitted.push_str(delta);
             Ok(())
         })
         .unwrap();
         assert!(emitted.is_empty());
         assert_eq!(result.content.as_deref(), Some("Final text."));
+    }
+
+    #[test]
+    fn cancellation_rejects_complete_tail_after_first_delta() {
+        let bytes = b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"First.\"}}]}\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\" Second.\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+        let cancelled = AtomicBool::new(false);
+        let mut emitted = String::new();
+        let error = decode(
+            &mut BufReader::new(&bytes[..]),
+            true,
+            Some(&cancelled),
+            &mut |delta| {
+                emitted.push_str(delta);
+                cancelled.store(true, Ordering::Release);
+                Ok(())
+            },
+        )
+        .err()
+        .unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+        assert_eq!(emitted, "First.");
     }
 
     #[test]

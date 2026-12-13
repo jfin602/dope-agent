@@ -246,6 +246,16 @@ fn handle_client(
                 }
             }
 
+            Ok(Request::CancelTurn { turn_id }) => Response::TurnStatus {
+                turn_id,
+                state: crate::inference::cancel_turn(turn_id),
+            },
+
+            Ok(Request::TurnStatus { turn_id }) => Response::TurnStatus {
+                turn_id,
+                state: crate::inference::turn_status(turn_id),
+            },
+
             Ok(Request::Ask { prompt }) => match crate::inference::ask_selected(
                 config.as_ref(),
                 &prompt,
@@ -419,6 +429,7 @@ fn stream_ask(
     let first_answer = Cell::new(false);
     let result = crate::inference::ask_selected_stream(
         config,
+        turn_id,
         prompt,
         read_path.map(Path::new),
         write_path.map(Path::new),
@@ -811,6 +822,50 @@ mod tests {
         .unwrap_err();
         assert_eq!(approvals, 1);
         assert!(error.to_string().contains("out-of-order"));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn stream_disconnect_after_delta_is_not_a_completed_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stream-disconnect.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = thread::spawn(move || {
+            let (mut wire, _) = listener.accept().unwrap();
+            let _ = read_frame(&wire).unwrap();
+            write_response(
+                &mut wire,
+                &Response::Stream {
+                    turn_id: 78,
+                    event_id: 1,
+                    event: StreamEvent::Delta {
+                        text: "Unfinished".into(),
+                    },
+                },
+            )
+            .unwrap();
+        });
+        let mut delta = String::new();
+        let error = request_stream_at_with_approval(
+            &Request::AskStream {
+                turn_id: 78,
+                prompt: "test".into(),
+                read_path: None,
+                write_path: None,
+            },
+            &path,
+            &mut |_, _| panic!("No approval expected"),
+            &mut |text| {
+                delta.push_str(text);
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(delta, "Unfinished");
+        assert!(matches!(
+            error.kind(),
+            std::io::ErrorKind::InvalidData | std::io::ErrorKind::UnexpectedEof
+        ));
         server.join().unwrap();
     }
 

@@ -2,15 +2,18 @@ mod provider;
 mod request;
 mod stream;
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 use std::{error::Error, io};
 
 use crate::config::AgentConfig;
 use crate::context::agent_context::{AgentContext, ChatMessage};
 use crate::memory::MemoryStore;
-use crate::protocol::Response;
+use crate::protocol::{Response, TurnState};
 use crate::tools::read::ReadGrant;
 
 type AgentResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
@@ -68,7 +71,7 @@ pub(crate) fn ask_selected(
         prompt,
         read_path,
         write_path,
-        false,
+        None,
         confirm,
         &mut |_| Ok(()),
     )
@@ -76,6 +79,7 @@ pub(crate) fn ask_selected(
 
 pub(crate) fn ask_selected_stream(
     config: &AgentConfig,
+    turn_id: u64,
     prompt: &str,
     read_path: Option<&Path>,
     write_path: Option<&Path>,
@@ -83,7 +87,13 @@ pub(crate) fn ask_selected_stream(
     on_answer: &mut dyn FnMut(&str) -> io::Result<()>,
 ) -> AgentResult<String> {
     ask_selected_inner(
-        config, prompt, read_path, write_path, true, confirm, on_answer,
+        config,
+        prompt,
+        read_path,
+        write_path,
+        Some(turn_id),
+        confirm,
+        on_answer,
     )
 }
 
@@ -92,13 +102,16 @@ fn ask_selected_inner(
     prompt: &str,
     read_path: Option<&Path>,
     write_path: Option<&Path>,
-    streaming: bool,
+    turn_id: Option<u64>,
     confirm: &mut dyn FnMut(&str) -> io::Result<bool>,
     on_answer: &mut dyn FnMut(&str) -> io::Result<()>,
 ) -> AgentResult<String> {
     let _turn_guard = TURN_LOCK
         .lock()
         .map_err(|_| io::Error::other("Agent turn lock poisoned"))?;
+    let lease = turn_id.map(TurnLease::start).transpose()?;
+    let cancelled = lease.as_ref().map(|lease| lease.cancelled.as_ref());
+    ensure_active(cancelled)?;
     let mut grant = read_path.map(ReadGrant::from_user_selection).transpose()?;
     let mut selected_prompt = prompt.to_owned();
     if let Some(path) = read_path {
@@ -138,10 +151,35 @@ fn ask_selected_inner(
         write_path,
         AgentRun {
             other_tools: true,
-            on_answer: streaming.then_some(on_answer),
+            on_answer: turn_id.map(|_| on_answer as &mut AnswerSink<'_>),
+            cancelled,
         },
         confirm,
     )?;
+    // Hold cancellation out of the short commit section so a completed pair is never half-cancelled.
+    let _commit_guard = if turn_id.is_some() {
+        Some(
+            TURNS
+                .lock()
+                .map_err(|_| io::Error::other("Turn state poisoned"))?,
+        )
+    } else {
+        None
+    };
+    if cancelled.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+        let actions = answer
+            .lines()
+            .next()
+            .filter(|line| {
+                line.starts_with("Verified actions:") || line.starts_with("Action outcomes:")
+            })
+            .unwrap_or("");
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            format!("Turn cancelled before completion. {actions}"),
+        )
+        .into());
+    }
     if persistable && config.memory_enabled {
         let store = config
             .memory
@@ -204,6 +242,7 @@ type AnswerSink<'a> = dyn FnMut(&str) -> io::Result<()> + 'a;
 struct AgentRun<'a> {
     other_tools: bool,
     on_answer: Option<&'a mut AnswerSink<'a>>,
+    cancelled: Option<&'a AtomicBool>,
 }
 
 fn run_agent_with_status(
@@ -230,6 +269,7 @@ fn run_agent_with_status(
     let mut action_failed = false;
     let run = (|| -> AgentResult<String> {
         loop {
+            ensure_active(options.cancelled)?;
             let mut enabled = Vec::new();
             if grant.is_some() && !read_succeeded {
                 enabled.push("read");
@@ -269,11 +309,13 @@ fn run_agent_with_status(
                     &body,
                     rounds,
                     config.stream_reasoning_effort.as_deref(),
+                    options.cancelled,
                     on_answer,
                 )?
             } else {
                 provider::complete(&config.endpoint, &body, rounds)?
             };
+            ensure_active(options.cancelled)?;
             match reply {
                 provider::ProviderReply::Text(text) => {
                     if grant.is_some() && !read_succeeded {
@@ -358,6 +400,7 @@ fn run_agent_with_status(
                     }
                     let mut results = Vec::new();
                     for (call, item) in calls.iter().zip(checked) {
+                        ensure_active(options.cancelled)?;
                         let result = match item {
                             CheckedCall::Read(name) => {
                                 let (content, truncated) = crate::tools::read::read_prefix(
@@ -373,6 +416,7 @@ fn run_agent_with_status(
                             }
                             CheckedCall::Open(destination, summary) => {
                                 if confirm(&summary)? {
+                                    ensure_active(options.cancelled)?;
                                     match crate::tools::open::execute(&destination) {
                                         Ok(message) => {
                                             serde_json::json!({"ok":true,"message":message})
@@ -388,6 +432,7 @@ fn run_agent_with_status(
                             CheckedCall::Write(proposal, summary) => {
                                 write_attempted = true;
                                 if confirm(&summary)? {
+                                    ensure_active(options.cancelled)?;
                                     match crate::tools::write::execute(proposal) {
                                         Ok(message) => {
                                             serde_json::json!({"ok":true,"message":message})
@@ -438,6 +483,22 @@ fn run_agent_with_status(
     })();
     match run {
         Ok(text) => Ok((text, !action_failed)),
+        Err(error)
+            if options
+                .cancelled
+                .is_some_and(|flag| flag.load(Ordering::Acquire)) =>
+        {
+            let outcomes = if action_outcomes.is_empty() {
+                String::new()
+            } else {
+                format!(" Already executed actions: {}.", action_outcomes.join("; "))
+            };
+            Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                format!("Turn cancelled locally; backend termination unverified.{outcomes} Stream result: {error}"),
+            )
+            .into())
+        }
         Err(error) if !action_outcomes.is_empty() => Ok((
             format!(
                 "Action outcomes: {}; agent continuation failed: {error}",
@@ -468,6 +529,7 @@ fn run_agent(
         AgentRun {
             other_tools,
             on_answer: None,
+            cancelled: None,
         },
         confirm,
     )
@@ -494,6 +556,103 @@ fn run_read_agent(
 
 static TURN_LOCK: Mutex<()> = Mutex::new(());
 
+struct TrackedTurn {
+    id: u64,
+    cancelled: Arc<AtomicBool>,
+}
+
+#[derive(Default)]
+struct TurnTracker {
+    active: Option<TrackedTurn>,
+    settled: VecDeque<u64>,
+}
+
+static TURNS: Mutex<TurnTracker> = Mutex::new(TurnTracker {
+    active: None,
+    settled: VecDeque::new(),
+});
+
+struct TurnLease {
+    id: u64,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl TurnLease {
+    fn start(id: u64) -> io::Result<Self> {
+        let mut turns = TURNS
+            .lock()
+            .map_err(|_| io::Error::other("Turn state poisoned"))?;
+        if id == 0 || turns.active.is_some() {
+            return Err(io::Error::other("Invalid or occupied turn ID"));
+        }
+        let cancelled = Arc::new(AtomicBool::new(false));
+        turns.active = Some(TrackedTurn {
+            id,
+            cancelled: cancelled.clone(),
+        });
+        Ok(Self { id, cancelled })
+    }
+}
+
+impl Drop for TurnLease {
+    fn drop(&mut self) {
+        if let Ok(mut turns) = TURNS.lock()
+            && turns
+                .active
+                .as_ref()
+                .is_some_and(|active| active.id == self.id)
+        {
+            turns.active = None;
+            turns.settled.push_back(self.id);
+            if turns.settled.len() > 16 {
+                turns.settled.pop_front();
+            }
+        }
+    }
+}
+
+pub(crate) fn cancel_turn(id: u64) -> TurnState {
+    let Ok(turns) = TURNS.lock() else {
+        return TurnState::Unknown;
+    };
+    if let Some(active) = turns.active.as_ref().filter(|active| active.id == id) {
+        active.cancelled.store(true, Ordering::Release);
+        TurnState::CancelRequested
+    } else if turns.settled.contains(&id) {
+        TurnState::Settled
+    } else {
+        TurnState::Unknown
+    }
+}
+
+pub(crate) fn turn_status(id: u64) -> TurnState {
+    let Ok(turns) = TURNS.lock() else {
+        return TurnState::Unknown;
+    };
+    if let Some(active) = turns.active.as_ref().filter(|active| active.id == id) {
+        if active.cancelled.load(Ordering::Acquire) {
+            TurnState::CancelRequested
+        } else {
+            TurnState::Active
+        }
+    } else if turns.settled.contains(&id) {
+        TurnState::Settled
+    } else {
+        TurnState::Unknown
+    }
+}
+
+fn ensure_active(cancelled: Option<&AtomicBool>) -> io::Result<()> {
+    if cancelled.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+        Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "Turn cancellation requested",
+        ))
+    } else {
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -505,6 +664,24 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
     use std::thread;
     use std::time::Duration;
+
+    #[test]
+    fn exact_turn_cancel_only_settles_after_owner_drops() {
+        let _guard = TURN_LOCK.lock().unwrap();
+        let lease = TurnLease::start(90_001).unwrap();
+        assert_eq!(turn_status(90_001), TurnState::Active);
+        assert_eq!(cancel_turn(90_002), TurnState::Unknown);
+        assert!(ensure_active(Some(&lease.cancelled)).is_ok());
+        assert_eq!(cancel_turn(90_001), TurnState::CancelRequested);
+        assert_eq!(turn_status(90_001), TurnState::CancelRequested);
+        assert!(ensure_active(Some(&lease.cancelled)).is_err());
+        drop(lease);
+        assert_eq!(turn_status(90_001), TurnState::Settled);
+        let next = TurnLease::start(90_003).unwrap();
+        assert_eq!(turn_status(90_003), TurnState::Active);
+        drop(next);
+        assert_eq!(turn_status(90_001), TurnState::Settled);
+    }
 
     fn mock_request(stream: &mut TcpStream) -> serde_json::Value {
         stream
@@ -1589,6 +1766,7 @@ mod tests {
         let mut deltas = 0;
         let error = ask_selected_stream(
             &config,
+            1686,
             "Save a note",
             None,
             Some(&path),
@@ -1625,6 +1803,7 @@ mod tests {
         let mut deltas = String::new();
         let answer = ask_selected_stream(
             &config,
+            1722,
             "Hello",
             None,
             None,
@@ -1637,6 +1816,90 @@ mod tests {
         .unwrap();
         assert_eq!(deltas, "Hello 🌿.");
         assert_eq!(answer, deltas);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn cancelled_stream_does_not_save_pair_and_next_turn_runs() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let dir = private_tempdir();
+        let path = dir.path().join("memory.db");
+        let mut config = enabled_config(&listener, &path);
+        config.stream_reasoning_effort = Some("none".into());
+        let server = thread::spawn(move || {
+            for text in ["Discard this.", "Keep this."] {
+                let (mut wire, _) = listener.accept().unwrap();
+                let request = mock_request(&mut wire);
+                assert_eq!(request["stream"], true);
+                let content = serde_json::json!({"choices":[{"index":0,"delta":{"content":text}}]});
+                let finish =
+                    serde_json::json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]});
+                let body = format!("data: {content}\n\ndata: {finish}\n\ndata: [DONE]\n\n");
+                write!(wire, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            }
+        });
+        let error = ask_selected_stream(
+            &config,
+            90_010,
+            "first",
+            None,
+            None,
+            &mut |_| panic!("No approval expected"),
+            &mut |_| {
+                assert_eq!(cancel_turn(90_010), TurnState::CancelRequested);
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("cancelled"));
+        assert_eq!(turn_status(90_010), TurnState::Settled);
+        assert!(stored_rows(&path).is_empty());
+        let answer = ask_selected_stream(
+            &config,
+            90_011,
+            "second",
+            None,
+            None,
+            &mut |_| panic!("No approval expected"),
+            &mut |_| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(answer, "Keep this.");
+        assert_eq!(stored_rows(&path).len(), 1);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn cancellation_during_approval_prevents_selected_write() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let config = test_config(&listener);
+        let dir = private_tempdir();
+        let path = dir.path().join("never.txt");
+        let server = thread::spawn(move || {
+            let (mut wire, _) = listener.accept().unwrap();
+            let request = mock_request(&mut wire);
+            assert_eq!(request["stream"], true);
+            let delta = serde_json::json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"write_cancel","type":"function","function":{"name":"write","arguments":"{\"content\":\"never\"}"}}]}}]});
+            let finish = serde_json::json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]});
+            let body = format!("data: {delta}\n\ndata: {finish}\n\ndata: [DONE]\n\n");
+            write!(wire, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        });
+        let error = ask_selected_stream(
+            &config,
+            90_012,
+            "Save a note",
+            None,
+            Some(&path),
+            &mut |_| {
+                assert_eq!(cancel_turn(90_012), TurnState::CancelRequested);
+                Ok(true)
+            },
+            &mut |_| panic!("No answer delta expected"),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("cancelled"));
+        assert!(!path.exists());
+        assert_eq!(turn_status(90_012), TurnState::Settled);
         server.join().unwrap();
     }
 
@@ -1673,6 +1936,7 @@ mod tests {
         let mut deltas = 0;
         let answer = ask_selected_stream(
             &config,
+            1770,
             "Save a note",
             None,
             Some(&path),

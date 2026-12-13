@@ -8,7 +8,7 @@ use std::sync::{
     mpsc,
 };
 
-use crate::protocol::{MemoryEntry, Request, Response};
+use crate::protocol::{MemoryEntry, Request, Response, TurnState};
 use crate::voice_capture::{Capture, Phase, VoiceState};
 use crate::voice_phrases::Phrases;
 use crate::voice_playback;
@@ -240,7 +240,18 @@ fn speak_queued(
                 ui.set_voice_status("Preparing local speech...".into());
             }
         });
-        let result = config.synthesize(&phrase).and_then(|wav| {
+        let generated = {
+            static SYNTH_LOCK: Mutex<()> = Mutex::new(());
+            let _guard = SYNTH_LOCK
+                .lock()
+                .map_err(|_| io::Error::other("Speech queue poisoned"))?;
+            if cancelled.load(Ordering::Acquire) {
+                Err(io::Error::new(io::ErrorKind::Interrupted, "Speech stopped"))
+            } else {
+                config.synthesize(&phrase)
+            }
+        };
+        let result = generated.and_then(|wav| {
             if cancelled.load(Ordering::Acquire) {
                 return Err(io::Error::new(io::ErrorKind::Interrupted, "Speech stopped"));
             }
@@ -272,6 +283,53 @@ fn speak_queued(
 struct VoiceTurn {
     request_id: u64,
     cancelled: Arc<AtomicBool>,
+}
+
+fn request_turn_cancel(turn_id: u64) -> io::Result<TurnState> {
+    for _ in 0..25 {
+        let response =
+            crate::ipc::request_with_approval(&Request::CancelTurn { turn_id }, &mut |_, _| {
+                Ok(false)
+            })?;
+        if let Response::TurnStatus {
+            turn_id: returned,
+            state,
+        } = response
+        {
+            if returned != turn_id {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Wrong cancellation turn ID",
+                ));
+            }
+            if state != TurnState::Unknown {
+                return Ok(state);
+            }
+        } else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Invalid cancellation reply",
+            ));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    Ok(TurnState::Unknown)
+}
+
+fn wait_for_turn_settlement(turn_id: u64) -> bool {
+    for _ in 0..130 {
+        if let Ok(Response::TurnStatus {
+            turn_id: returned,
+            state: TurnState::Settled,
+        }) = crate::ipc::request_with_approval(&Request::TurnStatus { turn_id }, &mut |_, _| {
+            Ok(false)
+        }) && returned == turn_id
+        {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_secs(1));
+    }
+    false
 }
 
 pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
@@ -317,6 +375,10 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
         close_voice_state.lock().unwrap().cancel();
         if let Some(turn) = close_active_voice.lock().unwrap().as_ref() {
             turn.cancelled.store(true, Ordering::Release);
+            let turn_id = turn.request_id;
+            let _ = std::thread::Builder::new()
+                .name("voice-close-cancel".into())
+                .spawn(move || request_turn_cancel(turn_id));
         }
         if let Some((_, capture)) = close_voice_capture.borrow_mut().take() {
             let _ = std::thread::Builder::new()
@@ -361,7 +423,10 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
         if press_active_voice.lock().unwrap().is_some() {
             return;
         }
-        if ui.get_inference_state() == "processing" || ui.get_inference_state() == "approval" {
+        if matches!(
+            ui.get_inference_state().as_str(),
+            "processing" | "approval" | "settling"
+        ) {
             return;
         }
         let Some(id) = press_state.lock().unwrap().press() else {
@@ -464,12 +529,58 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
         if let Some(turn) = active.as_ref() {
             turn.cancelled.store(true, Ordering::Release);
             if let Some(ui) = cancel_window.upgrade() {
+                let provider_active = ui.get_inference_state() == "processing"
+                    || ui.get_inference_state() == "approval";
+                if provider_active {
+                    let turn_id = turn.request_id;
+                    let status_window = cancel_window.clone();
+                    let _ = std::thread::Builder::new()
+                        .name("voice-turn-cancel".into())
+                        .spawn(move || {
+                            let result = request_turn_cancel(turn_id);
+                            if !matches!(result, Ok(TurnState::CancelRequested | TurnState::Settled)) {
+                                let _ = status_window.upgrade_in_event_loop(move |ui| {
+                                    ui.set_voice_status("Cancellation requested locally; provider status is uncertain until settlement.".into());
+                                });
+                            }
+                        });
+                } else if ui.get_inference_state() == "settling" {
+                    let turn_id = turn.request_id;
+                    let status_window = cancel_window.clone();
+                    let status_active = cancel_active_voice.clone();
+                    let _ = std::thread::Builder::new()
+                        .name("voice-turn-reconcile".into())
+                        .spawn(move || {
+                            let response = crate::ipc::request_with_approval(
+                                &Request::TurnStatus { turn_id }, &mut |_, _| Ok(false));
+                            let _ = status_window.upgrade_in_event_loop(move |ui| {
+                                if matches!(response, Ok(Response::TurnStatus { turn_id: returned, state: TurnState::Settled }) if returned == turn_id) {
+                                    let mut active = status_active.lock().unwrap();
+                                    if active.as_ref().is_some_and(|turn| turn.request_id == turn_id) {
+                                        active.take();
+                                        ui.set_inference_state("error".into());
+                                        ui.set_voice_state("idle".into());
+                                        ui.set_voice_status("Agent settled; response was unavailable. Ready for another turn.".into());
+                                    }
+                                } else {
+                                    ui.set_voice_status("Agent turn is still active or status is unknown. Try again after it settles.".into());
+                                }
+                            });
+                        });
+                }
                 if ui.get_inference_state() == "approval"
                     && let Some(sender) = cancel_pending.lock().ok().and_then(|mut p| p.take())
                 {
                     let _ = sender.send(false);
                     ui.set_approval_summary("".into());
                     ui.set_inference_state("processing".into());
+                }
+                if !provider_active && ui.get_inference_state() == "success" {
+                    drop(active);
+                    cancel_active_voice.lock().unwrap().take();
+                    ui.set_voice_state("idle".into());
+                    ui.set_voice_status("Local speech stopped; completed answer remains visible.".into());
+                    return;
                 }
                 if ui.get_inference_state() == "processing"
                     || ui.get_inference_state() == "approval"
@@ -501,7 +612,7 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
     });
 
     let weak_window = window.as_weak();
-    let generation = Arc::new(AtomicU64::new(0));
+    let generation = Arc::new(AtomicU64::new((std::process::id() as u64) << 32));
     let memory_generation = Arc::new(AtomicU64::new(0));
 
     let list_window = window.as_weak();
@@ -565,7 +676,7 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
         let Some(ui) = weak_window.upgrade() else {
             return;
         };
-        if ui.get_inference_state() == "processing" || ui.get_inference_state() == "approval" {
+        if matches!(ui.get_inference_state().as_str(), "processing" | "approval" | "settling") {
             return;
         }
         let voice_id = submit_pending_voice.swap(0, Ordering::AcqRel);
@@ -688,6 +799,7 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
                 let mut phrases = Phrases::default();
                 let mut provisional = String::new();
                 let mut queued_any = false;
+                let mut speech_skipped = false;
                 let progress_window = worker_window.clone();
                 let progress_generation = result_generation.clone();
                 let result = if is_voice {
@@ -701,7 +813,9 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
                         provisional.push_str(delta);
                         for phrase in phrases.push(delta) {
                             if let Some(sender) = &speech_sender {
-                                queued_any |= sender.send(phrase).is_ok();
+                                let sent = sender.try_send(phrase).is_ok();
+                                queued_any |= sent;
+                                speech_skipped |= !sent;
                             }
                         }
                         let visible = provisional.clone();
@@ -720,6 +834,7 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
                 } else {
                     crate::ipc::request_with_approval(&request, &mut approve)
                 };
+                let uncertain = is_voice && result.is_err() && !wait_for_turn_settlement(request_id);
                 let (state, text) = answer(result);
                 if is_voice
                     && state != "success"
@@ -735,7 +850,9 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
                     && let Some(tail) = phrases.finish(&text)
                     && let Some(sender) = &speech_sender
                 {
-                    queued_any |= sender.send(tail).is_ok();
+                    let sent = sender.try_send(tail).is_ok();
+                    queued_any |= sent;
+                    speech_skipped |= !sent;
                 }
                 drop(speech_sender);
                 let final_generation = result_generation.clone();
@@ -746,7 +863,7 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
                         &ui.get_inference_state(),
                     ) {
                         ui.set_reply(text.into());
-                        ui.set_inference_state(state.into());
+                        ui.set_inference_state(if uncertain { "settling" } else { state }.into());
                     }
                 }) {
                     eprintln!("Could not update desktop window: {error}");
@@ -771,6 +888,11 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
                         {
                             return;
                         }
+                        if uncertain {
+                            ui.set_voice_state("settling".into());
+                            ui.set_voice_status("Provider settlement is unverified. Press voice to check again; no new request is admitted here.".into());
+                            return;
+                        }
                         active.take();
                         if state != "success" {
                             ui.set_voice_state("error".into());
@@ -793,7 +915,9 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
                         } else {
                             ui.set_voice_state("idle".into());
                             ui.set_voice_status(
-                                if queued_any {
+                                if speech_skipped {
+                                    "Some speech was skipped; full answer is visible."
+                                } else if queued_any {
                                     "Spoken answer complete."
                                 } else {
                                     "Text answer complete; no speakable phrase."

@@ -167,6 +167,7 @@ pub(super) fn complete_stream(
     body: &Value,
     round: usize,
     reasoning_effort: Option<&str>,
+    cancelled: Option<&std::sync::atomic::AtomicBool>,
     on_answer: &mut dyn FnMut(&str) -> io::Result<()>,
 ) -> Result<ProviderReply, Box<dyn std::error::Error + Send + Sync>> {
     let client = reqwest::blocking::Client::builder()
@@ -198,6 +199,7 @@ pub(super) fn complete_stream(
     let parsed = super::stream::decode(
         &mut BufReader::new(response),
         body["tools"].as_array().is_none_or(Vec::is_empty) && reasoning_effort == Some("none"),
+        cancelled,
         on_answer,
     )?;
     classify(

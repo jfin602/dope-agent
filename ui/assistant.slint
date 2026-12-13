@@ -436,7 +436,7 @@ export component AssistantWindow inherits Window {
             single-line: true;
             vertical-alignment: center;
             accepted => {
-                if (self.text != "" && root.inference-state != "processing" && root.inference-state != "approval") {
+                if (self.text != "" && root.inference-state != "processing" && root.inference-state != "approval" && root.inference-state != "settling") {
                     root.submit(self.text);
                     self.text = "";
                 }
@@ -451,11 +451,11 @@ export component AssistantWindow inherits Window {
             border-radius: 7px;
             background: root.voice-state == "listening" ? #b14f55 : (voice-touch.has-hover && root.voice-available ? #8ea3e9 : #363d49);
             accessible-role: button;
-            accessible-label: !root.voice-available ? "Voice unavailable" : (root.voice-state == "listening" ? "Finish recording" : (root.voice-state == "transcribing" || root.voice-state == "thinking" || root.voice-state == "synthesizing" || root.voice-state == "speaking" ? "Stop voice" : (root.voice-state == "settling" ? "Waiting for agent request" : "Start listening")));
+            accessible-label: !root.voice-available ? "Voice unavailable" : (root.voice-state == "listening" ? "Finish recording" : (root.voice-state == "transcribing" || root.voice-state == "thinking" || root.voice-state == "synthesizing" || root.voice-state == "speaking" ? "Stop voice" : (root.voice-state == "settling" ? "Check agent settlement" : "Start listening")));
             accessible-action-default => {
                 if (voice-touch.enabled) {
                     if (root.voice-state == "listening") { root.voice-release(); }
-                    else if (root.voice-state == "transcribing" || root.voice-state == "thinking" || root.voice-state == "synthesizing" || root.voice-state == "speaking") { root.voice-cancel(); }
+                    else if (root.voice-state == "transcribing" || root.voice-state == "thinking" || root.voice-state == "synthesizing" || root.voice-state == "speaking" || root.voice-state == "settling") { root.voice-cancel(); }
                     else { root.voice-press(); }
                 }
             }
@@ -469,10 +469,10 @@ export component AssistantWindow inherits Window {
             }
 
             voice-touch := TouchArea {
-                enabled: root.voice-available && root.voice-state != "settling" && ((root.inference-state != "processing" && root.inference-state != "approval") || root.voice-state == "thinking" || root.voice-state == "synthesizing" || root.voice-state == "speaking");
+                enabled: root.voice-available && ((root.inference-state != "processing" && root.inference-state != "approval" && root.inference-state != "settling") || root.voice-state == "thinking" || root.voice-state == "synthesizing" || root.voice-state == "speaking" || root.voice-state == "settling");
                 pointer-event(event) => {
                     if (event.kind == PointerEventKind.down) {
-                        if (root.voice-state == "transcribing" || root.voice-state == "thinking" || root.voice-state == "synthesizing" || root.voice-state == "speaking") { root.voice-cancel(); }
+                        if (root.voice-state == "transcribing" || root.voice-state == "thinking" || root.voice-state == "synthesizing" || root.voice-state == "speaking" || root.voice-state == "settling") { root.voice-cancel(); }
                         else { root.voice-press(); }
                     } else if (event.kind == PointerEventKind.up) {
                         if (root.voice-state == "listening") { root.voice-release(); }
@@ -489,9 +489,9 @@ export component AssistantWindow inherits Window {
             width: 32px;
             height: 32px;
             border-radius: 7px;
-            background: root.inference-state == "processing" ? #363d49 : (send-touch.has-hover ? #8ea3e9 : #7189d8);
+            background: root.inference-state == "processing" || root.inference-state == "settling" ? #363d49 : (send-touch.has-hover ? #8ea3e9 : #7189d8);
             accessible-role: button;
-            accessible-label: root.inference-state == "processing" || root.inference-state == "approval" ? "Waiting for response" : "Send message";
+            accessible-label: root.inference-state == "processing" || root.inference-state == "approval" || root.inference-state == "settling" ? "Waiting for response" : "Send message";
 
             Text {
                 text: "↑";
@@ -502,7 +502,7 @@ export component AssistantWindow inherits Window {
             }
 
             send-touch := TouchArea {
-                enabled: root.inference-state != "processing" && root.inference-state != "approval";
+                enabled: root.inference-state != "processing" && root.inference-state != "approval" && root.inference-state != "settling";
                 clicked => {
                     if (input.text != "") {
                         root.submit(input.text);
