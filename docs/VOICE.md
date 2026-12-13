@@ -1,6 +1,6 @@
 # MVP 4 — local voice experience
 
-Status: P1 local runtime/configuration source implemented and isolated live fixture probe recorded in [P1 receipt](tasks/mvp4/qualification/P1-runtime-and-config.md); desktop capture, playback, streaming and cancellation remain future prompts. Baseline: dope-agent main 562ff83332aff197eba29ded25f4e6bffdeb251a (MVP 3 basic gate qualified). [PRINCIPLES.md](PRINCIPLES.md) governs product tradeoffs.
+Status: P1 and owner-accepted P2 are committed; P3 completed-answer playback passed its gate by owner-reported physical microphone and spoken follow-up acceptance, alongside the independent monitor-input vertical slice in the [P3 receipt](tasks/mvp4/qualification/P3-spoken-vertical-slice.md). Playback-stop timing remains for P5. Streaming and exact-turn cancellation remain future prompts. Baseline MVP 3 basic gate was qualified at 562ff83332aff197eba29ded25f4e6bffdeb251a. [PRINCIPLES.md](PRINCIPLES.md) governs product tradeoffs.
 
 ## Reuse the Dope speech stack
 

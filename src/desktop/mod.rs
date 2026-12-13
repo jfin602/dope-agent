@@ -4,12 +4,13 @@ use std::io;
 use std::rc::Rc;
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
     mpsc,
 };
 
 use crate::protocol::{MemoryEntry, Request, Response};
 use crate::voice_capture::{Capture, Phase, VoiceState};
+use crate::voice_playback;
 
 mod activation;
 mod x11_position;
@@ -210,11 +211,19 @@ fn should_apply_result(active_id: u64, result_id: u64, state: &str) -> bool {
     active_id == result_id && state == "processing"
 }
 
+struct VoiceTurn {
+    request_id: u64,
+    cancelled: Arc<AtomicBool>,
+}
+
 pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
     let window = AssistantWindow::new()?;
     let pending = Arc::new(Mutex::new(None::<mpsc::Sender<bool>>));
     let voice_state = Arc::new(Mutex::new(VoiceState::new()));
     let voice_capture = Rc::new(RefCell::new(None::<(u64, Capture)>));
+    let pending_voice = Arc::new(AtomicU64::new(0));
+    let active_voice = Arc::new(Mutex::new(None::<VoiceTurn>));
+    let speech_workers = Arc::new(Mutex::new(Vec::<std::thread::JoinHandle<()>>::new()));
     let voice_config = crate::config::AgentPaths::new()
         .map_err(io::Error::other)
         .and_then(|paths| crate::config::AgentConfig::load(&paths))
@@ -246,8 +255,12 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
     let close_pending = pending.clone();
     let close_voice_state = voice_state.clone();
     let close_voice_capture = voice_capture.clone();
+    let close_active_voice = active_voice.clone();
     window.on_close_window(move || {
         close_voice_state.lock().unwrap().cancel();
+        if let Some(turn) = close_active_voice.lock().unwrap().as_ref() {
+            turn.cancelled.store(true, Ordering::Release);
+        }
         if let Some((_, capture)) = close_voice_capture.borrow_mut().take() {
             let _ = std::thread::Builder::new()
                 .name("voice-close".into())
@@ -264,7 +277,15 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
         if let Some(ui) = close_window.upgrade() {
             ui.set_memory_open(false);
             ui.set_memory_confirming(false);
-            ui.set_voice_state("idle".into());
+            ui.set_voice_state(
+                if ui.get_inference_state() == "processing"
+                    || ui.get_inference_state() == "approval"
+                {
+                    "settling".into()
+                } else {
+                    "idle".into()
+                },
+            );
         }
     });
 
@@ -272,6 +293,7 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
     let press_state = voice_state.clone();
     let press_capture = voice_capture.clone();
     let press_config = voice_config.clone();
+    let press_active_voice = active_voice.clone();
     window.on_voice_press(move || {
         let Some(config) = press_config.as_ref() else {
             return;
@@ -279,6 +301,9 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
         let Some(ui) = press_window.upgrade() else {
             return;
         };
+        if press_active_voice.lock().unwrap().is_some() {
+            return;
+        }
         if ui.get_inference_state() == "processing" || ui.get_inference_state() == "approval" {
             return;
         }
@@ -313,6 +338,7 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
     let release_state = voice_state.clone();
     let release_capture = voice_capture.clone();
     let release_config = voice_config.clone();
+    let release_pending_voice = pending_voice.clone();
     window.on_voice_release(move || {
         let Some((id, capture)) = release_capture.borrow_mut().take() else {
             return;
@@ -328,6 +354,7 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
         ui.set_voice_state("transcribing".into());
         let worker_window = release_window.clone();
         let worker_state = release_state.clone();
+        let worker_pending_voice = release_pending_voice.clone();
         let config = release_config.as_ref().unwrap().clone();
         let spawn = std::thread::Builder::new()
             .name("voice-transcribe".into())
@@ -339,9 +366,19 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     match result {
                         Ok(text) => {
-                            ui.set_voice_preview(text.into());
-                            ui.set_voice_status("Review transcript; it was not sent.".into());
-                            ui.set_voice_state("preview".into());
+                            if ui.get_inference_state() == "processing"
+                                || ui.get_inference_state() == "approval"
+                            {
+                                ui.set_voice_preview(text.into());
+                                ui.set_voice_status(
+                                    "Transcript ready; another request is still running.".into(),
+                                );
+                                ui.set_voice_state("preview".into());
+                            } else {
+                                worker_pending_voice.store(id, Ordering::Release);
+                                ui.set_voice_preview("".into());
+                                ui.invoke_submit(text.into());
+                            }
                         }
                         Err(error) => {
                             ui.set_voice_status(
@@ -362,8 +399,37 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
     let cancel_window = window.as_weak();
     let cancel_state = voice_state.clone();
     let cancel_capture = voice_capture.clone();
+    let cancel_active_voice = active_voice.clone();
+    let cancel_pending = pending.clone();
     window.on_voice_cancel(move || {
         cancel_state.lock().unwrap().cancel();
+        let active = cancel_active_voice.lock().unwrap();
+        if let Some(turn) = active.as_ref() {
+            turn.cancelled.store(true, Ordering::Release);
+            if let Some(ui) = cancel_window.upgrade() {
+                if ui.get_inference_state() == "approval"
+                    && let Some(sender) = cancel_pending.lock().ok().and_then(|mut p| p.take())
+                {
+                    let _ = sender.send(false);
+                    ui.set_approval_summary("".into());
+                    ui.set_inference_state("processing".into());
+                }
+                if ui.get_inference_state() == "processing"
+                    || ui.get_inference_state() == "approval"
+                {
+                    ui.set_voice_state("settling".into());
+                    ui.set_voice_status(
+                        "Listening stopped; agent request is still running until it settles."
+                            .into(),
+                    );
+                } else {
+                    ui.set_voice_state("settling".into());
+                    ui.set_voice_status("Stopping local speech; answer remains visible.".into());
+                }
+            }
+            return;
+        }
+        drop(active);
         if let Some((_, capture)) = cancel_capture.borrow_mut().take() {
             let _ = std::thread::Builder::new()
                 .name("voice-cancel".into())
@@ -430,6 +496,11 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
 
+    let submit_pending_voice = pending_voice.clone();
+    let submit_active_voice = active_voice.clone();
+    let submit_voice_state = voice_state.clone();
+    let submit_voice_config = voice_config.clone();
+    let submit_speech_workers = speech_workers.clone();
     window.on_submit(move |prompt| {
         let prompt = prompt.to_string();
         if prompt.trim().is_empty() {
@@ -441,11 +512,29 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
         if ui.get_inference_state() == "processing" || ui.get_inference_state() == "approval" {
             return;
         }
+        let voice_id = submit_pending_voice.swap(0, Ordering::AcqRel);
+        if voice_id == 0 && matches!(ui.get_voice_state().as_str(), "listening" | "transcribing") {
+            ui.invoke_voice_cancel();
+        }
+        if let Some(previous) = submit_active_voice.lock().unwrap().take() {
+            previous.cancelled.store(true, Ordering::Release);
+        }
         let read_path = ui.get_read_path().to_string();
         let write_path = ui.get_write_path().to_string();
         ui.set_read_path("".into());
         ui.set_write_path("".into());
         let request_id = generation.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+        if voice_id != 0 {
+            *submit_active_voice.lock().unwrap() = Some(VoiceTurn {
+                request_id,
+                cancelled: Arc::new(AtomicBool::new(false)),
+            });
+            ui.set_voice_state("thinking".into());
+        } else {
+            submit_voice_state.lock().unwrap().cancel();
+            ui.set_voice_state("idle".into());
+        }
+        ui.set_voice_preview("".into());
         ui.set_user_message(prompt.clone().into());
         ui.set_reply("".into());
         ui.set_status("".into());
@@ -456,6 +545,9 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
         let worker_window = weak_window.clone();
         let result_generation = generation.clone();
         let worker_pending = pending.clone();
+        let result_active_voice = submit_active_voice.clone();
+        let result_voice_config = submit_voice_config.clone();
+        let result_speech_workers = submit_speech_workers.clone();
         let spawn = std::thread::Builder::new()
             .name("desktop-ask".into())
             .spawn(move || {
@@ -498,6 +590,8 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
                         Ok(approved)
                     },
                 ));
+                let speech_text = text.clone();
+                let speech_window = worker_window.clone();
                 if let Err(error) = worker_window.upgrade_in_event_loop(move |ui| {
                     if !should_apply_result(
                         result_generation.load(Ordering::Relaxed),
@@ -508,11 +602,123 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     ui.set_reply(text.into());
                     ui.set_inference_state(state.into());
+                    let active_cancel = result_active_voice
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .filter(|turn| turn.request_id == request_id)
+                        .map(|turn| turn.cancelled.clone());
+                    let Some(cancelled) = active_cancel else {
+                        return;
+                    };
+                    if cancelled.load(Ordering::Acquire) {
+                        result_active_voice.lock().unwrap().take();
+                        ui.set_voice_state("idle".into());
+                        ui.set_voice_status(
+                            "Agent request settled; no speech was played. Answer is visible."
+                                .into(),
+                        );
+                        return;
+                    }
+                    if state != "success" {
+                        result_active_voice.lock().unwrap().take();
+                        ui.set_voice_state("error".into());
+                        ui.set_voice_status("Voice request failed; text remains available.".into());
+                        return;
+                    }
+                    let Some(config) = result_voice_config else {
+                        result_active_voice.lock().unwrap().take();
+                        return;
+                    };
+                    ui.set_voice_state("synthesizing".into());
+                    ui.set_voice_status("Preparing local speech...".into());
+                    let playback_window = speech_window.clone();
+                    let playback_active = result_active_voice.clone();
+                    let playback_cancelled = cancelled.clone();
+                    let spawn = std::thread::Builder::new()
+                        .name("voice-speak".into())
+                        .spawn(move || {
+                            let generated = config.synthesize(&speech_text);
+                            let result = if playback_cancelled.load(Ordering::Acquire) {
+                                Err(io::Error::new(io::ErrorKind::Interrupted, "Speech stopped"))
+                            } else {
+                                generated.and_then(|wav| {
+                                    let speaking_active = playback_active.clone();
+                                    let speaking_cancelled = playback_cancelled.clone();
+                                    let _ = playback_window.upgrade_in_event_loop(move |ui| {
+                                        if speaking_active
+                                            .lock()
+                                            .unwrap()
+                                            .as_ref()
+                                            .is_some_and(|turn| turn.request_id == request_id)
+                                            && !speaking_cancelled.load(Ordering::Acquire)
+                                        {
+                                            ui.set_voice_state("speaking".into());
+                                            ui.set_voice_status(
+                                                "Speaking... press voice to stop.".into(),
+                                            );
+                                        }
+                                    });
+                                    voice_playback::play(
+                                        &wav,
+                                        config.output_device(),
+                                        playback_cancelled.clone(),
+                                    )
+                                })
+                            };
+                            let _ = playback_window.upgrade_in_event_loop(move |ui| {
+                                let mut active = playback_active.lock().unwrap();
+                                if !active
+                                    .as_ref()
+                                    .is_some_and(|turn| turn.request_id == request_id)
+                                {
+                                    return;
+                                }
+                                active.take();
+                                if playback_cancelled.load(Ordering::Acquire) {
+                                    ui.set_voice_state("idle".into());
+                                    ui.set_voice_status(
+                                        "Local speech stopped; answer remains visible.".into(),
+                                    );
+                                } else if let Err(error) = result {
+                                    ui.set_voice_state("error".into());
+                                    ui.set_voice_status(
+                                        format!("Could not play local speech: {error}").into(),
+                                    );
+                                } else {
+                                    ui.set_voice_state("idle".into());
+                                    ui.set_voice_status("Spoken answer complete.".into());
+                                }
+                            });
+                        });
+                    match spawn {
+                        Ok(handle) => {
+                            let mut workers = result_speech_workers.lock().unwrap();
+                            let mut index = 0;
+                            while index < workers.len() {
+                                if workers[index].is_finished() {
+                                    let _ = workers.swap_remove(index).join();
+                                } else {
+                                    index += 1;
+                                }
+                            }
+                            workers.push(handle);
+                        }
+                        Err(error) => {
+                            result_active_voice.lock().unwrap().take();
+                            ui.set_voice_state("error".into());
+                            ui.set_voice_status(format!("Could not start speech: {error}").into());
+                        }
+                    }
                 }) {
                     eprintln!("Could not update desktop window: {error}");
                 }
             });
         if let Err(error) = spawn {
+            if voice_id != 0 {
+                submit_active_voice.lock().unwrap().take();
+                ui.set_voice_state("error".into());
+            }
             ui.set_inference_state("error".into());
             ui.set_reply(format!("Could not start request: {error}").into());
         }
@@ -578,7 +784,14 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
             Err(error) => eprintln!("Could not position desktop window: {error}"),
         }
     }
-    slint::run_event_loop_until_quit()?;
+    let event_loop_result = slint::run_event_loop_until_quit();
+    if let Some(turn) = active_voice.lock().unwrap().as_ref() {
+        turn.cancelled.store(true, Ordering::Release);
+    }
+    for worker in speech_workers.lock().unwrap().drain(..) {
+        let _ = worker.join();
+    }
+    event_loop_result?;
     window.hide()?;
 
     Ok(())

@@ -5,11 +5,11 @@ Execution authorization: owner-provided MVP 4 orchestrator, 2026-12-12. Commit e
 | Prompt | Status | Starting commit | Resulting commit | Verification / receipt | Remaining limitations |
 | --- | --- | --- | --- | --- | --- |
 | P1 runtime/config | PASS | `c90ce8569aed1f7af112805c182ba894ae42fffa` | `73555c2986a6aafe20f8f0ba1ea1c1da5b404f5d` | `make verify` 93/93; isolated live STT/TTS fixture and Rust adapter probe; [receipt](P1-runtime-and-config.md) | No mic/speaker; shared TTS WAV slot; no request-scoped streaming |
-| P2 capture/STT | PASS (owner acceptance) | `73555c2986a6aafe20f8f0ba1ea1c1da5b404f5d` | SHA recorded after commit | `make verify` 96/96; native hold/release and monitor-input phrase preview PASS; earlier physical microphone phrase returned empty final; [receipt](P2-capture-and-transcription.md) | Owner-reported gate acceptance; physical microphone reliability remains for P7 |
-| P3 spoken slice | WAITING | P2 boundary commit | — | — | Begin from P2 boundary commit |
+| P2 capture/STT | PASS (owner acceptance) | `73555c2986a6aafe20f8f0ba1ea1c1da5b404f5d` | `ee6375436ce587878935c4212f156506182fda27` | `make verify` 96/96; native hold/release and monitor-input phrase preview PASS; earlier physical microphone phrase returned empty final; [receipt](P2-capture-and-transcription.md) | Owner-reported gate acceptance; physical microphone reliability remains for P7 |
+| P3 spoken slice | PASS (owner acceptance) | `ee6375436ce587878935c4212f156506182fda27` | Pending boundary commit | `make verify` 98/98; isolated monitor-input voice→Gemma→Pocket first turn and follow-up; text continuity and approval CLI regression; owner-reported physical mic, audible answer and spoken follow-up; [receipt](P3-spoken-vertical-slice.md) | Playback-stop attempt inconclusive; P5 must qualify stop |
 | P4 streaming/phrases | WAITING | — | — | — | Provider capability unverified |
 | P5 interruption/settlement | WAITING | — | — | — | Exact provider cancellation unverified |
 | P6 hotkey/lifecycle | WAITING | — | — | — | Native shortcut and devices unverified |
 | P7 live qualification | WAITING | — | — | — | All full-product targets unmeasured |
 
-The P1 result SHA was written after the P1 commit and included in the P2 boundary commit. The P2 result SHA is recorded in the next boundary commit. Owner acceptance after the earlier P2 failure permits P3 progression without changing the original test evidence.
+The P1 result SHA was written after the P1 commit and included in the P2 boundary commit. The P2 result SHA is recorded in the P3 working tree. Owner acceptance after the earlier P2 failure permits P3 progression without changing the original test evidence.

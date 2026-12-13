@@ -153,6 +153,9 @@ impl VoiceConfig {
     pub(crate) fn input_device(&self) -> &str {
         &self.input
     }
+    pub(crate) fn output_device(&self) -> &str {
+        &self.output
+    }
     pub(crate) fn capability_report(&self) -> String {
         if !self.enabled {
             return "Voice disabled; text Ask remains available".to_owned();

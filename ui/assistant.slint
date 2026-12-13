@@ -400,7 +400,7 @@ export component AssistantWindow inherits Window {
         y: root.height - 84px;
         width: root.width - 36px;
         height: 19px;
-        text: root.inference-state == "approval" ? "Approve or deny this exact action (expires in 60s)" : (root.voice-state == "listening" ? "Listening... release to transcribe" : (root.voice-state == "transcribing" ? "Transcribing..." : (root.inference-state == "processing" ? "Thinking..." : (root.voice-status != "" ? root.voice-status : root.status))));
+        text: root.voice-state == "settling" ? root.voice-status : (root.inference-state == "approval" ? "Approve or deny this exact action (expires in 60s)" : (root.voice-state == "listening" ? "Listening... release to send" : (root.voice-state == "transcribing" ? "Transcribing..." : (root.voice-state == "synthesizing" || root.voice-state == "speaking" ? root.voice-status : (root.inference-state == "processing" ? "Thinking..." : (root.voice-status != "" ? root.voice-status : root.status))))));
         color: root.voice-state == "error" || root.inference-state == "error" ? #f1a5a5 : #929eaf;
         font-size: 11px;
         vertical-alignment: center;
@@ -451,11 +451,11 @@ export component AssistantWindow inherits Window {
             border-radius: 7px;
             background: root.voice-state == "listening" ? #b14f55 : (voice-touch.has-hover && root.voice-available ? #8ea3e9 : #363d49);
             accessible-role: button;
-            accessible-label: !root.voice-available ? "Voice unavailable" : (root.voice-state == "listening" ? "Finish recording" : (root.voice-state == "transcribing" ? "Cancel transcription" : "Start listening"));
+            accessible-label: !root.voice-available ? "Voice unavailable" : (root.voice-state == "listening" ? "Finish recording" : (root.voice-state == "transcribing" || root.voice-state == "thinking" || root.voice-state == "synthesizing" || root.voice-state == "speaking" ? "Stop voice" : (root.voice-state == "settling" ? "Waiting for agent request" : "Start listening")));
             accessible-action-default => {
-                if (root.voice-available && root.inference-state != "processing" && root.inference-state != "approval") {
+                if (voice-touch.enabled) {
                     if (root.voice-state == "listening") { root.voice-release(); }
-                    else if (root.voice-state == "transcribing") { root.voice-cancel(); }
+                    else if (root.voice-state == "transcribing" || root.voice-state == "thinking" || root.voice-state == "synthesizing" || root.voice-state == "speaking") { root.voice-cancel(); }
                     else { root.voice-press(); }
                 }
             }
@@ -469,10 +469,10 @@ export component AssistantWindow inherits Window {
             }
 
             voice-touch := TouchArea {
-                enabled: root.voice-available && root.inference-state != "processing" && root.inference-state != "approval";
+                enabled: root.voice-available && root.voice-state != "settling" && ((root.inference-state != "processing" && root.inference-state != "approval") || root.voice-state == "thinking" || root.voice-state == "synthesizing" || root.voice-state == "speaking");
                 pointer-event(event) => {
                     if (event.kind == PointerEventKind.down) {
-                        if (root.voice-state == "transcribing") { root.voice-cancel(); }
+                        if (root.voice-state == "transcribing" || root.voice-state == "thinking" || root.voice-state == "synthesizing" || root.voice-state == "speaking") { root.voice-cancel(); }
                         else { root.voice-press(); }
                     } else if (event.kind == PointerEventKind.up) {
                         if (root.voice-state == "listening") { root.voice-release(); }
