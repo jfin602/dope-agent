@@ -58,7 +58,7 @@ Current resolution: built-in defaults are overridden by values in `config.env`; 
 
 Automated tests and isolated qualification use temporary agent homes; the installed service was not replaced. See [ARCHITECTURE.md](ARCHITECTURE.md), [MEMORY.md](MEMORY.md), [ROADMAP.md](ROADMAP.md), [COURSE.md](COURSE.md), [../AGENTS.md](../AGENTS.md), and [../README.md](../README.md).
 
-## MVP 4 voice configuration — P1–P4 source support
+## MVP 4 voice configuration — P1–P6 source support
 
 P1 extends the existing KEY=VALUE parser (no shell interpolation or executable config) with independent recognition and synthesis provider, model, endpoint and expected device settings, capture/playback device names and push-to-talk mode. Read-only startup configuration remains in the same agent home. The daemon and desktop each load a validated snapshot from the same private config. Speech failure does not disable text Ask.
 
@@ -79,11 +79,16 @@ DOPE_TTS_VOICE=alba
 DOPE_TTS_SPEED=1.0
 DOPE_AUDIO_INPUT=default
 DOPE_AUDIO_OUTPUT=default
+# DOPE_VOICE_HOTKEY=Super+Shift+keycode:74
 ~~~
 
 Voice is the product's primary interface, but microphone activation is explicit. Settings are requests, not proof of loaded model or device; show verified identity and mismatch or unavailable states. Prefer CPU STT/TTS to preserve GPU resources, then measure on target hardware.
 
 The installed Voice Lab server is the HTTP provider for both STT and Pocket synthesis, so `DOPE_TTS_PROVIDER=voice-lab` is required by the P1 parser; `pocket-tts` identifies the model within that server, not a separate HTTP provider. The routes above were observed at port 8765 in an isolated process; change both URLs if the service is explicitly configured at another port. `DOPE_STT_DEVICE=cpu` and `DOPE_TTS_DEVICE=cpu` express the required runtime identity but do not instruct a remote service to move a loaded model. The verified server startup forces CPU and checks Pocket placement; `voice status` reports configuration, not live loaded identity. Only `alba` and `anna` and speed `1.0` are supported for Pocket. P2 uses `DOPE_AUDIO_INPUT` with `parec`; P3 uses `DOPE_AUDIO_OUTPUT` with `pacat`. `default` selects the current PipeWire/PulseAudio default source or sink.
+
+The voice hotkey defaults off. On Cinnamon/X11, set `DOPE_VOICE_HOTKEY` to one physical keycode (`keycode:8` through `keycode:255`) with optional `Shift`, `Ctrl`/`Control`, `Alt`, or `Super` modifiers separated by `+`; `off` disables it. The commented example is Super+Shift+F8 on the inspected keyboard (`xmodmap -pk` showed F8 at keycode 74); check the keycode and conflicts on your keyboard. Caps Lock and Num Lock do not disable the binding. Start a new desktop client after editing the config. A conflicting X11 grab reports “Voice hotkey unavailable” in the window; the Slint hold control and existing summon shortcut remain available. The hotkey is not a Cinnamon command shortcut: it observes key-down and key-up while the desktop client runs. Voice is still disabled unless `DOPE_VOICE_ENABLED=true`.
+
+Owner-controlled Voice Lab startup from the inspected installation: run `/home/jfin/dev/llm-zone/voice-lab/scripts/run.sh` from its project directory, then send `curl -fsS -X POST http://127.0.0.1:8765/api/load -H 'Content-Type: application/json' -d '{"config":"balanced"}'`. Confirm the returned Moonshine/Pocket identities before enabling voice. Start and load the selected local LLM separately. The agent never starts, downloads, reloads or stops either model service. An installed user service keeps its own config snapshot until restarted; for isolated source tests use a separate temporary home and runtime directory.
 
 For the locally verified LM Studio Gemma 4 OpenAI-compatible endpoint, optional `DOPE_STREAM_REASONING_EFFORT=none` disables model reasoning on tool-free streaming turns. The default is `default`, which sends no reasoning override. Only `default` and `none` are accepted; tool-bearing rounds never receive this override, and another endpoint may reject it. An isolated live run with the model default repeatedly exhausted 512–800 output tokens on reasoning, so use the explicit setting when testing that pairing.
 

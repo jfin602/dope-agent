@@ -135,6 +135,7 @@ impl AgentConfig {
                 }
                 "DOPE_AUDIO_INPUT" => voice.audio_input = value.to_owned(),
                 "DOPE_AUDIO_OUTPUT" => voice.audio_output = value.to_owned(),
+                "DOPE_VOICE_HOTKEY" => voice.hotkey = Some(value.to_owned()),
 
                 _ => {
                     return Err(io::Error::new(
@@ -406,6 +407,18 @@ mod tests {
             Some("none")
         );
         fs::write(&paths.config, "DOPE_STREAM_REASONING_EFFORT=high\n").unwrap();
+        assert!(AgentConfig::load(&paths).is_err());
+    }
+
+    #[test]
+    fn optional_voice_hotkey_is_loaded_without_enabling_voice() {
+        let (_dir, paths) = isolated_paths();
+        fs::create_dir_all(&paths.root).unwrap();
+        fs::write(&paths.config, "DOPE_VOICE_HOTKEY=Super+Shift+keycode:74\n").unwrap();
+        let config = AgentConfig::load(&paths).unwrap();
+        assert!(!config.voice.enabled());
+        assert_eq!(config.voice.hotkey().unwrap().keycode, 74);
+        fs::write(&paths.config, "DOPE_VOICE_HOTKEY=keycode:2\n").unwrap();
         assert!(AgentConfig::load(&paths).is_err());
     }
 

@@ -69,6 +69,7 @@ pub(crate) fn play(wav: &[u8], output: &str, cancelled: Arc<AtomicBool>) -> io::
             "Playback stopped",
         ));
     }
+    crate::voice_capture::validate_device(output, "sinks")?;
     let device = if output == "default" {
         "@DEFAULT_SINK@"
     } else {

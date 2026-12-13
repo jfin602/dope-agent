@@ -28,6 +28,53 @@ pub(crate) struct VoiceSettings {
     pub(crate) tts_speed: Option<f32>,
     pub(crate) audio_input: String,
     pub(crate) audio_output: String,
+    pub(crate) hotkey: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct HotkeyBinding {
+    pub(crate) keycode: u8,
+    pub(crate) modifiers: u16,
+}
+
+fn parse_hotkey(value: &str) -> io::Result<Option<HotkeyBinding>> {
+    if value.eq_ignore_ascii_case("off") {
+        return Ok(None);
+    }
+    let mut modifiers = 0_u16;
+    let mut keycode = None;
+    for part in value.split('+') {
+        let part = part.trim().to_ascii_lowercase();
+        let mask = match part.as_str() {
+            "shift" => 1_u16,
+            "control" | "ctrl" => 4,
+            "alt" => 8,
+            "super" => 64,
+            _ => 0,
+        };
+        if mask != 0 {
+            if modifiers & mask != 0 {
+                return Err(invalid("Duplicate voice hotkey modifier"));
+            }
+            modifiers |= mask;
+            continue;
+        }
+        let Some(raw) = part.strip_prefix("keycode:") else {
+            return Err(invalid(
+                "Voice hotkey needs an X11 keycode:8-255 and optional Shift/Control/Alt/Super",
+            ));
+        };
+        let code = raw
+            .parse::<u8>()
+            .map_err(|_| invalid("Invalid X11 hotkey keycode"))?;
+        if code < 8 || keycode.replace(code).is_some() {
+            return Err(invalid("Voice hotkey needs one X11 keycode from 8 to 255"));
+        }
+    }
+    Ok(Some(HotkeyBinding {
+        keycode: keycode.ok_or_else(|| invalid("Voice hotkey has no keycode"))?,
+        modifiers,
+    }))
 }
 
 #[derive(Clone, Default)]
@@ -38,6 +85,7 @@ pub(crate) struct VoiceConfig {
     voice: Option<String>,
     input: String,
     output: String,
+    hotkey: Option<HotkeyBinding>,
 }
 
 impl TryFrom<VoiceSettings> for VoiceConfig {
@@ -120,6 +168,12 @@ impl TryFrom<VoiceSettings> for VoiceConfig {
             voice: settings.tts_voice,
             input: input.to_owned(),
             output: output.to_owned(),
+            hotkey: settings
+                .hotkey
+                .as_deref()
+                .map(parse_hotkey)
+                .transpose()?
+                .flatten(),
         })
     }
 }
@@ -155,6 +209,9 @@ impl VoiceConfig {
     }
     pub(crate) fn output_device(&self) -> &str {
         &self.output
+    }
+    pub(crate) fn hotkey(&self) -> Option<HotkeyBinding> {
+        self.hotkey
     }
     pub(crate) fn capability_report(&self) -> String {
         if !self.enabled {
@@ -408,6 +465,35 @@ mod tests {
         assert!(voice.capability_report().contains("disabled"));
         assert!(voice.transcribe(&[0; 44]).is_err());
         assert!(voice.synthesize("hello").is_err());
+    }
+
+    #[test]
+    fn physical_hotkey_chord_is_explicit_and_validated() {
+        assert_eq!(parse_hotkey("off").unwrap(), None);
+        assert_eq!(
+            parse_hotkey("Ctrl+Alt+keycode:74").unwrap(),
+            Some(HotkeyBinding {
+                keycode: 74,
+                modifiers: 12
+            })
+        );
+        assert_eq!(
+            parse_hotkey("Super+Shift+keycode:255").unwrap(),
+            Some(HotkeyBinding {
+                keycode: 255,
+                modifiers: 65
+            })
+        );
+        for bad in [
+            "Ctrl+Alt",
+            "Ctrl+Ctrl+keycode:74",
+            "keycode:7",
+            "keycode:256",
+            "Ctrl+Z",
+            "keycode:74+keycode:75",
+        ] {
+            assert!(parse_hotkey(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

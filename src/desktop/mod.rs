@@ -14,6 +14,7 @@ use crate::voice_phrases::Phrases;
 use crate::voice_playback;
 
 mod activation;
+mod hotkey;
 mod x11_position;
 mod x11_sticky;
 
@@ -248,7 +249,14 @@ fn speak_queued(
             if cancelled.load(Ordering::Acquire) {
                 Err(io::Error::new(io::ErrorKind::Interrupted, "Speech stopped"))
             } else {
-                config.synthesize(&phrase)
+                let started = std::time::Instant::now();
+                let result = config.synthesize(&phrase);
+                tracing::debug!(
+                    request_id,
+                    elapsed_ms = started.elapsed().as_millis(),
+                    "Pocket synthesis settled"
+                );
+                result
             }
         };
         let result = generated.and_then(|wav| {
@@ -338,6 +346,7 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
     let voice_state = Arc::new(Mutex::new(VoiceState::new()));
     let voice_capture = Rc::new(RefCell::new(None::<(u64, Capture)>));
     let pending_voice = Arc::new(AtomicU64::new(0));
+    let queued_voice = Arc::new(Mutex::new(None::<(u64, String)>));
     let active_voice = Arc::new(Mutex::new(None::<VoiceTurn>));
     let voice_config = crate::config::AgentPaths::new()
         .map_err(io::Error::other)
@@ -370,9 +379,11 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
     let close_pending = pending.clone();
     let close_voice_state = voice_state.clone();
     let close_voice_capture = voice_capture.clone();
+    let close_queued_voice = queued_voice.clone();
     let close_active_voice = active_voice.clone();
     window.on_close_window(move || {
         close_voice_state.lock().unwrap().cancel();
+        close_queued_voice.lock().unwrap().take();
         if let Some(turn) = close_active_voice.lock().unwrap().as_ref() {
             turn.cancelled.store(true, Ordering::Release);
             let turn_id = turn.request_id;
@@ -413,6 +424,7 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
     let press_capture = voice_capture.clone();
     let press_config = voice_config.clone();
     let press_active_voice = active_voice.clone();
+    let press_queued_voice = queued_voice.clone();
     window.on_voice_press(move || {
         let Some(config) = press_config.as_ref() else {
             return;
@@ -420,18 +432,23 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
         let Some(ui) = press_window.upgrade() else {
             return;
         };
-        if press_active_voice.lock().unwrap().is_some() {
-            return;
-        }
-        if matches!(
-            ui.get_inference_state().as_str(),
-            "processing" | "approval" | "settling"
-        ) {
+        let interrupted = match press_active_voice.lock().unwrap().as_ref() {
+            Some(turn) if !turn.cancelled.load(Ordering::Acquire) => return,
+            Some(_) => true,
+            None => false,
+        };
+        if !interrupted
+            && matches!(
+                ui.get_inference_state().as_str(),
+                "processing" | "approval" | "settling"
+            )
+        {
             return;
         }
         let Some(id) = press_state.lock().unwrap().press() else {
             return;
         };
+        press_queued_voice.lock().unwrap().take();
         ui.set_voice_preview("".into());
         ui.set_voice_status("".into());
         match Capture::start(config.input_device()) {
@@ -461,6 +478,7 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
     let release_capture = voice_capture.clone();
     let release_config = voice_config.clone();
     let release_pending_voice = pending_voice.clone();
+    let release_queued_voice = queued_voice.clone();
     window.on_voice_release(move || {
         let Some((id, capture)) = release_capture.borrow_mut().take() else {
             return;
@@ -477,23 +495,42 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
         let worker_window = release_window.clone();
         let worker_state = release_state.clone();
         let worker_pending_voice = release_pending_voice.clone();
+        let worker_queued_voice = release_queued_voice.clone();
         let config = release_config.as_ref().unwrap().clone();
         let spawn = std::thread::Builder::new()
             .name("voice-transcribe".into())
             .spawn(move || {
-                let result = capture.stop().and_then(|wav| config.transcribe(&wav));
+                let released = std::time::Instant::now();
+                let result = capture.stop().and_then(|wav| {
+                    tracing::debug!(
+                        utterance_id = id,
+                        elapsed_ms = released.elapsed().as_millis(),
+                        "Voice capture finalized"
+                    );
+                    let started = std::time::Instant::now();
+                    let result = config.transcribe(&wav);
+                    tracing::debug!(
+                        utterance_id = id,
+                        elapsed_ms = started.elapsed().as_millis(),
+                        "Moonshine transcription settled"
+                    );
+                    result
+                });
                 let _ = worker_window.upgrade_in_event_loop(move |ui| {
                     if !worker_state.lock().unwrap().complete(id, result.is_ok()) {
                         return;
                     }
                     match result {
                         Ok(text) => {
-                            if ui.get_inference_state() == "processing"
-                                || ui.get_inference_state() == "approval"
-                            {
+                            if matches!(
+                                ui.get_inference_state().as_str(),
+                                "processing" | "approval" | "settling"
+                            ) {
+                                *worker_queued_voice.lock().unwrap() = Some((id, text.clone()));
                                 ui.set_voice_preview(text.into());
                                 ui.set_voice_status(
-                                    "Transcript ready; another request is still running.".into(),
+                                    "Transcript ready; waiting for the previous turn to settle."
+                                        .into(),
                                 );
                                 ui.set_voice_state("preview".into());
                             } else {
@@ -521,10 +558,17 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
     let cancel_window = window.as_weak();
     let cancel_state = voice_state.clone();
     let cancel_capture = voice_capture.clone();
+    let cancel_queued_voice = queued_voice.clone();
     let cancel_active_voice = active_voice.clone();
     let cancel_pending = pending.clone();
     window.on_voice_cancel(move || {
         cancel_state.lock().unwrap().cancel();
+        cancel_queued_voice.lock().unwrap().take();
+        if let Some((_, capture)) = cancel_capture.borrow_mut().take() {
+            let _ = std::thread::Builder::new()
+                .name("voice-cancel".into())
+                .spawn(move || capture.cancel());
+        }
         let active = cancel_active_voice.lock().unwrap();
         if let Some(turn) = active.as_ref() {
             turn.cancelled.store(true, Ordering::Release);
@@ -598,11 +642,6 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
             return;
         }
         drop(active);
-        if let Some((_, capture)) = cancel_capture.borrow_mut().take() {
-            let _ = std::thread::Builder::new()
-                .name("voice-cancel".into())
-                .spawn(move || capture.cancel());
-        }
         if let Some(ui) = cancel_window.upgrade() {
             ui.set_voice_state("idle".into());
             ui.set_voice_status(
@@ -665,6 +704,7 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
     });
 
     let submit_pending_voice = pending_voice.clone();
+    let submit_queued_voice = queued_voice.clone();
     let submit_active_voice = active_voice.clone();
     let submit_voice_state = voice_state.clone();
     let submit_voice_config = voice_config.clone();
@@ -680,6 +720,7 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
             return;
         }
         let voice_id = submit_pending_voice.swap(0, Ordering::AcqRel);
+        submit_queued_voice.lock().unwrap().take();
         if voice_id == 0 && matches!(ui.get_voice_state().as_str(), "listening" | "transcribing") {
             ui.invoke_voice_cancel();
         }
@@ -713,6 +754,9 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
         let result_generation = generation.clone();
         let worker_pending = pending.clone();
         let result_active_voice = submit_active_voice.clone();
+        let result_queued_voice = submit_queued_voice.clone();
+        let result_pending_voice = submit_pending_voice.clone();
+        let result_voice_state = submit_voice_state.clone();
         let result_voice_config = submit_voice_config.clone();
         let spawn = std::thread::Builder::new()
             .name("desktop-ask".into())
@@ -889,41 +933,56 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
                             return;
                         }
                         if uncertain {
-                            ui.set_voice_state("settling".into());
-                            ui.set_voice_status("Provider settlement is unverified. Press voice to check again; no new request is admitted here.".into());
+                            if !result_voice_state.lock().unwrap().has_newer_capture(voice_id) {
+                                ui.set_voice_state("settling".into());
+                                ui.set_voice_status("Provider settlement is unverified. Press voice to check again; no new request is admitted here.".into());
+                            }
                             return;
                         }
                         active.take();
-                        if state != "success" {
-                            ui.set_voice_state("error".into());
-                            ui.set_voice_status(
-                                "Voice request failed; text remains available.".into(),
-                            );
-                        } else if cancelled
-                            .as_ref()
-                            .is_some_and(|flag| flag.load(Ordering::Acquire))
-                        {
-                            ui.set_voice_state("idle".into());
-                            ui.set_voice_status(
-                                "Local speech stopped; answer remains visible.".into(),
-                            );
-                        } else if let Err(error) = speech_result {
-                            ui.set_voice_state("error".into());
-                            ui.set_voice_status(
-                                format!("Could not play local speech: {error}").into(),
-                            );
-                        } else {
-                            ui.set_voice_state("idle".into());
-                            ui.set_voice_status(
-                                if speech_skipped {
-                                    "Some speech was skipped; full answer is visible."
-                                } else if queued_any {
-                                    "Spoken answer complete."
-                                } else {
-                                    "Text answer complete; no speakable phrase."
-                                }
-                                .into(),
-                            );
+                        let newer_capture = result_voice_state.lock().unwrap().has_newer_capture(voice_id);
+                        if !newer_capture {
+                            if state != "success" {
+                                ui.set_voice_state("error".into());
+                                ui.set_voice_status(
+                                    "Voice request failed; text remains available.".into(),
+                                );
+                            } else if cancelled
+                                .as_ref()
+                                .is_some_and(|flag| flag.load(Ordering::Acquire))
+                            {
+                                ui.set_voice_state("idle".into());
+                                ui.set_voice_status(
+                                    "Local speech stopped; answer remains visible.".into(),
+                                );
+                            } else if let Err(error) = speech_result {
+                                ui.set_voice_state("error".into());
+                                ui.set_voice_status(
+                                    format!("Could not play local speech: {error}").into(),
+                                );
+                            } else {
+                                ui.set_voice_state("idle".into());
+                                ui.set_voice_status(
+                                    if speech_skipped {
+                                        "Some speech was skipped; full answer is visible."
+                                    } else if queued_any {
+                                        "Spoken answer complete."
+                                    } else {
+                                        "Text answer complete; no speakable phrase."
+                                    }
+                                    .into(),
+                                );
+                            }
+                        }
+                        drop(active);
+                        let queued = result_queued_voice.lock().unwrap().take();
+                        if let Some((id, text)) = queued {
+                            let is_preview = result_voice_state.lock().unwrap().is(id, Phase::Preview);
+                            if is_preview {
+                                result_pending_voice.store(id, Ordering::Release);
+                                ui.set_voice_preview("".into());
+                                ui.invoke_submit(text.into());
+                            }
                         }
                     });
                 }
@@ -938,6 +997,18 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
 
+    let _hotkey_guard =
+        if let Some(binding) = voice_config.as_ref().and_then(|config| config.hotkey()) {
+            match hotkey::start(binding, window.as_weak()) {
+                Ok(guard) => Some(guard),
+                Err(error) => {
+                    window.set_voice_status(format!("Voice hotkey unavailable: {error}").into());
+                    None
+                }
+            }
+        } else {
+            None
+        };
     window.show()?;
     window.invoke_focus_input();
     let setup_window = window.as_weak();

@@ -31,6 +31,9 @@ impl VoiceState {
     pub(crate) fn is(&self, id: u64, phase: Phase) -> bool {
         self.generation == id && self.phase == phase
     }
+    pub(crate) fn has_newer_capture(&self, id: u64) -> bool {
+        self.generation != id && self.phase != Phase::Idle
+    }
     pub(crate) fn press(&mut self) -> Option<u64> {
         if matches!(self.phase, Phase::Listening | Phase::Transcribing) {
             return None;
@@ -77,6 +80,7 @@ pub(crate) struct Capture {
 
 impl Capture {
     pub(crate) fn start(device: &str) -> io::Result<Self> {
+        validate_device(device, "sources")?;
         let source = if device == "default" {
             "@DEFAULT_SOURCE@"
         } else {
@@ -137,6 +141,34 @@ impl Capture {
         if let Some(reader) = self.reader.take() {
             let _ = reader.join();
         }
+    }
+}
+
+pub(crate) fn validate_device(device: &str, kind: &str) -> io::Result<()> {
+    if device == "default" {
+        return Ok(());
+    }
+    let output = Command::new("/usr/bin/pactl")
+        .args(["list", "short", kind])
+        .output()?;
+    if !output.status.success() {
+        return Err(io::Error::other(format!(
+            "Could not inspect audio {kind}: {}",
+            output.status
+        )));
+    }
+    let listing = std::str::from_utf8(&output.stdout)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "Invalid audio device listing"))?;
+    if listing
+        .lines()
+        .any(|line| line.split('\t').nth(1) == Some(device))
+    {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("Selected audio device is unavailable: {device}"),
+        ))
     }
 }
 
