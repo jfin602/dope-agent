@@ -13,6 +13,7 @@ use crate::voice::{VoiceConfig, VoiceSettings};
 pub(crate) struct AgentConfig {
     pub(crate) model: String,
     pub(crate) endpoint: String,
+    pub(crate) stream_reasoning_effort: Option<String>,
     pub(crate) budget: ContextBudget,
     pub(crate) memory_enabled: bool,
     pub(crate) memory: Option<Arc<Mutex<MemoryStore>>>,
@@ -26,6 +27,7 @@ impl AgentConfig {
         // Built-in defaults
         let mut model = String::from("qwen3-0.6b");
         let mut endpoint = String::from("http://127.0.0.1:1234/v1/chat/completions");
+        let mut stream_reasoning_effort = None;
 
         let mut max_tokens = 8192;
         let mut output_tokens = 512;
@@ -72,6 +74,19 @@ impl AgentConfig {
 
                 "DOPE_AGENT_ENDPOINT" => {
                     endpoint = value.to_string();
+                }
+
+                "DOPE_STREAM_REASONING_EFFORT" => {
+                    stream_reasoning_effort = match value {
+                        "default" => None,
+                        "none" => Some("none".to_owned()),
+                        _ => {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "DOPE_STREAM_REASONING_EFFORT must be default or none",
+                            ));
+                        }
+                    };
                 }
 
                 "DOPE_CONTEXT_TOKENS" => {
@@ -160,6 +175,7 @@ impl AgentConfig {
         Ok(Self {
             model,
             endpoint,
+            stream_reasoning_effort,
             budget,
             memory_enabled,
             memory: None,
@@ -368,6 +384,28 @@ mod tests {
             valid.replace("127.0.0.1:8765/api/tts", "example.com:8765/api/tts"),
         )
         .unwrap();
+        assert!(AgentConfig::load(&paths).is_err());
+    }
+
+    #[test]
+    fn stream_reasoning_setting_is_explicit_and_bounded() {
+        let (_dir, paths) = isolated_paths();
+        assert!(
+            AgentConfig::load(&paths)
+                .unwrap()
+                .stream_reasoning_effort
+                .is_none()
+        );
+        fs::create_dir_all(&paths.root).unwrap();
+        fs::write(&paths.config, "DOPE_STREAM_REASONING_EFFORT=none\n").unwrap();
+        assert_eq!(
+            AgentConfig::load(&paths)
+                .unwrap()
+                .stream_reasoning_effort
+                .as_deref(),
+            Some("none")
+        );
+        fs::write(&paths.config, "DOPE_STREAM_REASONING_EFFORT=high\n").unwrap();
         assert!(AgentConfig::load(&paths).is_err());
     }
 

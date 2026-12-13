@@ -1,5 +1,6 @@
-use crate::protocol::{Decision, Request, Response};
+use crate::protocol::{Decision, Request, Response, StreamEvent};
 
+use std::cell::{Cell, RefCell};
 use std::env;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -294,6 +295,29 @@ fn handle_client(
                 }
             }
 
+            Ok(Request::AskStream {
+                turn_id,
+                prompt,
+                read_path,
+                write_path,
+            }) => {
+                if turn_id == 0 {
+                    Response::Error {
+                        message: "Invalid stream turn ID".into(),
+                    }
+                } else {
+                    stream.set_write_timeout(Some(Duration::from_secs(60)))?;
+                    return stream_ask(
+                        &mut stream,
+                        &config,
+                        turn_id,
+                        &prompt,
+                        read_path.as_deref(),
+                        write_path.as_deref(),
+                    );
+                }
+            }
+
             Ok(Request::MemoryList { before_id }) => {
                 match crate::inference::memory_list(&config, before_id) {
                     Ok(response) => response,
@@ -335,12 +359,202 @@ fn handle_client(
     write_response(&mut stream, &response)
 }
 
+fn stream_event(
+    stream: &mut UnixStream,
+    turn_id: u64,
+    next: &Cell<u64>,
+    event: StreamEvent,
+) -> io::Result<()> {
+    let event_id = next
+        .get()
+        .checked_add(1)
+        .ok_or_else(|| io::Error::other("Stream event ID overflow"))?;
+    next.set(event_id);
+    write_response(
+        stream,
+        &Response::Stream {
+            turn_id,
+            event_id,
+            event,
+        },
+    )
+}
+
+fn stream_chunks(
+    stream: &mut UnixStream,
+    turn_id: u64,
+    next: &Cell<u64>,
+    text: &str,
+    final_text: bool,
+) -> io::Result<()> {
+    let mut remaining = text;
+    while !remaining.is_empty() {
+        let mut end = remaining.len().min(512);
+        while !remaining.is_char_boundary(end) {
+            end -= 1;
+        }
+        let (chunk, rest) = remaining.split_at(end);
+        let event = if final_text {
+            StreamEvent::FinalChunk { text: chunk.into() }
+        } else {
+            StreamEvent::Delta { text: chunk.into() }
+        };
+        stream_event(stream, turn_id, next, event)?;
+        remaining = rest;
+    }
+    Ok(())
+}
+
+fn stream_ask(
+    stream: &mut UnixStream,
+    config: &AgentConfig,
+    turn_id: u64,
+    prompt: &str,
+    read_path: Option<&str>,
+    write_path: Option<&str>,
+) -> io::Result<()> {
+    let wire = RefCell::new(stream);
+    let next = Cell::new(0_u64);
+    let started = Instant::now();
+    let first_answer = Cell::new(false);
+    let result = crate::inference::ask_selected_stream(
+        config,
+        prompt,
+        read_path.map(Path::new),
+        write_path.map(Path::new),
+        &mut |summary| approval(&mut wire.borrow_mut(), summary),
+        &mut |text| {
+            if !first_answer.replace(true) {
+                tracing::debug!(
+                    turn_id,
+                    elapsed_ms = started.elapsed().as_millis(),
+                    "First classified answer delta"
+                );
+            }
+            stream_chunks(&mut wire.borrow_mut(), turn_id, &next, text, false)
+        },
+    );
+    tracing::debug!(
+        turn_id,
+        elapsed_ms = started.elapsed().as_millis(),
+        "Streaming agent turn settled"
+    );
+    match result {
+        Ok(text) => {
+            stream_chunks(&mut wire.borrow_mut(), turn_id, &next, &text, true)?;
+            stream_event(
+                &mut wire.borrow_mut(),
+                turn_id,
+                &next,
+                StreamEvent::Complete,
+            )
+        }
+        Err(error) => stream_event(
+            &mut wire.borrow_mut(),
+            turn_id,
+            &next,
+            StreamEvent::Error {
+                message: format!("Agent request failed: {error}"),
+            },
+        ),
+    }
+}
+
 // Client-side function, called by our CLI
 pub fn request_with_approval(
     command: &Request,
     on_approval: &mut dyn FnMut(&str, &str) -> io::Result<bool>,
 ) -> io::Result<Response> {
     request_at_with_approval(command, &socket_path()?, on_approval)
+}
+
+pub fn request_stream_with_approval(
+    command: &Request,
+    on_approval: &mut dyn FnMut(&str, &str) -> io::Result<bool>,
+    on_delta: &mut dyn FnMut(&str) -> io::Result<()>,
+) -> io::Result<Response> {
+    request_stream_at_with_approval(command, &socket_path()?, on_approval, on_delta)
+}
+
+fn request_stream_at_with_approval(
+    command: &Request,
+    path: &Path,
+    on_approval: &mut dyn FnMut(&str, &str) -> io::Result<bool>,
+    on_delta: &mut dyn FnMut(&str) -> io::Result<()>,
+) -> io::Result<Response> {
+    let Request::AskStream { turn_id, .. } = command else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Expected streaming Ask",
+        ));
+    };
+    let mut stream = UnixStream::connect(path)?;
+    stream.set_read_timeout(Some(Duration::from_secs(180)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+    let encoded = serde_json::to_vec(command).map_err(io::Error::other)?;
+    if encoded.len() + 1 > MAX_FRAME_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Request is too large",
+        ));
+    }
+    stream.write_all(&encoded)?;
+    stream.write_all(b"\n")?;
+    let mut next = 0_u64;
+    let mut final_text = String::new();
+    loop {
+        let line = read_frame(&stream)?;
+        if !line.ends_with(b"\n") || line.len() > MAX_FRAME_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Agent returned an incomplete or oversized stream event",
+            ));
+        }
+        let response: Response = serde_json::from_slice(&line).map_err(io::Error::other)?;
+        match response {
+            Response::Approval { id, summary } => {
+                let approve = on_approval(&id, &summary)?;
+                let encoded =
+                    serde_json::to_vec(&Decision { id, approve }).map_err(io::Error::other)?;
+                stream.write_all(&encoded)?;
+                stream.write_all(b"\n")?;
+            }
+            Response::Stream {
+                turn_id: response_id,
+                event_id,
+                event,
+            } => {
+                if response_id != *turn_id || event_id != next + 1 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "Stale or out-of-order stream event",
+                    ));
+                }
+                next = event_id;
+                match event {
+                    StreamEvent::Delta { text } => on_delta(&text)?,
+                    StreamEvent::FinalChunk { text } => {
+                        if final_text.len() + text.len() > 32_768 {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "Final stream answer exceeds limit",
+                            ));
+                        }
+                        final_text.push_str(&text);
+                    }
+                    StreamEvent::Complete => return Ok(Response::Message { text: final_text }),
+                    StreamEvent::Error { message } => return Ok(Response::Error { message }),
+                }
+            }
+            Response::Error { message } if next == 0 => return Ok(Response::Error { message }),
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Unexpected stream response",
+                ));
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -438,7 +652,7 @@ fn approval_for(stream: &mut UnixStream, summary: &str, timeout: Duration) -> io
 
 fn read_frame(stream: &UnixStream) -> io::Result<Vec<u8>> {
     let mut line = Vec::new();
-    BufReader::new(stream)
+    BufReader::with_capacity(1, stream)
         .take((MAX_FRAME_BYTES + 1) as u64)
         .read_until(b'\n', &mut line)?;
     Ok(line)
@@ -488,12 +702,14 @@ fn format_uptime(total_seconds: u64) -> String {
 mod tests {
     use super::{
         IpcServer, MAX_FRAME_BYTES, MAX_WORKERS, approval_for, format_uptime, read_frame,
-        request_at, request_at_with_approval,
+        request_at, request_at_with_approval, request_stream_at_with_approval, stream_chunks,
+        stream_event, write_response,
     };
     use crate::config::AgentConfig;
     use crate::context::context_budget::ContextBudget;
     use crate::memory::MemoryStore;
-    use crate::protocol::{Request, Response};
+    use crate::protocol::{Request, Response, StreamEvent};
+    use std::cell::Cell;
     use std::fs;
     use std::io::{BufRead, BufReader, Write};
     use std::os::unix::fs::PermissionsExt;
@@ -505,6 +721,98 @@ mod tests {
     use std::time::{Duration, Instant};
 
     static NEXT_DIR: AtomicUsize = AtomicUsize::new(0);
+
+    #[test]
+    fn stream_client_keeps_exact_ids_and_reassembles_long_final() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stream.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = thread::spawn(move || {
+            let (mut wire, _) = listener.accept().unwrap();
+            let request: Request = serde_json::from_slice(&read_frame(&wire).unwrap()).unwrap();
+            assert!(matches!(request, Request::AskStream { turn_id: 77, .. }));
+            let next = Cell::new(0);
+            stream_chunks(&mut wire, 77, &next, "Early 🌿.", false).unwrap();
+            stream_chunks(&mut wire, 77, &next, &"A".repeat(10_000), true).unwrap();
+            stream_event(&mut wire, 77, &next, StreamEvent::Complete).unwrap();
+        });
+        let mut deltas = String::new();
+        let result = request_stream_at_with_approval(
+            &Request::AskStream {
+                turn_id: 77,
+                prompt: "test".into(),
+                read_path: None,
+                write_path: None,
+            },
+            &path,
+            &mut |_, _| panic!("No approval expected"),
+            &mut |delta| {
+                deltas.push_str(delta);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(deltas, "Early 🌿.");
+        assert_eq!(
+            result,
+            Response::Message {
+                text: "A".repeat(10_000)
+            }
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn stream_client_rejects_stale_event_and_preserves_approval() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stream.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = thread::spawn(move || {
+            let (mut wire, _) = listener.accept().unwrap();
+            let _ = read_frame(&wire).unwrap();
+            write_response(
+                &mut wire,
+                &Response::Approval {
+                    id: "exact".into(),
+                    summary: "Confirm".into(),
+                },
+            )
+            .unwrap();
+            let decision: crate::protocol::Decision =
+                serde_json::from_slice(&read_frame(&wire).unwrap()).unwrap();
+            assert_eq!(decision.id, "exact");
+            assert!(!decision.approve);
+            write_response(
+                &mut wire,
+                &Response::Stream {
+                    turn_id: 11,
+                    event_id: 2,
+                    event: StreamEvent::Complete,
+                },
+            )
+            .unwrap();
+        });
+        let mut approvals = 0;
+        let error = request_stream_at_with_approval(
+            &Request::AskStream {
+                turn_id: 11,
+                prompt: "test".into(),
+                read_path: None,
+                write_path: None,
+            },
+            &path,
+            &mut |_, summary| {
+                approvals += 1;
+                assert_eq!(summary, "Confirm");
+                Ok(false)
+            },
+            &mut |_| Ok(()),
+        )
+        .unwrap_err();
+        assert_eq!(approvals, 1);
+        assert!(error.to_string().contains("out-of-order"));
+        server.join().unwrap();
+    }
 
     struct TestSocket {
         dir: PathBuf,
@@ -591,6 +899,7 @@ mod tests {
             voice: crate::voice::VoiceConfig::default(),
             model: "test-model".into(),
             endpoint: "http://127.0.0.1:1234/v1/chat/completions".into(),
+            stream_reasoning_effort: None,
             budget: ContextBudget::new(8192, 512, 512),
             memory_enabled: false,
             memory: None,

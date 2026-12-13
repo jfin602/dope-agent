@@ -1,5 +1,6 @@
 mod provider;
 mod request;
+mod stream;
 
 use std::collections::HashSet;
 use std::path::Path;
@@ -62,6 +63,39 @@ pub(crate) fn ask_selected(
     write_path: Option<&Path>,
     confirm: &mut dyn FnMut(&str) -> io::Result<bool>,
 ) -> AgentResult<String> {
+    ask_selected_inner(
+        config,
+        prompt,
+        read_path,
+        write_path,
+        false,
+        confirm,
+        &mut |_| Ok(()),
+    )
+}
+
+pub(crate) fn ask_selected_stream(
+    config: &AgentConfig,
+    prompt: &str,
+    read_path: Option<&Path>,
+    write_path: Option<&Path>,
+    confirm: &mut dyn FnMut(&str) -> io::Result<bool>,
+    on_answer: &mut dyn FnMut(&str) -> io::Result<()>,
+) -> AgentResult<String> {
+    ask_selected_inner(
+        config, prompt, read_path, write_path, true, confirm, on_answer,
+    )
+}
+
+fn ask_selected_inner(
+    config: &AgentConfig,
+    prompt: &str,
+    read_path: Option<&Path>,
+    write_path: Option<&Path>,
+    streaming: bool,
+    confirm: &mut dyn FnMut(&str) -> io::Result<bool>,
+    on_answer: &mut dyn FnMut(&str) -> io::Result<()>,
+) -> AgentResult<String> {
     let _turn_guard = TURN_LOCK
         .lock()
         .map_err(|_| io::Error::other("Agent turn lock poisoned"))?;
@@ -97,7 +131,16 @@ pub(crate) fn ask_selected(
         }
     };
     let (answer, persistable) = run_agent_with_status(
-        config, prompt, &messages, &mut grant, write_path, true, confirm,
+        config,
+        prompt,
+        &messages,
+        &mut grant,
+        write_path,
+        AgentRun {
+            other_tools: true,
+            on_answer: streaming.then_some(on_answer),
+        },
+        confirm,
     )?;
     if persistable && config.memory_enabled {
         let store = config
@@ -156,16 +199,23 @@ enum CheckedCall {
     WriteAlreadyDone,
 }
 
+type AnswerSink<'a> = dyn FnMut(&str) -> io::Result<()> + 'a;
+
+struct AgentRun<'a> {
+    other_tools: bool,
+    on_answer: Option<&'a mut AnswerSink<'a>>,
+}
+
 fn run_agent_with_status(
     config: &AgentConfig,
     prompt: &str,
     messages: &[ChatMessage],
     grant: &mut Option<ReadGrant>,
     write_path: Option<&Path>,
-    other_tools: bool,
+    mut options: AgentRun<'_>,
     confirm: &mut dyn FnMut(&str) -> io::Result<bool>,
 ) -> AgentResult<(String, bool)> {
-    let (inspect_enabled, open_enabled) = if other_tools {
+    let (inspect_enabled, open_enabled) = if options.other_tools {
         tool_relevance(prompt)
     } else {
         (false, false)
@@ -191,7 +241,7 @@ fn run_agent_with_status(
             if open_enabled && after_required_read {
                 enabled.push("open");
             }
-            if other_tools && after_required_read && write_path.is_some() {
+            if options.other_tools && after_required_read && write_path.is_some() {
                 enabled.push("write");
             }
             let body = request::build_with_tools(
@@ -213,7 +263,18 @@ fn run_agent_with_status(
                 )
                 .into());
             }
-            match provider::complete(&config.endpoint, &body, rounds)? {
+            let reply = if let Some(on_answer) = options.on_answer.as_deref_mut() {
+                provider::complete_stream(
+                    &config.endpoint,
+                    &body,
+                    rounds,
+                    config.stream_reasoning_effort.as_deref(),
+                    on_answer,
+                )?
+            } else {
+                provider::complete(&config.endpoint, &body, rounds)?
+            };
+            match reply {
                 provider::ProviderReply::Text(text) => {
                     if grant.is_some() && !read_succeeded {
                         return Err(io::Error::new(
@@ -404,7 +465,10 @@ fn run_agent(
         messages,
         grant,
         write_path,
-        other_tools,
+        AgentRun {
+            other_tools,
+            on_answer: None,
+        },
         confirm,
     )
     .map(|(answer, _)| answer)
@@ -496,6 +560,7 @@ mod tests {
                 "http://{}/v1/chat/completions",
                 listener.local_addr().unwrap()
             ),
+            stream_reasoning_effort: None,
             budget: ContextBudget::new(65536, 512, 512),
             memory_enabled: false,
             memory: None,
@@ -1110,6 +1175,7 @@ mod tests {
             voice: crate::voice::VoiceConfig::default(),
             model: "test-model".into(),
             endpoint: format!("http://{address}/v1/chat/completions"),
+            stream_reasoning_effort: None,
             budget: ContextBudget::new(65536, 512, 512),
             memory_enabled: false,
             memory: None,
@@ -1296,6 +1362,7 @@ mod tests {
             voice: crate::voice::VoiceConfig::default(),
             model: "test-model".into(),
             endpoint: "http://127.0.0.1:1/v1/chat/completions".into(),
+            stream_reasoning_effort: None,
             budget: ContextBudget::new(1, 0, 0),
             memory_enabled: false,
             memory: None,
@@ -1495,6 +1562,134 @@ mod tests {
             )
             .is_err()
         );
+        assert!(!path.exists());
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn streamed_tool_batch_preflight_prevents_earlier_write() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut config = test_config(&listener);
+        config.stream_reasoning_effort = Some("none".into());
+        let dir = private_tempdir();
+        let path = dir.path().join("denied.txt");
+        let server = thread::spawn(move || {
+            let (mut wire, _) = listener.accept().unwrap();
+            let request = mock_request(&mut wire);
+            assert_eq!(request["stream"], true);
+            assert!(request.get("reasoning_effort").is_none());
+            let event = serde_json::json!({"choices":[{"index":0,"delta":{"tool_calls":[
+                {"index":0,"id":"write_first","type":"function","function":{"name":"write","arguments":"{\"content\":\"never\"}"}},
+                {"index":1,"id":"unknown_second","type":"function","function":{"name":"shell","arguments":"{}"}}
+            ]}}]});
+            let finish = serde_json::json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]});
+            let body = format!("data: {event}\n\ndata: {finish}\n\ndata: [DONE]\n\n");
+            write!(wire, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        });
+        let mut deltas = 0;
+        let error = ask_selected_stream(
+            &config,
+            "Save a note",
+            None,
+            Some(&path),
+            &mut |_| panic!("No approval expected"),
+            &mut |_| {
+                deltas += 1;
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("not enabled"));
+        assert_eq!(deltas, 0);
+        assert!(!path.exists());
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn streamed_plain_answer_uses_explicit_reasoning_setting() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut config = test_config(&listener);
+        config.stream_reasoning_effort = Some("none".into());
+        let server = thread::spawn(move || {
+            let (mut wire, _) = listener.accept().unwrap();
+            let request = mock_request(&mut wire);
+            assert_eq!(request["stream"], true);
+            assert_eq!(request["reasoning_effort"], "none");
+            let content =
+                serde_json::json!({"choices":[{"index":0,"delta":{"content":"Hello 🌿."}}]});
+            let finish =
+                serde_json::json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]});
+            let body = format!("data: {content}\n\ndata: {finish}\n\ndata: [DONE]\n\n");
+            write!(wire, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        });
+        let mut deltas = String::new();
+        let answer = ask_selected_stream(
+            &config,
+            "Hello",
+            None,
+            None,
+            &mut |_| panic!("No approval expected"),
+            &mut |part| {
+                deltas.push_str(part);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(deltas, "Hello 🌿.");
+        assert_eq!(answer, deltas);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn streamed_write_still_requires_exact_approval() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let config = test_config(&listener);
+        let dir = private_tempdir();
+        let path = dir.path().join("never.txt");
+        let server = thread::spawn(move || {
+            for round in 0..2 {
+                let (mut wire, _) = listener.accept().unwrap();
+                let request = mock_request(&mut wire);
+                assert_eq!(request["stream"], true);
+                let (delta, reason) = if round == 0 {
+                    (
+                        serde_json::json!({"tool_calls":[{"index":0,"id":"write_once","type":"function","function":{"name":"write","arguments":"{\"content\":\"never\"}"}}]}),
+                        "tool_calls",
+                    )
+                } else {
+                    (
+                        serde_json::json!({"content":"The note was not saved."}),
+                        "stop",
+                    )
+                };
+                let event = serde_json::json!({"choices":[{"index":0,"delta":delta}]});
+                let finish =
+                    serde_json::json!({"choices":[{"index":0,"delta":{},"finish_reason":reason}]});
+                let body = format!("data: {event}\n\ndata: {finish}\n\ndata: [DONE]\n\n");
+                write!(wire, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            }
+        });
+        let mut approvals = 0;
+        let mut deltas = 0;
+        let answer = ask_selected_stream(
+            &config,
+            "Save a note",
+            None,
+            Some(&path),
+            &mut |summary| {
+                approvals += 1;
+                assert!(summary.contains("never"));
+                Ok(false)
+            },
+            &mut |_| {
+                deltas += 1;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(approvals, 1);
+        assert_eq!(deltas, 0);
+        assert!(answer.contains("User denied or approval expired"));
         assert!(!path.exists());
         server.join().unwrap();
     }

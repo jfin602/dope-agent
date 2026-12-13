@@ -11,6 +11,7 @@ mod protocol;
 mod tools;
 mod voice;
 mod voice_capture;
+mod voice_phrases;
 mod voice_playback;
 
 use agent::Agent;

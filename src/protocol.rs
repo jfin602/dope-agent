@@ -17,6 +17,12 @@ pub enum Request {
         read_path: Option<String>,
         write_path: Option<String>,
     },
+    AskStream {
+        turn_id: u64,
+        prompt: String,
+        read_path: Option<String>,
+        write_path: Option<String>,
+    },
     MemoryList {
         before_id: Option<i64>,
     },
@@ -45,6 +51,11 @@ pub enum Response {
     Message {
         text: String,
     },
+    Stream {
+        turn_id: u64,
+        event_id: u64,
+        event: StreamEvent,
+    },
     Approval {
         id: String,
         summary: String,
@@ -62,6 +73,15 @@ pub enum Response {
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum StreamEvent {
+    Delta { text: String },
+    FinalChunk { text: String },
+    Complete,
+    Error { message: String },
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Decision {
     pub id: String,
     pub approve: bool,
@@ -69,7 +89,7 @@ pub struct Decision {
 
 #[cfg(test)]
 mod tests {
-    use super::{MemoryEntry, Request, Response};
+    use super::{MemoryEntry, Request, Response, StreamEvent};
 
     #[test]
     fn requests_round_trip() {
@@ -87,6 +107,12 @@ mod tests {
                 prompt: "Summarize and save".into(),
                 read_path: Some("/tmp/source.txt".into()),
                 write_path: Some("/tmp/summary.md".into()),
+            },
+            Request::AskStream {
+                turn_id: 9,
+                prompt: "Say hello".into(),
+                read_path: None,
+                write_path: None,
             },
             Request::MemoryList {
                 before_id: Some(21),
@@ -108,6 +134,11 @@ mod tests {
             },
             Response::Message {
                 text: "hello 🌿".into(),
+            },
+            Response::Stream {
+                turn_id: 9,
+                event_id: 1,
+                event: StreamEvent::Delta { text: "Hi".into() },
             },
             Response::Approval {
                 id: "one-use".into(),

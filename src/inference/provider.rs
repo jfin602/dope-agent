@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::io::{self, Read};
+use std::io::{self, BufReader, Read};
 use std::time::Duration;
 
 #[derive(Deserialize)]
@@ -131,8 +131,14 @@ pub(super) fn complete(
         .next()
         .ok_or("Model returned no choices")?;
 
-    let message = choice.message;
+    classify(choice.message, body, round)
+}
 
+fn classify(
+    message: Message,
+    body: &Value,
+    round: usize,
+) -> Result<ProviderReply, Box<dyn std::error::Error + Send + Sync>> {
     if !message.tool_calls.is_empty() {
         Ok(ProviderReply::ToolCalls(message.tool_calls))
     } else {
@@ -154,6 +160,54 @@ pub(super) fn complete(
             _ => Err("Model returned no text or tool calls".into()),
         }
     }
+}
+
+pub(super) fn complete_stream(
+    endpoint: &str,
+    body: &Value,
+    round: usize,
+    reasoning_effort: Option<&str>,
+    on_answer: &mut dyn FnMut(&str) -> io::Result<()>,
+) -> Result<ProviderReply, Box<dyn std::error::Error + Send + Sync>> {
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(120))
+        .build()?;
+    let mut streaming_body = body.clone();
+    streaming_body["stream"] = Value::Bool(true);
+    if body["tools"].as_array().is_none_or(Vec::is_empty)
+        && let Some(effort) = reasoning_effort
+    {
+        streaming_body["reasoning_effort"] = Value::String(effort.to_owned());
+    }
+    let response = client.post(endpoint).json(&streaming_body).send()?;
+    if !response.status().is_success() {
+        return Err(io::Error::other(format!(
+            "Local model streaming returned HTTP {}",
+            response.status()
+        ))
+        .into());
+    }
+    if response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_none_or(|value| !value.starts_with("text/event-stream"))
+    {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "Expected model SSE stream").into());
+    }
+    let parsed = super::stream::decode(
+        &mut BufReader::new(response),
+        body["tools"].as_array().is_none_or(Vec::is_empty) && reasoning_effort == Some("none"),
+        on_answer,
+    )?;
+    classify(
+        Message {
+            content: parsed.content,
+            tool_calls: parsed.tool_calls,
+        },
+        body,
+        round,
+    )
 }
 
 fn parse_gemma_calls(text: &str, round: usize) -> Result<Option<Vec<ToolCall>>, &'static str> {
