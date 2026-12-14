@@ -2,11 +2,15 @@
 
 A local-first, general-purpose Linux computer assistant written in Rust, and a hands-on course in building it yourself.
 
-The first target is a Linux Mint/Cinnamon/X11 desktop assistant built with **Slint + Rust**. It has a frameless popup, text requests and replies, a drag header, bottom-left placement, independent Pin and Sticky controls, and a single-instance show-only activation socket. A configured X11 voice key shows the window and starts capture on one press; release finalizes speech, and only X hides the window. A bounded Rust-native tool loop supports read, inspect, open and write; MVP 3 adds opt-in durable history with inspect/delete controls. Managed local speech and an offline package are present; full physical voice qualification remains open. A unified SQLite context engine with permissioned desktop grounding follows. **Voice, Memory, Speed and Accuracy** are the core product. This is a general-purpose personal assistant, not a coding agent. There is no mandatory chat selection.
+<<<<<<< HEAD
+The first target is a Linux Mint/Cinnamon/X11 desktop assistant built with **Slint + Rust**. It has a frameless popup, text requests and replies, a drag header, bottom-left placement, independent Pin and Sticky controls, and a single-instance activation socket for a Cinnamon shortcut. A bounded Rust-native tool loop supports read, inspect, open and write; MVP 3 adds opt-in durable history with inspect/delete controls. Voice is the current milestone; a unified SQLite context engine with permissioned desktop grounding follows. **Voice, Memory, Speed and Accuracy** are the core product. This is a general-purpose personal assistant, not a coding agent. There is no mandatory chat selection.
 
 ## Selected architecture — unified context (planned, not implemented)
 
 Dope Agent will use one SQLite-backed document-relational context engine as its sole memory authority across text, voice, desktop observations, working context, episodes and knowledge. With persistence disabled, the same engine uses in-memory SQLite; private turns are isolated. A configurable local multimodal reasoning model (Gemma 4 is the initial target) interprets meaningful screen changes only with explicit permission, and interactive questions take priority over bounded background observation and consolidation. Raw screenshots and audio are not durable memory by default. See [context contract](docs/CONTEXT.md), [memory contract](docs/MEMORY.md) and [MVP 5 implementation prompts](docs/tasks/mvp5/README.md). The current five-exchange implementation remains until migration and qualification.
+=======
+The first target is a Linux Mint/Cinnamon/X11 desktop assistant built with **Slint + Rust**. It has a frameless popup, text requests and replies, a drag header, bottom-left placement, independent Pin and Sticky controls, and a single-instance activation socket for a Cinnamon shortcut. A bounded Rust-native tool loop supports read, inspect, open and write; MVP 3 adds opt-in durable history with inspect/delete controls. Managed local speech and an offline package are present; full physical voice qualification remains open. Intelligent indexed memory follows. **Voice, Memory, Speed and Accuracy** are the core product. This is a general-purpose personal assistant, not a coding agent. There is no mandatory chat selection.
+>>>>>>> be28b50 (c6)
 
 ## Mentor Mode — project-scoped teaching (planned)
 
@@ -71,7 +75,7 @@ For source builds, use the [example config](config.env.example) for explicit Voi
 
 The Slint **Settings** button shows observed managed speech state, the selected Moonshine/Pocket models and voice, and separate reasoning-server reachability. It offers an explicit switch to external local Voice Lab, retaining its endpoint fields. It also lists microphone and speaker devices, model, token-budget and memory settings. Saving validates and privately writes `config.env`. In the installed app with the account's normal profile, Save restarts the user daemon and refreshes its speech state and the desktop hotkey; a failed restart remains visible. An isolated or source-built client saves without touching the installed service. Save does not start Voice Lab or a reasoning server.
 
-`make dev-install` retains the binary-only development install; `make install` deliberately points to the offline archive. `make deploy` remains development-only and restarts the user service. Installing a new executable does not replace an already-running desktop process: restart that client to use the new desktop build. Use `make status` and `make logs` to inspect a service.
+`make dev-install` retains the binary-only development install; `make install` deliberately points to the offline archive. `make deploy` remains development-only and restarts the user service. Installing a new executable does not replace an already-running desktop process: close that process and summon the assistant again to use the new desktop build. Use `make status` and `make logs` to inspect a service.
 
 ```sh
 make verify

@@ -689,26 +689,26 @@ export component AssistantWindow inherits Window {
                 Text { text: "Paths grant access only for the next request, then clear."; color: #b4b4ae; font-size: 11px; height: 30px; wrap: word-wrap; }
                 Text { text: "Audio"; color: #efefec; font-size: 13px; font-weight: 600; height: 22px; }
                 CheckBox { text: "Enable push-to-talk voice"; checked <=> root.settings-voice-enabled; }
-                Text { text: "Speech source"; color: #efefec; font-size: 11px; height: 18px; }
+                Text { text: "Speech source"; color: #c7d0df; font-size: 11px; height: 18px; }
                 ComboBox { model: ["Bundled Balanced", "External Voice Lab", "Mixed (preserve)"]; current-value <=> root.settings-speech-source; }
-                Text { text: root.settings-speech-status; color: #b4b4ae; font-size: 11px; height: 84px; wrap: word-wrap; }
-                Text { text: "Microphone"; color: #efefec; font-size: 11px; height: 18px; }
+                Text { text: root.settings-speech-status; color: #929eaf; font-size: 11px; height: 84px; wrap: word-wrap; }
+                Text { text: "Microphone"; color: #c7d0df; font-size: 11px; height: 18px; }
                 ComboBox { model: root.settings-input-options; current-value <=> root.settings-audio-input; }
                 Text { text: "Speakers"; color: #efefec; font-size: 11px; height: 18px; }
                 ComboBox { model: root.settings-output-options; current-value <=> root.settings-audio-output; }
-                Text { text: root.settings-device-help; color: #b4b4ae; font-size: 11px; height: 64px; wrap: word-wrap; }
+                Text { text: root.settings-device-help; color: #929eaf; font-size: 11px; height: 64px; wrap: word-wrap; }
                 if root.settings-speech-source != "Bundled Balanced": SettingsTextField { label: "Speech recognition URL"; value <=> root.settings-stt-endpoint; }
                 if root.settings-speech-source != "Bundled Balanced": SettingsTextField { label: "Speech playback URL"; value <=> root.settings-tts-endpoint; }
-                Text { text: "Speech voice"; color: #efefec; font-size: 11px; height: 18px; }
+                Text { text: "Speech voice"; color: #c7d0df; font-size: 11px; height: 18px; }
                 ComboBox { model: ["alba", "anna"]; current-value <=> root.settings-tts-voice; }
                 SettingsTextField { label: "Voice shortcut (off or X11 keycode chord)"; value <=> root.settings-voice-hotkey; }
-                Text { text: "Selected: Moonshine English Small Streaming; Pocket english_18m_2026-10, CPU."; color: #b4b4ae; font-size: 11px; height: 36px; wrap: word-wrap; }
+                Text { text: "Selected: Moonshine English Small Streaming; Pocket english_18m_2026-10, CPU."; color: #929eaf; font-size: 11px; height: 36px; wrap: word-wrap; }
 
                 Text { text: "Local model"; color: #efefec; font-size: 13px; font-weight: 600; height: 22px; }
                 SettingsTextField { label: "Loaded model ID"; value <=> root.settings-model; }
                 SettingsTextField { label: "Model server URL"; value <=> root.settings-endpoint; }
-                Text { text: root.settings-reasoning-status; color: #b4b4ae; font-size: 11px; height: 40px; wrap: word-wrap; }
-                Text { text: "Reasoning for voice stream"; color: #efefec; font-size: 11px; height: 18px; }
+                Text { text: root.settings-reasoning-status; color: #929eaf; font-size: 11px; height: 40px; wrap: word-wrap; }
+                Text { text: "Reasoning for voice stream"; color: #c7d0df; font-size: 11px; height: 18px; }
                 ComboBox { model: ["default", "none"]; current-value <=> root.settings-reasoning; }
                 Text { text: "none speaks the first sentence early, then groups two sentences; default waits for the final answer."; color: #b4b4ae; font-size: 11px; height: 42px; wrap: word-wrap; }
                 SettingsTextField { label: "Context tokens"; value <=> root.settings-context-tokens; }

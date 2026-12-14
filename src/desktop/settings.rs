@@ -7,8 +7,6 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::rc::Rc;
-use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use super::{AssistantWindow, hotkey};
@@ -16,6 +14,41 @@ use crate::config::{AgentConfig, AgentPaths, SettingsDraft};
 use crate::protocol::{Request, Response, SpeechRuntimeStatus};
 use crate::voice::VoiceConfig;
 use crate::voice_capture::ReleaseLatch;
+
+fn refresh_observed_status(window: slint::Weak<AssistantWindow>, endpoint: String) {
+    let _ = std::thread::Builder::new()
+        .name("desktop-settings-status".into())
+        .spawn(move || {
+            let speech = crate::ipc::request_with_approval(&Request::SpeechStatus, &mut |_, _| Ok(false));
+            let reasoning = reqwest::Url::parse(&endpoint)
+                .ok()
+                .and_then(|url| {
+                    let addresses = (url.host_str()?.to_owned(), url.port_or_known_default()?)
+                        .to_socket_addrs()
+                        .ok()?;
+                    Some(addresses.into_iter().any(|address| {
+                        TcpStream::connect_timeout(&address, Duration::from_millis(500)).is_ok()
+                    }))
+                })
+                .unwrap_or(false);
+            let _ = window.upgrade_in_event_loop(move |ui| {
+                if !ui.get_settings_open() { return; }
+                let state = |status: SpeechRuntimeStatus| format!("{:?}{}", status.state,
+                    status.reason.map_or(String::new(), |reason| format!(": {reason}")));
+                ui.set_settings_speech_status(match speech {
+                    Ok(Response::SpeechStatus { stt, tts, description, .. }) =>
+                        format!("{description}\nSTT: {}; TTS: {}", state(stt), state(tts)),
+                    Ok(Response::Error { message }) => format!("Speech status unavailable: {message}"),
+                    _ => "Speech status unavailable: agent not responding".to_owned(),
+                }.into());
+                ui.set_settings_reasoning_status(if reasoning {
+                    "Reasoning server reachable; model readiness is unverified."
+                } else {
+                    "Reasoning server unavailable; text and speech answers need a separately loaded model."
+                }.into());
+            });
+        });
+}
 
 fn refresh_observed_status(window: slint::Weak<AssistantWindow>, endpoint: String) {
     let _ = std::thread::Builder::new()
@@ -284,7 +317,6 @@ pub(super) fn install(
             }
         }
         ui.set_settings_status("Saved and applied. Agent restarted.".into());
-        super::refresh_models(ui.as_weak());
         refresh_observed_status(
             ui.as_weak(),
             AgentPaths::new()
