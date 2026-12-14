@@ -15,6 +15,7 @@ use crate::voice_playback;
 
 mod activation;
 mod hotkey;
+mod settings;
 mod x11_position;
 mod x11_sticky;
 
@@ -222,7 +223,7 @@ fn speak_queued(
     request_id: u64,
 ) -> io::Result<()> {
     let mut first_error = None;
-    for phrase in receiver {
+    for (index, phrase) in receiver.into_iter().enumerate() {
         if cancelled.load(Ordering::Acquire) || first_error.is_some() {
             continue;
         }
@@ -241,23 +242,20 @@ fn speak_queued(
                 ui.set_voice_status("Preparing local speech...".into());
             }
         });
-        let generated = {
-            static SYNTH_LOCK: Mutex<()> = Mutex::new(());
-            let _guard = SYNTH_LOCK
-                .lock()
-                .map_err(|_| io::Error::other("Speech queue poisoned"))?;
-            if cancelled.load(Ordering::Acquire) {
-                Err(io::Error::new(io::ErrorKind::Interrupted, "Speech stopped"))
-            } else {
-                let started = std::time::Instant::now();
-                let result = config.synthesize(&phrase);
-                tracing::debug!(
-                    request_id,
-                    elapsed_ms = started.elapsed().as_millis(),
-                    "Pocket synthesis settled"
-                );
-                result
-            }
+        let generated = if cancelled.load(Ordering::Acquire) {
+            Err(io::Error::new(io::ErrorKind::Interrupted, "Speech stopped"))
+        } else {
+            let phrase_id = u32::try_from(index + 1).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidInput, "Too many speech phrases")
+            })?;
+            let started = std::time::Instant::now();
+            let result = crate::speech_ipc::synthesize(request_id, phrase_id, &phrase);
+            tracing::debug!(
+                request_id,
+                elapsed_ms = started.elapsed().as_millis(),
+                "Pocket synthesis settled"
+            );
+            result
         };
         let result = generated.and_then(|wav| {
             if cancelled.load(Ordering::Acquire) {
@@ -363,6 +361,9 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
             None
         }
     };
+    let voice_config = Rc::new(RefCell::new(voice_config));
+    let hotkey_guard = Rc::new(RefCell::new(None::<hotkey::HotkeyGuard>));
+    settings::install(&window, voice_config.clone(), hotkey_guard.clone());
 
     let _activation_guard = match activation::start(window.as_weak())? {
         activation::Startup::AlreadyRunning => {
@@ -382,11 +383,30 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
     let close_queued_voice = queued_voice.clone();
     let close_active_voice = active_voice.clone();
     window.on_close_window(move || {
-        close_voice_state.lock().unwrap().cancel();
+        let transcribing = {
+            let mut state = close_voice_state.lock().unwrap();
+            let id = state.current_transcription();
+            state.cancel();
+            id
+        };
+        if let Some(id) = transcribing {
+            let _ = std::thread::Builder::new()
+                .name("speech-close-transcribe".into())
+                .spawn(move || {
+                    let _ =
+                        crate::speech_ipc::cancel(crate::protocol::SpeechKind::Transcription, id);
+                });
+        }
         close_queued_voice.lock().unwrap().take();
         if let Some(turn) = close_active_voice.lock().unwrap().as_ref() {
             turn.cancelled.store(true, Ordering::Release);
             let turn_id = turn.request_id;
+            let _ = std::thread::Builder::new()
+                .name("speech-close-synthesis".into())
+                .spawn(move || {
+                    let _ =
+                        crate::speech_ipc::cancel(crate::protocol::SpeechKind::Synthesis, turn_id);
+                });
             let _ = std::thread::Builder::new()
                 .name("voice-close-cancel".into())
                 .spawn(move || request_turn_cancel(turn_id));
@@ -406,6 +426,7 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         if let Some(ui) = close_window.upgrade() {
             ui.set_memory_open(false);
+            ui.set_settings_open(false);
             ui.set_memory_confirming(false);
             ui.set_voice_state(
                 if ui.get_inference_state() == "processing"
@@ -426,7 +447,8 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
     let press_active_voice = active_voice.clone();
     let press_queued_voice = queued_voice.clone();
     window.on_voice_press(move || {
-        let Some(config) = press_config.as_ref() else {
+        let config = press_config.borrow();
+        let Some(config) = config.as_ref() else {
             return;
         };
         let Some(ui) = press_window.upgrade() else {
@@ -476,7 +498,6 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
     let release_window = window.as_weak();
     let release_state = voice_state.clone();
     let release_capture = voice_capture.clone();
-    let release_config = voice_config.clone();
     let release_pending_voice = pending_voice.clone();
     let release_queued_voice = queued_voice.clone();
     window.on_voice_release(move || {
@@ -496,7 +517,6 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
         let worker_state = release_state.clone();
         let worker_pending_voice = release_pending_voice.clone();
         let worker_queued_voice = release_queued_voice.clone();
-        let config = release_config.as_ref().unwrap().clone();
         let spawn = std::thread::Builder::new()
             .name("voice-transcribe".into())
             .spawn(move || {
@@ -508,7 +528,7 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
                         "Voice capture finalized"
                     );
                     let started = std::time::Instant::now();
-                    let result = config.transcribe(&wav);
+                    let result = crate::speech_ipc::transcribe(id, &wav);
                     tracing::debug!(
                         utterance_id = id,
                         elapsed_ms = started.elapsed().as_millis(),
@@ -562,7 +582,17 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
     let cancel_active_voice = active_voice.clone();
     let cancel_pending = pending.clone();
     window.on_voice_cancel(move || {
-        cancel_state.lock().unwrap().cancel();
+        let transcribing = {
+            let mut state = cancel_state.lock().unwrap();
+            let id = state.current_transcription();
+            state.cancel();
+            id
+        };
+        if let Some(id) = transcribing {
+            let _ = std::thread::Builder::new()
+                .name("speech-transcribe-cancel".into())
+                .spawn(move || { let _ = crate::speech_ipc::cancel(crate::protocol::SpeechKind::Transcription, id); });
+        }
         cancel_queued_voice.lock().unwrap().take();
         if let Some((_, capture)) = cancel_capture.borrow_mut().take() {
             let _ = std::thread::Builder::new()
@@ -572,6 +602,10 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
         let active = cancel_active_voice.lock().unwrap();
         if let Some(turn) = active.as_ref() {
             turn.cancelled.store(true, Ordering::Release);
+            let speech_id = turn.request_id;
+            let _ = std::thread::Builder::new()
+                .name("speech-synthesis-cancel".into())
+                .spawn(move || { let _ = crate::speech_ipc::cancel(crate::protocol::SpeechKind::Synthesis, speech_id); });
             if let Some(ui) = cancel_window.upgrade() {
                 let provider_active = ui.get_inference_state() == "processing"
                     || ui.get_inference_state() == "approval";
@@ -726,6 +760,12 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         if let Some(previous) = submit_active_voice.lock().unwrap().take() {
             previous.cancelled.store(true, Ordering::Release);
+            let id = previous.request_id;
+            let _ = std::thread::Builder::new()
+                .name("speech-replaced-cancel".into())
+                .spawn(move || {
+                    let _ = crate::speech_ipc::cancel(crate::protocol::SpeechKind::Synthesis, id);
+                });
         }
         let read_path = ui.get_read_path().to_string();
         let write_path = ui.get_write_path().to_string();
@@ -757,7 +797,7 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
         let result_queued_voice = submit_queued_voice.clone();
         let result_pending_voice = submit_pending_voice.clone();
         let result_voice_state = submit_voice_state.clone();
-        let result_voice_config = submit_voice_config.clone();
+        let result_voice_config = submit_voice_config.borrow().clone();
         let spawn = std::thread::Builder::new()
             .name("desktop-ask".into())
             .spawn(move || {
@@ -997,18 +1037,21 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
 
-    let _hotkey_guard =
-        if let Some(binding) = voice_config.as_ref().and_then(|config| config.hotkey()) {
-            match hotkey::start(binding, window.as_weak()) {
-                Ok(guard) => Some(guard),
-                Err(error) => {
-                    window.set_voice_status(format!("Voice hotkey unavailable: {error}").into());
-                    None
-                }
+    *hotkey_guard.borrow_mut() = if let Some(binding) = voice_config
+        .borrow()
+        .as_ref()
+        .and_then(|config| config.hotkey())
+    {
+        match hotkey::start(binding, window.as_weak()) {
+            Ok(guard) => Some(guard),
+            Err(error) => {
+                window.set_voice_status(format!("Voice hotkey unavailable: {error}").into());
+                None
             }
-        } else {
-            None
-        };
+        }
+    } else {
+        None
+    };
     window.show()?;
     window.invoke_focus_input();
     let setup_window = window.as_weak();

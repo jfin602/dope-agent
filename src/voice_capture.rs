@@ -24,7 +24,7 @@ pub(crate) struct VoiceState {
 impl VoiceState {
     pub(crate) fn new() -> Self {
         Self {
-            generation: 0,
+            generation: (std::process::id() as u64) << 32,
             phase: Phase::Idle,
         }
     }
@@ -33,6 +33,9 @@ impl VoiceState {
     }
     pub(crate) fn has_newer_capture(&self, id: u64) -> bool {
         self.generation != id && self.phase != Phase::Idle
+    }
+    pub(crate) fn current_transcription(&self) -> Option<u64> {
+        (self.phase == Phase::Transcribing).then_some(self.generation)
     }
     pub(crate) fn press(&mut self) -> Option<u64> {
         if matches!(self.phase, Phase::Listening | Phase::Transcribing) {

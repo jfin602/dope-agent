@@ -1,4 +1,5 @@
 use crate::protocol::{Decision, Request, Response, StreamEvent};
+use crate::speech_ipc::SpeechShared;
 
 use std::cell::{Cell, RefCell};
 use std::env;
@@ -34,6 +35,7 @@ pub struct IpcServer {
     socket_id: (u64, u64),
     workers: Vec<JoinHandle<()>>,
     config: Arc<AgentConfig>,
+    speech: Arc<SpeechShared>,
 }
 
 impl IpcServer {
@@ -103,6 +105,7 @@ impl IpcServer {
             socket_id: (metadata.dev(), metadata.ino()),
             workers: Vec::new(),
             config,
+            speech: Arc::new(SpeechShared::default()),
         })
     }
 
@@ -147,11 +150,12 @@ impl IpcServer {
                 }
 
                 let config = Arc::clone(&self.config);
+                let speech = Arc::clone(&self.speech);
 
                 let worker = thread::Builder::new()
                     .name(String::from("dope-ipc"))
                     .spawn(move || {
-                        if let Err(error) = handle_client(stream, started, config) {
+                        if let Err(error) = handle_client(stream, started, config, speech) {
                             warn!(%error, "IPC client request failed");
                         }
                     })?;
@@ -213,6 +217,7 @@ fn handle_client(
     mut stream: UnixStream,
     started: Instant,
     config: Arc<AgentConfig>,
+    speech: Arc<SpeechShared>,
 ) -> io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(1)))?;
     stream.set_write_timeout(Some(Duration::from_secs(1)))?;
@@ -255,6 +260,60 @@ fn handle_client(
                 turn_id,
                 state: crate::inference::turn_status(turn_id),
             },
+
+            Ok(Request::SpeechStatus) => Response::SpeechStatus {
+                configured: config.voice.enabled(),
+                backend: if config.voice.enabled() {
+                    "voice-lab"
+                } else {
+                    "disabled"
+                }
+                .into(),
+                description: config.voice.capability_report(),
+                observed_reachable: None,
+                observed_loaded: None,
+            },
+
+            Ok(Request::SpeechCancel { kind, id }) => {
+                if id == 0 {
+                    Response::SpeechError {
+                        kind,
+                        id,
+                        message: "Invalid speech ID".into(),
+                    }
+                } else {
+                    speech.cancel(kind, id);
+                    Response::SpeechCancelled { kind, id }
+                }
+            }
+
+            Ok(Request::SpeechTranscribe {
+                utterance_id,
+                wav_bytes,
+            }) => {
+                return crate::speech_ipc::serve_transcribe(
+                    &mut stream,
+                    &config.voice,
+                    &speech,
+                    utterance_id,
+                    wav_bytes,
+                );
+            }
+
+            Ok(Request::SpeechSynthesize {
+                turn_id,
+                phrase_id,
+                text,
+            }) => {
+                return crate::speech_ipc::serve_synthesize(
+                    &mut stream,
+                    &config.voice,
+                    &speech,
+                    turn_id,
+                    phrase_id,
+                    &text,
+                );
+            }
 
             Ok(Request::Ask { prompt }) => match crate::inference::ask_selected(
                 config.as_ref(),
@@ -719,10 +778,11 @@ mod tests {
     use crate::config::AgentConfig;
     use crate::context::context_budget::ContextBudget;
     use crate::memory::MemoryStore;
-    use crate::protocol::{Request, Response, StreamEvent};
+    use crate::protocol::{Request, Response, SpeechKind, StreamEvent};
     use std::cell::Cell;
     use std::fs;
-    use std::io::{BufRead, BufReader, Write};
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::path::PathBuf;
@@ -882,6 +942,7 @@ mod tests {
                 NEXT_DIR.fetch_add(1, Ordering::Relaxed)
             ));
             fs::create_dir(&dir).unwrap();
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
             let path = dir.join("agent.sock");
             Self { dir, path }
         }
@@ -963,6 +1024,265 @@ mod tests {
                 crate::context::agent_context::AgentContext::new(),
             )),
         })
+    }
+
+    fn wav_fixture() -> Vec<u8> {
+        let mut wav = Vec::new();
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&38_u32.to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16_u32.to_le_bytes());
+        wav.extend_from_slice(&1_u16.to_le_bytes());
+        wav.extend_from_slice(&1_u16.to_le_bytes());
+        wav.extend_from_slice(&16_000_u32.to_le_bytes());
+        wav.extend_from_slice(&32_000_u32.to_le_bytes());
+        wav.extend_from_slice(&2_u16.to_le_bytes());
+        wav.extend_from_slice(&16_u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&2_u32.to_le_bytes());
+        wav.extend_from_slice(&0_i16.to_le_bytes());
+        wav
+    }
+
+    fn mock_voice(request_count: usize) -> (u16, Arc<AtomicUsize>, JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let observed = peak.clone();
+        let handle = thread::spawn(move || {
+            let mut workers = Vec::new();
+            for _ in 0..request_count {
+                let (mut wire, _) = listener.accept().unwrap();
+                let active = active.clone();
+                let peak = peak.clone();
+                workers.push(thread::spawn(move || {
+                    let mut reader = BufReader::new(wire.try_clone().unwrap());
+                    let mut first = String::new();
+                    reader.read_line(&mut first).unwrap();
+                    let mut length = 0;
+                    loop {
+                        let mut line = String::new();
+                        reader.read_line(&mut line).unwrap();
+                        if line == "\r\n" { break; }
+                        if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length: ") {
+                            length = value.trim().parse().unwrap();
+                        }
+                    }
+                    let mut body = vec![0; length];
+                    reader.read_exact(&mut body).unwrap();
+                    let (kind, payload) = if first.contains("/api/transcribe") {
+                        assert_eq!(body, wav_fixture());
+                        ("application/json", br#"{"final":"fixture transcript"}"#.to_vec())
+                    } else if first.contains("/api/tts") {
+                        let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+                        peak.fetch_max(now, Ordering::SeqCst);
+                        thread::sleep(Duration::from_millis(80));
+                        active.fetch_sub(1, Ordering::SeqCst);
+                        ("application/json", br#"{}"#.to_vec())
+                    } else {
+                        assert!(first.contains("/api/generated.wav"), "{first}");
+                        ("audio/wav", wav_fixture())
+                    };
+                    write!(wire, "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", payload.len()).unwrap();
+                    wire.write_all(&payload).unwrap();
+                }));
+            }
+            for worker in workers {
+                worker.join().unwrap();
+            }
+        });
+        (port, observed, handle)
+    }
+
+    fn mock_config(port: u16) -> Arc<AgentConfig> {
+        let mut config = test_config();
+        Arc::get_mut(&mut config).unwrap().voice =
+            crate::voice::VoiceConfig::try_from(crate::voice::VoiceSettings {
+                enabled: true,
+                stt_provider: Some("voice-lab".into()),
+                stt_model: Some("Moonshine English Small Streaming".into()),
+                stt_device: Some("cpu".into()),
+                stt_endpoint: Some(format!("http://127.0.0.1:{port}/api/transcribe")),
+                tts_provider: Some("voice-lab".into()),
+                tts_model: Some("english_18m_2026-10".into()),
+                tts_device: Some("cpu".into()),
+                tts_endpoint: Some(format!("http://127.0.0.1:{port}/api/tts")),
+                tts_voice: Some("alba".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        config
+    }
+
+    #[test]
+    fn speech_binary_roundtrip_and_serial_synthesis() {
+        let (port, peak, mock) = mock_voice(5);
+        let server = RunningServer::with_config(mock_config(port));
+        assert!(matches!(
+            server.request(&Request::SpeechStatus),
+            Response::SpeechStatus {
+                configured: true,
+                observed_reachable: None,
+                observed_loaded: None,
+                ..
+            }
+        ));
+        assert_eq!(
+            crate::speech_ipc::transcribe_at(&server.socket.path, 101, &wav_fixture()).unwrap(),
+            "fixture transcript"
+        );
+        thread::scope(|scope| {
+            let path = &server.socket.path;
+            for id in [201, 202] {
+                scope.spawn(move || {
+                    assert_eq!(
+                        crate::speech_ipc::synthesize_at(path, id, 1, "Hello").unwrap(),
+                        wav_fixture()
+                    );
+                });
+            }
+        });
+        mock.join().unwrap();
+        assert_eq!(peak.load(Ordering::SeqCst), 1);
+        assert_eq!(server.request(&Request::Ping), Response::Pong);
+    }
+
+    #[test]
+    fn speech_rejects_bad_lengths_short_payload_and_cancelled_identity() {
+        let server = RunningServer::new();
+        let path = &server.socket.path;
+        assert!(matches!(
+            server.request(&Request::SpeechTranscribe {
+                utterance_id: 1,
+                wav_bytes: 960_045
+            }),
+            Response::SpeechError { .. }
+        ));
+        let mut wire = UnixStream::connect(path).unwrap();
+        wire.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        wire.write_all(
+            b"{\"command\":\"speech_transcribe\",\"utterance_id\":2,\"wav_bytes\":44}\nshort",
+        )
+        .unwrap();
+        wire.shutdown(std::net::Shutdown::Write).unwrap();
+        assert!(matches!(
+            serde_json::from_slice::<Response>(&read_frame(&wire).unwrap()).unwrap(),
+            Response::SpeechError { id: 2, .. }
+        ));
+        assert!(crate::speech_ipc::transcribe_at(path, 3, &[0; 44]).is_err());
+        let mut wire = UnixStream::connect(path).unwrap();
+        wire.write_all(
+            b"{\"command\":\"speech_transcribe\",\"utterance_id\":6,\"wav_bytes\":44}\n",
+        )
+        .unwrap();
+        wire.write_all(&[0; 44]).unwrap();
+        assert!(matches!(
+            serde_json::from_slice::<Response>(&read_frame(&wire).unwrap()).unwrap(),
+            Response::SpeechError { id: 6, .. }
+        ));
+        let mut wire = UnixStream::connect(path).unwrap();
+        wire.write_all(
+            b"{\"command\":\"speech_transcribe\",\"utterance_id\":7,\"wav_bytes\":44}\n",
+        )
+        .unwrap();
+        drop(wire);
+        assert_eq!(server.request(&Request::Ping), Response::Pong);
+        assert!(matches!(
+            server.request(&Request::SpeechCancel {
+                kind: SpeechKind::Transcription,
+                id: 4
+            }),
+            Response::SpeechCancelled { id: 4, .. }
+        ));
+        let mut wire = UnixStream::connect(path).unwrap();
+        wire.write_all(
+            b"{\"command\":\"speech_transcribe\",\"utterance_id\":4,\"wav_bytes\":46}\n",
+        )
+        .unwrap();
+        wire.write_all(&wav_fixture()).unwrap();
+        assert!(matches!(
+            serde_json::from_slice::<Response>(&read_frame(&wire).unwrap()).unwrap(),
+            Response::SpeechError { id: 4, .. }
+        ));
+        assert!(matches!(
+            server.request(&Request::SpeechCancel {
+                kind: SpeechKind::Synthesis,
+                id: 5
+            }),
+            Response::SpeechCancelled { id: 5, .. }
+        ));
+        assert!(
+            crate::speech_ipc::synthesize_at(path, 5, 1, "Hello")
+                .unwrap_err()
+                .to_string()
+                .contains("cancelled")
+        );
+    }
+
+    #[test]
+    fn speech_client_rejects_stale_reply_and_unsafe_socket_mode() {
+        let socket = TestSocket::new();
+        fs::write(socket.path.with_extension("lock"), "").unwrap();
+        let listener = UnixListener::bind(&socket.path).unwrap();
+        fs::set_permissions(&socket.path, fs::Permissions::from_mode(0o600)).unwrap();
+        let path = socket.path.clone();
+        let reply = thread::spawn(move || {
+            let (mut wire, _) = listener.accept().unwrap();
+            let _ = read_frame(&wire).unwrap();
+            write_response(
+                &mut wire,
+                &Response::SpeechTranscript {
+                    utterance_id: 99,
+                    text: "stale".into(),
+                },
+            )
+            .unwrap();
+        });
+        assert!(
+            crate::speech_ipc::transcribe_at(&path, 98, &wav_fixture())
+                .unwrap_err()
+                .to_string()
+                .contains("stale")
+        );
+        reply.join().unwrap();
+        fs::set_permissions(&socket.path, fs::Permissions::from_mode(0o666)).unwrap();
+        assert_eq!(
+            crate::speech_ipc::transcribe_at(&socket.path, 100, &wav_fixture())
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+    }
+
+    #[test]
+    fn speech_cancel_during_backend_suppresses_audio() {
+        let (port, peak, mock) = mock_voice(2);
+        let server = RunningServer::with_config(mock_config(port));
+        let path = server.socket.path.clone();
+        let pending =
+            thread::spawn(move || crate::speech_ipc::synthesize_at(&path, 301, 1, "Hello"));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while peak.load(Ordering::SeqCst) == 0 {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert!(matches!(
+            server.request(&Request::SpeechCancel {
+                kind: SpeechKind::Synthesis,
+                id: 301
+            }),
+            Response::SpeechCancelled { id: 301, .. }
+        ));
+        assert!(
+            pending
+                .join()
+                .unwrap()
+                .unwrap_err()
+                .to_string()
+                .contains("cancelled")
+        );
+        mock.join().unwrap();
     }
 
     #[test]

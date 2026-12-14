@@ -1,0 +1,15 @@
+# C6 — Offline installer and bundled default
+
+Status: **WAITING — implementation prompt only**. Requires C1–C5 receipts. Read [stack rules](README.md), `AGENTS.md`, `README.md`, `docs/CONFIG.md`, `docs/VOICE.md`, current source and prior receipts. Implement **only C6**, write `qualification/C6-installer-and-settings.md`, then stop. Do not replace the owner's installed service or private config during this task.
+
+## Task
+
+Build one reproducible, self-contained **Linux Mint/Cinnamon x86_64 user-local installer artifact** from the C1 manifest: Dope Agent executable, exact Moonshine/Pocket assets and runtimes, license/notices, `.desktop` launcher and systemd user unit. Install into versioned application paths outside the locked `~/.config/dope-agent/` data home; atomically switch the installed version only after hash/permission checks, and provide a rollback path. No Rust toolchain, Voice Lab checkout, Python venv, network, HF account or speech-model download may be required on the target machine. Preserve `config.env`, `memory.db`, logs and existing Cinnamon shortcuts. `make install`'s current binary-only behavior must be updated or clearly named as a development install, not misrepresented as the offline product installer. Test installation in a temporary HOME and runtime directory before any owner-profile action.
+
+For a new profile with validated package assets, choose bundled Balanced and enable **capability** by default; do not open the microphone until the user holds the control/hotkey. Preserve an existing `DOPE_VOICE_ENABLED=false`, explicit external provider/endpoints, chosen mic/speaker and other user settings on upgrade. Update Settings to show observed speech status and exact selected model/voice, distinguish reasoning-model unavailability, and offer an explicit switch to external local speech. Save/restart must reload the installed daemon without losing the settings/error result; only daemon-owned workers restart with it. No silent model/provider substitution. Update README, CONFIG, VOICE, ARCHITECTURE and ROADMAP to match the actual package and supported controls, leaving P1–P7 receipts intact.
+
+Starting points: `Makefile` (Ctrl+F `install:`), `src/config.rs` (Ctrl+F `DOPE_VOICE_ENABLED`), `src/desktop/settings.rs` (Ctrl+F `voice_enabled`), `ui/assistant.slint` (Ctrl+F `Settings`), C1 manifest and C5 status. Do not implement reasoning-model packaging or MVP 5 memory in C6.
+
+## Gate
+
+From the built artifact, install to an empty temporary profile with outbound network blocked and no speech cache/token/Voice Lab; launch daemon and desktop entry, verify all hashes and live speech readiness, repeat restart, and verify text fallback when bundled assets are unavailable. Test upgrade from explicit disabled/external settings, data preservation, installer rollback and no owner service/config changes. Run format check, `cargo check --all-targets`, targeted tests and `make verify` when safe. Record actual artifact size, installed disk use and exact installer commands. Package presence alone does not pass actual microphone-to-speaker qualification.

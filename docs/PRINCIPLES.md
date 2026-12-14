@@ -28,4 +28,6 @@ A pet must animate **verified** capture, thinking, actual audio playback, approv
 
 Local-first privacy, independent configurable providers/models/devices, user-controlled memory, explicit permissions, minimal complexity, and measured qualification support all four principles. No cloud speech fallback or always-on recording. Keep the Slint desktop client, existing Rust daemon and single per-user config/database home. Every new capability should advance at least one principle without unnecessarily harming the others.
 
+The selected [bundled Balanced voice design](tasks/mvp4/bundled-balanced-voice.md) makes the installed daemon responsible for its own local speech runtime so speech does not require manual service setup. It preserves explicit microphone activation and an explicit choice for other local providers. This is a planned distribution change, not current installed behavior or proof that the separately configured reasoning model is ready.
+
 See [ROADMAP.md](ROADMAP.md), [VOICE.md](VOICE.md), [MEMORY.md](MEMORY.md), [COMPANIONS.md](COMPANIONS.md) and [COURSE.md](COURSE.md).

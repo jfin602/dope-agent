@@ -10,7 +10,7 @@ build:
 	cargo build
 
 install:
-	cargo install --path . --root "$(HOME)/.local" --force
+	cargo install --locked --path . --root "$(HOME)/.local" --force
 
 deploy: install
 	systemctl --user restart dope-agent

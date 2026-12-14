@@ -1,0 +1,265 @@
+{
+  "schema_version": 1,
+  "status": "C1_NATIVE_FIXTURE_PASS_NOTICES_PINNED",
+  "package_root": ".",
+  "target": "linux-x86_64-gnu",
+  "release_inputs": {
+    "pocket_release_tag": "v4.0.1",
+    "pocket_source_commit": "a922b912dfa366975294afb568d815b305acde5d",
+    "pocket_archive_name": "pocket-tts-3.3.0-x86_64-unknown-linux-gnu.tar.gz",
+    "pocket_archive_sha256": "9abff0aa138a804e44052952d8c3bdaae247fb267ca8f4b83fe178897d1a0559",
+    "pocket_binary_reported_version": "3.3.0",
+    "pocket_rust_cargo_version": "3.3.0",
+    "moonshine_wheel_version": "0.1.6",
+    "moonshine_c_api_version": 30000,
+    "pocket_cargo_lock_sha256": "3f2c5396eaaad4c64258ae724e012fdaa0c7b3e71165bcf0ef2c6b0641d18d27",
+    "pocket_ptts_git_revision": "7efa26973f81bba42cf2ace8da2c1eb9b605d54d",
+    "onnxruntime_bundled_version_string": "1.23.2",
+    "pocket_linux_dependency_count": 361
+  },
+  "models": {
+    "stt": {
+      "name": "Moonshine English Small Streaming",
+      "architecture": "SMALL_STREAMING",
+      "variant": "quantized_26_11_02",
+      "directory": "models/moonshine/small-streaming-en/quantized_26_11_02",
+      "device": "CPUExecutionProvider"
+    },
+    "tts": {
+      "name": "kyutai/pocket-tts",
+      "variant": "english_18m_2026-10",
+      "full_weight_revision": "db04f0e653473e5c7333c69686ac92b7460b0c1d",
+      "tokenizer_revision": "08ffc58775e62aad9409511b9591c9af626270f3",
+      "voice_states_revision": "a7056f505a4a8ca72d8b5fb1440071d6f1a35739",
+      "directory": "models/pocket",
+      "device": "cpu",
+      "default_voice": "models/pocket/voices/alba.safetensors",
+      "allowed_voices": {
+        "alba": "models/pocket/voices/alba.safetensors",
+        "anna": "models/pocket/voices/anna.safetensors"
+      },
+      "config": "models/pocket/english_18m_2026-10.local.yaml"
+    }
+  },
+  "runtime_requirements": {
+    "pocket": "CPU only; Linux x86-64-v3 with AVX2 and FMA; CMake and C++ compiler for source build; Rust release binary links glibc, libstdc++, libgcc_s, libm; RAYON_NUM_THREADS defaults to 4",
+    "moonshine": "C ABI 30000, ONNX Runtime CPU provider; libmoonshine.so requires co-located libonnxruntime-13ab8084.so.1 via $ORIGIN/../moonshine_voice.libs"
+  },
+  "attribution": {
+    "moonshine": "Moonshine AI, MIT",
+    "pocket_model": "Kyutai, CC BY 4.0; gated model use conditions apply",
+    "alba": "Alba MacKenna casual voice, Kyutai voice state; source https://huggingface.co/kyutai/tts-voices/tree/main/alba-mackenna",
+    "anna": "VCTK p228_023 enhanced, Kyutai voice state; source https://huggingface.co/kyutai/tts-voices/tree/main/vctk"
+  },
+  "notice_inventory": [
+    {
+      "component": "Moonshine code and Small Streaming model",
+      "status": "included",
+      "path": "licenses/moonshine-LICENSE"
+    },
+    {
+      "component": "Pocket Rust runtime source",
+      "status": "included",
+      "path": "licenses/pocket-tts-LICENSE"
+    },
+    {
+      "component": "Pocket full weight, tokenizer, Alba and Anna states",
+      "status": "included",
+      "path": "licenses/CC-BY-4.0.txt"
+    },
+    {
+      "component": "Pocket Rust transitive crates and linked native libraries",
+      "status": "included_from_pinned_dependency_sources",
+      "source": "https://github.com/kyutai-labs/pocket-tts/blob/v4.0.1/rust/Cargo.lock",
+      "paths": [
+        "licenses/pocket-rust-dependencies.json",
+        "licenses/pocket-rust-NOTICES.txt"
+      ]
+    },
+    {
+      "component": "Moonshine bundled ONNX Runtime third-party notices",
+      "status": "included_from_onnxruntime_v1.23.2_source_tag",
+      "source": "https://github.com/microsoft/onnxruntime/blob/v1.23.2/ThirdPartyNotices.txt",
+      "path": "licenses/onnxruntime-v1.23.2-ThirdPartyNotices.txt"
+    }
+  ],
+  "files": [
+    {
+      "path": "bin/pocket-tts",
+      "bytes": 24634728,
+      "sha256": "3bb8962b52b04be0144fba2ac01f4a9f2b390337649d7b2460b722f1830f4c51",
+      "component": "pocket-rust-runtime",
+      "license": "MIT",
+      "source": "https://github.com/kyutai-labs/pocket-tts/releases/download/v4.0.1/pocket-tts-3.3.0-x86_64-unknown-linux-gnu.tar.gz"
+    },
+    {
+      "path": "lib/moonshine_voice.libs/libonnxruntime-13ab8084.so.1",
+      "bytes": 22348513,
+      "sha256": "18624ce60bd5d6e7c586d7fc1e96bf4c2774178ee000aea36e6af99fd6431cce",
+      "component": "onnxruntime-bundled-by-moonshine-wheel",
+      "license": "MIT",
+      "source": "https://pypi.org/project/moonshine-voice/0.1.6/"
+    },
+    {
+      "path": "lib/moonshine_voice/libmoonshine.so",
+      "bytes": 12989281,
+      "sha256": "9522d8cf4aece4fd42f3f7315328013bdf1b6a18d36aab7cbcfb6e822383de48",
+      "component": "moonshine-native-runtime",
+      "license": "MIT",
+      "source": "https://pypi.org/project/moonshine-voice/0.1.6/"
+    },
+    {
+      "path": "licenses/CC-BY-4.0.txt",
+      "bytes": 18657,
+      "sha256": "9ba9550ad48438d0836ddab3da480b3b69ffa0aac7b7878b5a0039e7ab429411",
+      "component": "license-text",
+      "license": "CC-BY-4.0",
+      "source": "https://creativecommons.org/licenses/by/4.0/legalcode.txt"
+    },
+    {
+      "path": "licenses/moonshine-LICENSE",
+      "bytes": 1070,
+      "sha256": "5da20e09cad096fb153b6c80b26c270027f9601285c498e571fc74fee5ab7157",
+      "component": "license-text",
+      "license": "MIT",
+      "source": "https://pypi.org/project/moonshine-voice/0.1.6/"
+    },
+    {
+      "path": "licenses/onnxruntime-v1.23.2-ThirdPartyNotices.txt",
+      "bytes": 326866,
+      "sha256": "e9e90971a8e75a9a8ac0c6412e29c1202d079998389915aa485f46c816c3b4cc",
+      "component": "onnxruntime-third-party-notices",
+      "license": "upstream third-party notices",
+      "source": "https://github.com/microsoft/onnxruntime/blob/v1.23.2/ThirdPartyNotices.txt"
+    },
+    {
+      "path": "licenses/pocket-rust-NOTICES.txt",
+      "bytes": 3379747,
+      "sha256": "3410eda0094b4c739aa0e9fb40e6275e8e3f3f427e1536b0f1a052bc250da77d",
+      "component": "pocket-rust-dependency-notices",
+      "license": "multiple upstream licenses",
+      "source": "https://github.com/kyutai-labs/pocket-tts/blob/v4.0.1/rust/Cargo.lock"
+    },
+    {
+      "path": "licenses/pocket-rust-dependencies.json",
+      "bytes": 406778,
+      "sha256": "e2dbd0ba25cdd05666d2742b2906029b40bb321df9f5dbb320885b0d6175f3b7",
+      "component": "pocket-rust-dependency-inventory",
+      "license": "metadata",
+      "source": "https://github.com/kyutai-labs/pocket-tts/blob/v4.0.1/rust/Cargo.lock"
+    },
+    {
+      "path": "licenses/pocket-tts-LICENSE",
+      "bytes": 1023,
+      "sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3",
+      "component": "license-text",
+      "license": "MIT",
+      "source": "https://github.com/kyutai-labs/pocket-tts/blob/v4.0.1/LICENSE"
+    },
+    {
+      "path": "models/moonshine/small-streaming-en/quantized_26_11_02/adapter.ort",
+      "bytes": 2870320,
+      "sha256": "100d4806a3ba19b739fa9ae5c952e4d5267983090eea4a085e08d3e0bfd6875b",
+      "component": "moonshine-small-streaming-en",
+      "license": "MIT",
+      "source": "https://download.moonshine.ai/model/small-streaming-en/quantized_26_11_02/adapter.ort"
+    },
+    {
+      "path": "models/moonshine/small-streaming-en/quantized_26_11_02/cross_kv.ort",
+      "bytes": 5356496,
+      "sha256": "aa0ed033b7065ef744c36dce00228c708b43f2f2410e8ec782a960105c8595f7",
+      "component": "moonshine-small-streaming-en",
+      "license": "MIT",
+      "source": "https://download.moonshine.ai/model/small-streaming-en/quantized_26_11_02/cross_kv.ort"
+    },
+    {
+      "path": "models/moonshine/small-streaming-en/quantized_26_11_02/decoder_kv.ort",
+      "bytes": 82043616,
+      "sha256": "e4fae3869851b861177b5e1619c77ec9262365b2747ec322298d11753e88b38d",
+      "component": "moonshine-small-streaming-en",
+      "license": "MIT",
+      "source": "https://download.moonshine.ai/model/small-streaming-en/quantized_26_11_02/decoder_kv.ort"
+    },
+    {
+      "path": "models/moonshine/small-streaming-en/quantized_26_11_02/encoder.ort",
+      "bytes": 44148536,
+      "sha256": "f61486dc7b017cee99196366dcc977a173f45f2f387b0b7977695d0f0565d234",
+      "component": "moonshine-small-streaming-en",
+      "license": "MIT",
+      "source": "https://download.moonshine.ai/model/small-streaming-en/quantized_26_11_02/encoder.ort"
+    },
+    {
+      "path": "models/moonshine/small-streaming-en/quantized_26_11_02/frontend.model.ort",
+      "bytes": 26992,
+      "sha256": "4a8d5ef7e99a5e3011dbf09ffac4176056587f2aec20f885d606b9f55fbed408",
+      "component": "moonshine-small-streaming-en",
+      "license": "MIT",
+      "source": "https://download.moonshine.ai/model/small-streaming-en/quantized_26_11_02/frontend.model.ort"
+    },
+    {
+      "path": "models/moonshine/small-streaming-en/quantized_26_11_02/frontend.weights.ort",
+      "bytes": 7769416,
+      "sha256": "5379f3dfebe849c6cbacf84f0aa7441956f9572efe1720d44aa267e7dff93056",
+      "component": "moonshine-small-streaming-en",
+      "license": "MIT",
+      "source": "https://download.moonshine.ai/model/small-streaming-en/quantized_26_11_02/frontend.weights.ort"
+    },
+    {
+      "path": "models/moonshine/small-streaming-en/quantized_26_11_02/streaming_config.json",
+      "bytes": 512,
+      "sha256": "26f02b6afb22d60871a5efd85c3d38e569cc0ddb6c5eb6e93d3260152ae8a47a",
+      "component": "moonshine-small-streaming-en",
+      "license": "MIT",
+      "source": "https://download.moonshine.ai/model/small-streaming-en/quantized_26_11_02/streaming_config.json"
+    },
+    {
+      "path": "models/moonshine/small-streaming-en/quantized_26_11_02/tokenizer.bin",
+      "bytes": 249974,
+      "sha256": "6884b35fd6377d4c4d32336a0bc152f36b64d1e45b6503683cdc238250a8472d",
+      "component": "moonshine-small-streaming-en",
+      "license": "MIT",
+      "source": "https://download.moonshine.ai/model/small-streaming-en/quantized_26_11_02/tokenizer.bin"
+    },
+    {
+      "path": "models/pocket/english_18m_2026-10.local.yaml",
+      "bytes": 1795,
+      "sha256": "31122d7701e1ad951504073986a48e2570f7916ace5fd82320fe96b25176fd69",
+      "component": "pocket-local-config-derived",
+      "license": "MIT",
+      "source": "https://github.com/kyutai-labs/pocket-tts/blob/a922b912dfa366975294afb568d815b305acde5d/pocket_tts/config/english_18m_2026-10.yaml"
+    },
+    {
+      "path": "models/pocket/model.safetensors",
+      "bytes": 111728528,
+      "sha256": "0232b521bda3a94068855bc0d8d8b5c93f9058fbdfb2778678f08dda1009ce76",
+      "component": "pocket-full-18m-weight",
+      "license": "CC-BY-4.0",
+      "source": "https://huggingface.co/kyutai/pocket-tts/resolve/db04f0e653473e5c7333c69686ac92b7460b0c1d/languages/english_18m_2026-10/model.safetensors"
+    },
+    {
+      "path": "models/pocket/tokenizer.model",
+      "bytes": 59339,
+      "sha256": "d461765ae179566678c93091c5fa6f2984c31bbe990bf1aa62d92c64d91bc3f6",
+      "component": "pocket-tokenizer",
+      "license": "CC-BY-4.0",
+      "source": "https://huggingface.co/kyutai/pocket-tts-without-voice-cloning/resolve/08ffc58775e62aad9409511b9591c9af626270f3/languages/english_18m_2026-10/tokenizer.model"
+    },
+    {
+      "path": "models/pocket/voices/alba.safetensors",
+      "bytes": 4163992,
+      "sha256": "11554cbe9f3d3a3e10722932df9952bb44928e534f7af3200524659166b5627a",
+      "component": "pocket-alba-voice-state",
+      "license": "CC-BY-4.0",
+      "source": "https://huggingface.co/kyutai/pocket-tts-without-voice-cloning/resolve/a7056f505a4a8ca72d8b5fb1440071d6f1a35739/languages/english_18m_2026-10/embeddings/alba.safetensors"
+    },
+    {
+      "path": "models/pocket/voices/anna.safetensors",
+      "bytes": 5081496,
+      "sha256": "d4c2f3660183b58d6fedd428ad59ba07ff4ea9f26a16295aba127e281c746450",
+      "component": "pocket-anna-voice-state",
+      "license": "CC-BY-4.0",
+      "source": "https://huggingface.co/kyutai/pocket-tts-without-voice-cloning/resolve/a7056f505a4a8ca72d8b5fb1440071d6f1a35739/languages/english_18m_2026-10/embeddings/anna.safetensors"
+    }
+  ],
+  "working_directory": "package_root"
+}

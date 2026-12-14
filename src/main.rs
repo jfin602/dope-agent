@@ -8,6 +8,7 @@ mod ipc;
 mod logging;
 mod memory;
 mod protocol;
+mod speech_ipc;
 mod tools;
 mod voice;
 mod voice_capture;
@@ -52,31 +53,46 @@ fn main() -> ExitCode {
                 eprintln!("Usage: dope-agent voice status | voice probe <mono-16k-pcm16.wav>");
                 return ExitCode::FAILURE;
             }
-            match config::AgentPaths::new()
-                .map_err(std::io::Error::other)
-                .and_then(|paths| config::AgentConfig::load(&paths))
-            {
-                Ok(settings) => match args.as_slice() {
-                    [_] => {
-                        println!("{}", settings.voice.capability_report());
-                        ExitCode::SUCCESS
-                    }
-                    [_, path] => match voice::probe(&settings.voice, path) {
-                        Ok(report) => {
-                            println!("{report}");
+            match args.as_slice() {
+                [_] => {
+                    match ipc::request_with_approval(&Request::SpeechStatus, &mut |_, _| Ok(false))
+                    {
+                        Ok(protocol::Response::SpeechStatus {
+                            configured,
+                            backend,
+                            description,
+                            observed_reachable,
+                            observed_loaded,
+                        }) => {
+                            println!(
+                                "{description}\nSpeech configured: {configured}; backend: {backend}; observed reachable: {}; observed loaded: {}",
+                                observed_reachable
+                                    .map_or("unverified".to_owned(), |v| v.to_string()),
+                                observed_loaded.map_or("unverified".to_owned(), |v| v.to_string())
+                            );
                             ExitCode::SUCCESS
                         }
-                        Err(error) => {
-                            eprintln!("Voice probe failed: {error}");
+                        Ok(other) => {
+                            eprintln!("Unexpected speech status: {other:?}");
                             ExitCode::FAILURE
                         }
-                    },
-                    _ => unreachable!(),
-                },
-                Err(error) => {
-                    eprintln!("Voice configuration error: {error}");
-                    ExitCode::FAILURE
+                        Err(error) => {
+                            eprintln!("Could not contact Dope Agent: {error}");
+                            ExitCode::FAILURE
+                        }
+                    }
                 }
+                [_, path] => match voice::probe(path) {
+                    Ok(report) => {
+                        println!("{report}");
+                        ExitCode::SUCCESS
+                    }
+                    Err(error) => {
+                        eprintln!("Voice probe failed: {error}");
+                        ExitCode::FAILURE
+                    }
+                },
+                _ => unreachable!(),
             }
         }
 

@@ -29,6 +29,20 @@ pub enum Request {
     TurnStatus {
         turn_id: u64,
     },
+    SpeechStatus,
+    SpeechTranscribe {
+        utterance_id: u64,
+        wav_bytes: u32,
+    },
+    SpeechSynthesize {
+        turn_id: u64,
+        phrase_id: u32,
+        text: String,
+    },
+    SpeechCancel {
+        kind: SpeechKind,
+        id: u64,
+    },
     MemoryList {
         before_id: Option<i64>,
     },
@@ -66,6 +80,31 @@ pub enum Response {
         turn_id: u64,
         state: TurnState,
     },
+    SpeechStatus {
+        configured: bool,
+        backend: String,
+        description: String,
+        observed_reachable: Option<bool>,
+        observed_loaded: Option<bool>,
+    },
+    SpeechTranscript {
+        utterance_id: u64,
+        text: String,
+    },
+    SpeechAudio {
+        turn_id: u64,
+        phrase_id: u32,
+        wav_bytes: u32,
+    },
+    SpeechCancelled {
+        kind: SpeechKind,
+        id: u64,
+    },
+    SpeechError {
+        kind: SpeechKind,
+        id: u64,
+        message: String,
+    },
     Approval {
         id: String,
         summary: String,
@@ -91,6 +130,13 @@ pub enum TurnState {
     Unknown,
 }
 
+#[derive(Debug, Clone, Copy, Hash, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpeechKind {
+    Transcription,
+    Synthesis,
+}
+
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum StreamEvent {
@@ -108,7 +154,7 @@ pub struct Decision {
 
 #[cfg(test)]
 mod tests {
-    use super::{MemoryEntry, Request, Response, StreamEvent, TurnState};
+    use super::{MemoryEntry, Request, Response, SpeechKind, StreamEvent, TurnState};
 
     #[test]
     fn requests_round_trip() {
@@ -135,6 +181,20 @@ mod tests {
             },
             Request::CancelTurn { turn_id: 9 },
             Request::TurnStatus { turn_id: 9 },
+            Request::SpeechStatus,
+            Request::SpeechTranscribe {
+                utterance_id: 7,
+                wav_bytes: 44,
+            },
+            Request::SpeechSynthesize {
+                turn_id: 9,
+                phrase_id: 1,
+                text: "Hi".into(),
+            },
+            Request::SpeechCancel {
+                kind: SpeechKind::Synthesis,
+                id: 9,
+            },
             Request::MemoryList {
                 before_id: Some(21),
             },
@@ -164,6 +224,31 @@ mod tests {
             Response::TurnStatus {
                 turn_id: 9,
                 state: TurnState::CancelRequested,
+            },
+            Response::SpeechStatus {
+                configured: true,
+                backend: "voice-lab".into(),
+                description: "configured".into(),
+                observed_reachable: None,
+                observed_loaded: None,
+            },
+            Response::SpeechTranscript {
+                utterance_id: 7,
+                text: "Hi".into(),
+            },
+            Response::SpeechAudio {
+                turn_id: 9,
+                phrase_id: 1,
+                wav_bytes: 44,
+            },
+            Response::SpeechCancelled {
+                kind: SpeechKind::Synthesis,
+                id: 9,
+            },
+            Response::SpeechError {
+                kind: SpeechKind::Synthesis,
+                id: 9,
+                message: "stopped".into(),
             },
             Response::Approval {
                 id: "one-use".into(),

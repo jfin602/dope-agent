@@ -71,9 +71,16 @@ pub fn ipc_action(request: Request) -> ExitCode {
             ExitCode::SUCCESS
         }
 
-        Ok(Response::Approval { .. } | Response::Stream { .. } | Response::TurnStatus { .. }) => {
-            ExitCode::FAILURE
-        }
+        Ok(
+            Response::Approval { .. }
+            | Response::Stream { .. }
+            | Response::TurnStatus { .. }
+            | Response::SpeechStatus { .. }
+            | Response::SpeechTranscript { .. }
+            | Response::SpeechAudio { .. }
+            | Response::SpeechCancelled { .. }
+            | Response::SpeechError { .. },
+        ) => ExitCode::FAILURE,
 
         Ok(Response::Error { message }) => {
             eprintln!("Agent error: {message}");

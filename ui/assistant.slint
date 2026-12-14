@@ -1,4 +1,13 @@
-import { ScrollView, Button } from "std-widgets.slint";
+import { ScrollView, Button, CheckBox, ComboBox, LineEdit } from "std-widgets.slint";
+
+component SettingsTextField inherits VerticalLayout {
+    in property <string> label;
+    in-out property <string> value;
+    height: 53px;
+    spacing: 3px;
+    Text { text: root.label; color: #c7d0df; font-size: 11px; }
+    LineEdit { text <=> root.value; }
+}
 
 export struct MemoryRow {
     id: string,
@@ -28,6 +37,9 @@ export component AssistantWindow inherits Window {
     callback voice-press();
     callback voice-release();
     callback voice-cancel();
+    callback open-settings();
+    callback save-settings();
+    callback settings-restart-finished(bool, string);
     focus-input => { input.focus(); }
     in-out property <bool> pinned: false;
     in-out property <bool> sticky: false;
@@ -41,6 +53,26 @@ export component AssistantWindow inherits Window {
     in-out property <string> write-path: "";
     in-out property <string> approval-summary: "";
     in-out property <bool> memory-open: false;
+    in-out property <bool> settings-open: false;
+    in-out property <bool> settings-busy: false;
+    in-out property <string> settings-status: "";
+    in-out property <string> settings-model: "";
+    in-out property <string> settings-endpoint: "";
+    in-out property <string> settings-reasoning: "default";
+    in-out property <string> settings-context-tokens: "";
+    in-out property <string> settings-output-tokens: "";
+    in-out property <string> settings-headroom-tokens: "";
+    in-out property <bool> settings-memory-enabled: false;
+    in-out property <bool> settings-voice-enabled: false;
+    in-out property <string> settings-audio-input: "default";
+    in-out property <string> settings-audio-output: "default";
+    in-out property <string> settings-device-help: "";
+    in-out property <[string]> settings-input-options: ["default"];
+    in-out property <[string]> settings-output-options: ["default"];
+    in-out property <string> settings-stt-endpoint: "";
+    in-out property <string> settings-tts-endpoint: "";
+    in-out property <string> settings-tts-voice: "alba";
+    in-out property <string> settings-voice-hotkey: "off";
     in-out property <bool> memory-busy: false;
     in-out property <bool> memory-confirming: false;
     in-out property <string> memory-status: "";
@@ -63,7 +95,7 @@ export component AssistantWindow inherits Window {
     WindowMoveArea {
         x: 0px;
         y: 0px;
-        width: root.width - 220px;
+        width: root.width - 285px;
         height: 52px;
 
         Rectangle {
@@ -102,6 +134,31 @@ export component AssistantWindow inherits Window {
     }
 
     Rectangle {
+        x: root.width - 280px;
+        y: 12px;
+        width: 64px;
+        height: 28px;
+        border-radius: 7px;
+        background: root.settings-open ? #7189d8 : (settings-touch.has-hover ? #363d49 : #232833);
+        accessible-role: button;
+        accessible-label: root.settings-open ? "Close settings" : "Open settings";
+        accessible-action-default => {
+            if (root.inference-state != "approval" && !root.settings-busy) {
+                root.settings-open = !root.settings-open;
+                if (root.settings-open) { root.memory-open = false; root.open-settings(); }
+            }
+        }
+        Text { text: "Settings"; color: #f2f4f8; font-size: 11px; horizontal-alignment: center; vertical-alignment: center; }
+        settings-touch := TouchArea {
+            enabled: root.inference-state != "approval" && !root.settings-busy;
+            clicked => {
+                root.settings-open = !root.settings-open;
+                if (root.settings-open) { root.memory-open = false; root.open-settings(); }
+            }
+        }
+    }
+
+    Rectangle {
         x: root.width - 210px;
         y: 12px;
         width: 76px;
@@ -114,7 +171,7 @@ export component AssistantWindow inherits Window {
             if (root.inference-state != "approval") {
                 root.memory-open = !root.memory-open;
                 root.memory-confirming = false;
-                if (root.memory-open) { root.load-memory(); }
+                if (root.memory-open) { root.settings-open = false; root.load-memory(); }
             }
         }
 
@@ -131,7 +188,7 @@ export component AssistantWindow inherits Window {
             clicked => {
                 root.memory-open = !root.memory-open;
                 root.memory-confirming = false;
-                if (root.memory-open) { root.load-memory(); }
+                if (root.memory-open) { root.settings-open = false; root.load-memory(); }
             }
         }
     }
@@ -510,6 +567,69 @@ export component AssistantWindow inherits Window {
                     }
                 }
             }
+        }
+    }
+
+    if root.settings-open: Rectangle {
+        x: 14px;
+        y: 58px;
+        width: root.width - 28px;
+        height: root.height - 72px;
+        background: #232833;
+        border-color: #363d49;
+        border-width: 1px;
+        border-radius: 10px;
+        clip: true;
+
+        Text {
+            x: 12px; y: 8px; width: parent.width - 24px; height: 20px;
+            text: "Settings"; color: #f2f4f8; font-size: 15px; font-weight: 600;
+        }
+        ScrollView {
+            x: 12px; y: 33px; width: parent.width - 24px; height: parent.height - 94px;
+            VerticalLayout {
+                width: parent.width - 8px;
+                spacing: 6px;
+                Text { text: "Audio"; color: #f2f4f8; font-size: 13px; font-weight: 600; height: 22px; }
+                CheckBox { text: "Enable push-to-talk voice"; checked <=> root.settings-voice-enabled; }
+                Text { text: "Microphone"; color: #c7d0df; font-size: 11px; height: 18px; }
+                ComboBox { model: root.settings-input-options; current-value <=> root.settings-audio-input; }
+                Text { text: "Speakers"; color: #c7d0df; font-size: 11px; height: 18px; }
+                ComboBox { model: root.settings-output-options; current-value <=> root.settings-audio-output; }
+                Text { text: root.settings-device-help; color: #929eaf; font-size: 11px; height: 64px; wrap: word-wrap; }
+                SettingsTextField { label: "Speech recognition URL"; value <=> root.settings-stt-endpoint; }
+                SettingsTextField { label: "Speech playback URL"; value <=> root.settings-tts-endpoint; }
+                Text { text: "Speech voice"; color: #c7d0df; font-size: 11px; height: 18px; }
+                ComboBox { model: ["alba", "anna"]; current-value <=> root.settings-tts-voice; }
+                SettingsTextField { label: "Voice shortcut (off or X11 keycode chord)"; value <=> root.settings-voice-hotkey; }
+                Text { text: "Speech models: local Voice Lab Balanced, CPU."; color: #929eaf; font-size: 11px; height: 19px; }
+
+                Text { text: "Local model"; color: #f2f4f8; font-size: 13px; font-weight: 600; height: 22px; }
+                SettingsTextField { label: "Loaded model ID"; value <=> root.settings-model; }
+                SettingsTextField { label: "Model server URL"; value <=> root.settings-endpoint; }
+                Text { text: "Reasoning for voice stream"; color: #c7d0df; font-size: 11px; height: 18px; }
+                ComboBox { model: ["default", "none"]; current-value <=> root.settings-reasoning; }
+                SettingsTextField { label: "Context tokens"; value <=> root.settings-context-tokens; }
+                SettingsTextField { label: "Output tokens"; value <=> root.settings-output-tokens; }
+                SettingsTextField { label: "Headroom tokens"; value <=> root.settings-headroom-tokens; }
+
+                Text { text: "Memory"; color: #f2f4f8; font-size: 13px; font-weight: 600; height: 22px; }
+                CheckBox { text: "Save completed exchanges"; checked <=> root.settings-memory-enabled; }
+                Text { text: "Save applies settings and restarts the agent."; color: #929eaf; font-size: 11px; height: 28px; wrap: word-wrap; }
+            }
+        }
+        Text {
+            x: 12px; y: parent.height - 57px; width: parent.width - 118px; height: 46px;
+            text: root.settings-status;
+            color: #c7d0df; font-size: 11px; wrap: word-wrap; vertical-alignment: center;
+        }
+        Button {
+            x: parent.width - 101px; y: parent.height - 49px; width: 88px; height: 32px;
+            text: root.settings-busy ? "Applying" : "Save";
+            enabled: !root.settings-busy
+                && root.inference-state != "processing" && root.inference-state != "approval" && root.inference-state != "settling"
+                && (root.voice-state == "idle" || root.voice-state == "error" || root.voice-state == "preview");
+            clicked => { root.save-settings(); }
         }
     }
 }

@@ -9,8 +9,8 @@ use serde::Deserialize;
 
 const STT_MODEL: &str = "Moonshine English Small Streaming";
 const TTS_MODEL: &str = "english_18m_2026-10";
-const MAX_WAV_BYTES: usize = 960_044; // 30 s of mono 16 kHz signed 16-bit PCM plus header.
-const MAX_TTS_BYTES: usize = 6_000_000;
+pub(crate) const MAX_WAV_BYTES: usize = 960_044; // 30 s of mono 16 kHz signed 16-bit PCM plus header.
+pub(crate) const MAX_TTS_BYTES: usize = 6_000_000;
 
 #[derive(Default)]
 pub(crate) struct VoiceSettings {
@@ -281,16 +281,18 @@ impl VoiceConfig {
     }
 }
 
-pub(crate) fn probe(config: &VoiceConfig, path: &str) -> io::Result<String> {
-    if !config.enabled {
-        return Err(invalid("Voice is disabled"));
-    }
+pub(crate) fn probe(path: &str) -> io::Result<String> {
     let mut wav = Vec::new();
     File::open(Path::new(path))?
         .take((MAX_WAV_BYTES + 1) as u64)
         .read_to_end(&mut wav)?;
-    let transcript = config.transcribe(&wav)?;
-    let generated = config.synthesize("Hello. This is a local voice probe.")?;
+    let id = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(io::Error::other)?
+        .as_nanos() as u64;
+    let transcript = crate::speech_ipc::transcribe(id.max(1), &wav)?;
+    let generated =
+        crate::speech_ipc::synthesize(id.max(1), 1, "Hello. This is a local voice probe.")?;
     Ok(format!(
         "Final transcript: {transcript}\nPocket TTS returned {} bytes of validated WAV; no audio was played or saved.",
         generated.len()
@@ -305,6 +307,7 @@ struct Transcript {
 
 fn client() -> io::Result<Client> {
     Client::builder()
+        .no_proxy()
         .connect_timeout(Duration::from_secs(2))
         .timeout(Duration::from_secs(30))
         .redirect(reqwest::redirect::Policy::none())
@@ -341,7 +344,7 @@ fn bounded_response(
     Ok(bytes)
 }
 
-fn validate_wav(wav: &[u8], max: usize) -> io::Result<(u16, u16, u32, u16, usize)> {
+pub(crate) fn validate_wav(wav: &[u8], max: usize) -> io::Result<(u16, u16, u32, u16, usize)> {
     if wav.len() < 44 || wav.len() > max || &wav[..4] != b"RIFF" || &wav[8..12] != b"WAVE" {
         return Err(invalid("Invalid or oversized WAV"));
     }

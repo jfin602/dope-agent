@@ -1,9 +1,11 @@
 use std::env;
 use std::fs;
-use std::io;
+use std::io::{self, Write};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::context::agent_context::AgentContext;
 use crate::context::context_budget::ContextBudget;
@@ -24,6 +26,15 @@ pub(crate) struct AgentConfig {
 
 impl AgentConfig {
     pub(crate) fn load(paths: &AgentPaths) -> io::Result<Self> {
+        let contents = match paths.read_config() {
+            Ok(text) => text,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => String::new(),
+            Err(error) => return Err(error),
+        };
+        Self::parse_text(paths, &contents)
+    }
+
+    fn parse_text(paths: &AgentPaths, contents: &str) -> io::Result<Self> {
         // Built-in defaults
         let mut model = String::from("qwen3-0.6b");
         let mut endpoint = String::from("http://127.0.0.1:1234/v1/chat/completions");
@@ -34,14 +45,6 @@ impl AgentConfig {
         let mut headroom_tokens = 512;
         let mut memory_enabled = false;
         let mut voice = VoiceSettings::default();
-
-        // A missing file uses defaults.
-        // Other filesystem errors are propagated.
-        let contents = match paths.read_config() {
-            Ok(text) => text,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => String::new(),
-            Err(error) => return Err(error),
-        };
 
         for (index, line) in contents.lines().enumerate() {
             let line = line.trim();
@@ -223,6 +226,212 @@ fn parse_bool(key: &str, value: &str) -> io::Result<bool> {
             format!("{key} must be true or false"),
         )),
     }
+}
+
+/// Values the desktop can edit. The fixed speech identities remain explicit in the saved file.
+#[derive(Debug)]
+pub(crate) struct SettingsDraft {
+    pub model: String,
+    pub endpoint: String,
+    pub reasoning: String,
+    pub context_tokens: String,
+    pub output_tokens: String,
+    pub headroom_tokens: String,
+    pub memory_enabled: bool,
+    pub voice_enabled: bool,
+    pub audio_input: String,
+    pub audio_output: String,
+    pub stt_endpoint: String,
+    pub tts_endpoint: String,
+    pub tts_voice: String,
+    pub voice_hotkey: String,
+}
+
+impl SettingsDraft {
+    pub(crate) fn load(paths: &AgentPaths) -> io::Result<(Self, String)> {
+        let original = read_private_config(paths)?;
+        let value = |key, default| setting_value(&original, key).unwrap_or(default).to_owned();
+        Ok((
+            Self {
+                model: value("DOPE_AGENT_MODEL", "qwen3-0.6b"),
+                endpoint: value(
+                    "DOPE_AGENT_ENDPOINT",
+                    "http://127.0.0.1:1234/v1/chat/completions",
+                ),
+                reasoning: value("DOPE_STREAM_REASONING_EFFORT", "default"),
+                context_tokens: value("DOPE_CONTEXT_TOKENS", "8192"),
+                output_tokens: value("DOPE_OUTPUT_TOKENS", "512"),
+                headroom_tokens: value("DOPE_HEADROOM_TOKENS", "512"),
+                memory_enabled: value("DOPE_MEMORY_ENABLED", "false") == "true",
+                voice_enabled: value("DOPE_VOICE_ENABLED", "false") == "true",
+                audio_input: value("DOPE_AUDIO_INPUT", "default"),
+                audio_output: value("DOPE_AUDIO_OUTPUT", "default"),
+                stt_endpoint: value("DOPE_STT_ENDPOINT", "http://127.0.0.1:8765/api/transcribe"),
+                tts_endpoint: value("DOPE_TTS_ENDPOINT", "http://127.0.0.1:8765/api/tts"),
+                tts_voice: value("DOPE_TTS_VOICE", "alba"),
+                voice_hotkey: value("DOPE_VOICE_HOTKEY", "off"),
+            },
+            original,
+        ))
+    }
+
+    pub(crate) fn save(&self, paths: &AgentPaths, original: &str) -> io::Result<String> {
+        let settings = [
+            ("DOPE_AGENT_MODEL", self.model.clone()),
+            ("DOPE_AGENT_ENDPOINT", self.endpoint.clone()),
+            ("DOPE_STREAM_REASONING_EFFORT", self.reasoning.clone()),
+            ("DOPE_CONTEXT_TOKENS", self.context_tokens.clone()),
+            ("DOPE_OUTPUT_TOKENS", self.output_tokens.clone()),
+            ("DOPE_HEADROOM_TOKENS", self.headroom_tokens.clone()),
+            ("DOPE_MEMORY_ENABLED", self.memory_enabled.to_string()),
+            ("DOPE_VOICE_ENABLED", self.voice_enabled.to_string()),
+            ("DOPE_VOICE_MODE", "push-to-talk".into()),
+            ("DOPE_STT_PROVIDER", "voice-lab".into()),
+            ("DOPE_STT_MODEL", "Moonshine English Small Streaming".into()),
+            ("DOPE_STT_DEVICE", "cpu".into()),
+            ("DOPE_STT_ENDPOINT", self.stt_endpoint.clone()),
+            ("DOPE_TTS_PROVIDER", "voice-lab".into()),
+            ("DOPE_TTS_MODEL", "english_18m_2026-10".into()),
+            ("DOPE_TTS_DEVICE", "cpu".into()),
+            ("DOPE_TTS_ENDPOINT", self.tts_endpoint.clone()),
+            ("DOPE_TTS_VOICE", self.tts_voice.clone()),
+            ("DOPE_TTS_SPEED", "1.0".into()),
+            ("DOPE_AUDIO_INPUT", self.audio_input.clone()),
+            ("DOPE_AUDIO_OUTPUT", self.audio_output.clone()),
+            ("DOPE_VOICE_HOTKEY", self.voice_hotkey.clone()),
+        ];
+        for (key, value) in &settings {
+            if value.len() > 2048 || value.chars().any(char::is_control) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("{key} contains an invalid character or is too long"),
+                ));
+            }
+        }
+        let merged = merge_settings(original, &settings);
+        AgentConfig::parse_text(paths, &merged)?;
+        ensure_private_home(paths)?;
+        if read_private_config(paths)? != original {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "Config changed since Settings opened. Reopen Settings before saving.",
+            ));
+        }
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(io::Error::other)?
+            .as_nanos();
+        let temporary = paths
+            .root
+            .join(format!(".config.env-{}-{stamp}.tmp", std::process::id()));
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&temporary)?;
+        let result = (|| {
+            file.write_all(merged.as_bytes())?;
+            file.sync_all()?;
+            if read_private_config(paths)? != original {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "Config changed while saving. Reopen Settings before saving.",
+                ));
+            }
+            fs::rename(&temporary, &paths.config)
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&temporary);
+        }
+        result.map(|()| merged)
+    }
+}
+
+fn setting_value<'a>(text: &'a str, wanted: &str) -> Option<&'a str> {
+    text.lines()
+        .filter_map(|line| {
+            let (key, value) = line.trim().split_once('=')?;
+            (key.trim() == wanted).then_some(value.trim())
+        })
+        .next_back()
+}
+
+fn merge_settings(original: &str, settings: &[(&str, String)]) -> String {
+    let mut found = vec![false; settings.len()];
+    let mut merged = String::new();
+    for line in original.lines() {
+        if let Some((key, _)) = line.trim().split_once('=')
+            && let Some((index, (_, value))) = settings
+                .iter()
+                .enumerate()
+                .find(|(_, (name, _))| *name == key.trim())
+        {
+            found[index] = true;
+            merged.push_str(key.trim());
+            merged.push('=');
+            merged.push_str(value);
+        } else {
+            merged.push_str(line);
+        }
+        merged.push('\n');
+    }
+    for ((key, value), was_found) in settings.iter().zip(found) {
+        if !was_found {
+            merged.push_str(key);
+            merged.push('=');
+            merged.push_str(value);
+            merged.push('\n');
+        }
+    }
+    merged
+}
+
+fn read_private_config(paths: &AgentPaths) -> io::Result<String> {
+    match fs::symlink_metadata(&paths.config) {
+        Ok(metadata) => {
+            if !metadata.is_file() || metadata.uid() != unsafe { libc::geteuid() } {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "Config must be a regular file owned by this user",
+                ));
+            }
+            paths.read_config()
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(String::new()),
+        Err(error) => Err(error),
+    }
+}
+
+fn ensure_private_home(paths: &AgentPaths) -> io::Result<()> {
+    let parent = paths
+        .root
+        .parent()
+        .ok_or_else(|| io::Error::other("Missing config parent"))?;
+    let parent_meta = fs::symlink_metadata(parent)?;
+    if !parent_meta.is_dir()
+        || parent_meta.uid() != unsafe { libc::geteuid() }
+        || parent_meta.permissions().mode() & 0o022 != 0
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "~/.config must be owned by this user and not writable by others",
+        ));
+    }
+    if !paths.root.exists() {
+        fs::DirBuilder::new().mode(0o700).create(&paths.root)?;
+    }
+    let metadata = fs::symlink_metadata(&paths.root)?;
+    if !metadata.is_dir()
+        || metadata.uid() != unsafe { libc::geteuid() }
+        || metadata.permissions().mode() & 0o077 != 0
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Dope Agent config folder must be private (0700) and owned by this user",
+        ));
+    }
+    Ok(())
 }
 
 pub(crate) struct AgentPaths {
@@ -584,6 +793,69 @@ mod tests {
                 .last()
                 .unwrap()["content"],
             latest
+        );
+    }
+
+    #[test]
+    fn settings_save_preserves_comments_and_creates_private_config() {
+        let (_dir, paths) = isolated_paths();
+        fs::create_dir(&paths.root).unwrap();
+        fs::set_permissions(&paths.root, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(&paths.config, "# owner note\nDOPE_AGENT_MODEL=old-model\n").unwrap();
+        let (mut draft, original) = SettingsDraft::load(&paths).unwrap();
+        draft.model = "new-model".into();
+        draft.audio_input = "alsa_input.microphone".into();
+        draft.voice_enabled = true;
+        let saved = draft.save(&paths, &original).unwrap();
+        assert!(saved.starts_with("# owner note\nDOPE_AGENT_MODEL=new-model\n"));
+        assert_eq!(fs::read_to_string(&paths.config).unwrap(), saved);
+        assert_eq!(
+            fs::metadata(&paths.config).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let loaded = AgentConfig::load(&paths).unwrap();
+        assert_eq!(loaded.model, "new-model");
+        assert!(loaded.voice.enabled());
+        assert_eq!(loaded.voice.input_device(), "alsa_input.microphone");
+    }
+
+    #[test]
+    fn settings_reject_invalid_and_concurrent_edits_without_overwriting() {
+        let (_dir, paths) = isolated_paths();
+        let (mut draft, original) = SettingsDraft::load(&paths).unwrap();
+        draft.endpoint = "https://example.com/model".into();
+        assert!(draft.save(&paths, &original).is_err());
+        assert!(!paths.root.exists());
+
+        draft.endpoint = "http://127.0.0.1:1234/v1/chat/completions".into();
+        fs::create_dir(&paths.root).unwrap();
+        fs::set_permissions(&paths.root, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(&paths.config, "# changed in editor\n").unwrap();
+        assert_eq!(
+            draft.save(&paths, &original).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(
+            fs::read_to_string(&paths.config).unwrap(),
+            "# changed in editor\n"
+        );
+    }
+
+    #[test]
+    fn settings_reject_symlinked_config() {
+        let (dir, paths) = isolated_paths();
+        fs::create_dir(&paths.root).unwrap();
+        fs::set_permissions(&paths.root, fs::Permissions::from_mode(0o700)).unwrap();
+        let other = dir.path().join("other.env");
+        fs::write(&other, "DOPE_AGENT_MODEL=private\n").unwrap();
+        std::os::unix::fs::symlink(&other, &paths.config).unwrap();
+        assert_eq!(
+            SettingsDraft::load(&paths).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            fs::read_to_string(&other).unwrap(),
+            "DOPE_AGENT_MODEL=private\n"
         );
     }
 }
