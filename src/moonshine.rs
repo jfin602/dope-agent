@@ -1,4 +1,4 @@
-//! Pinned, in-process Moonshine Small Streaming adapter. The daemon owns this handle.
+//! Pinned Moonshine Small Streaming adapter, loaded in an owned child process.
 
 use crate::voice::{MAX_WAV_BYTES, validate_wav};
 use serde_json::Value;
@@ -190,6 +190,46 @@ impl Moonshine {
     }
 }
 
+pub(crate) fn worker_main(fd: i32, root: &Path) -> io::Result<()> {
+    use std::io::{Read, Write};
+    use std::os::fd::FromRawFd;
+    use std::os::unix::net::UnixStream;
+    let mut stream = unsafe { UnixStream::from_raw_fd(fd) };
+    let mut model = Moonshine::load(root)?;
+    stream.write_all(&[1])?;
+    loop {
+        let mut header = [0_u8; 12];
+        match stream.read_exact(&mut header) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
+            Err(error) => return Err(error),
+        }
+        let id = u64::from_le_bytes(header[..8].try_into().unwrap());
+        let len = u32::from_le_bytes(header[8..].try_into().unwrap()) as usize;
+        if id == 0 || !(44..=MAX_WAV_BYTES).contains(&len) {
+            return Err(invalid("Invalid Moonshine worker request"));
+        }
+        let mut wav = vec![0_u8; len];
+        stream.read_exact(&mut wav)?;
+        let result = model.transcribe(&wav);
+        let mut response = Vec::with_capacity(13);
+        response.extend_from_slice(&id.to_le_bytes());
+        match result {
+            Ok(text) => {
+                response.push(1);
+                response.extend_from_slice(&(text.len() as u32).to_le_bytes());
+                stream.write_all(&response)?;
+                stream.write_all(text.as_bytes())?;
+            }
+            Err(_) => {
+                response.push(2);
+                response.extend_from_slice(&0_u32.to_le_bytes());
+                stream.write_all(&response)?;
+            }
+        }
+    }
+}
+
 impl Drop for Moonshine {
     fn drop(&mut self) {
         unsafe {
@@ -220,7 +260,7 @@ fn pcm_data(wav: &[u8], data_bytes: usize) -> io::Result<&[u8]> {
     Err(invalid("WAV has no PCM data chunk"))
 }
 
-fn verify_assets(root: &Path) -> io::Result<()> {
+pub(crate) fn verify_assets(root: &Path) -> io::Result<()> {
     let manifest: Value = serde_json::from_str(MANIFEST).map_err(io::Error::other)?;
     if manifest["release_inputs"]["moonshine_wheel_version"] != "0.1.6"
         || manifest["release_inputs"]["moonshine_c_api_version"] != 30000

@@ -9,6 +9,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -36,6 +37,8 @@ pub struct IpcServer {
     workers: Vec<JoinHandle<()>>,
     config: Arc<AgentConfig>,
     speech: Arc<SpeechShared>,
+    speech_stop: Arc<AtomicBool>,
+    speech_lifecycle: Vec<JoinHandle<()>>,
 }
 
 impl IpcServer {
@@ -106,7 +109,16 @@ impl IpcServer {
             workers: Vec::new(),
             config,
             speech: Arc::new(SpeechShared::default()),
+            speech_stop: Arc::new(AtomicBool::new(false)),
+            speech_lifecycle: Vec::new(),
         })
+    }
+
+    pub(crate) fn start_speech(&mut self) -> io::Result<()> {
+        self.speech_lifecycle = self
+            .speech
+            .start_lifecycle(&self.config.voice, Arc::clone(&self.speech_stop))?;
+        Ok(())
     }
 
     pub fn poll(&mut self, started: Instant) -> io::Result<()> {
@@ -190,12 +202,19 @@ impl IpcServer {
 
 impl Drop for IpcServer {
     fn drop(&mut self) {
+        self.speech_stop.store(true, Ordering::Release);
+        for worker in self.speech_lifecycle.drain(..) {
+            if worker.join().is_err() {
+                warn!("Speech lifecycle thread panicked during shutdown");
+            }
+        }
         // Wait for active client workers to finish.
         for worker in self.workers.drain(..) {
             if worker.join().is_err() {
                 warn!("IPC worker panicked during shutdown");
             }
         }
+        self.speech.stop_owned();
 
         // Only remove the socket this server created.
         match fs::symlink_metadata(&self.path) {
@@ -264,8 +283,7 @@ fn handle_client(
             Ok(Request::SpeechStatus) => {
                 let managed_stt = config.voice.enabled() && config.voice.managed_stt();
                 let managed_tts = config.voice.enabled() && config.voice.managed_tts();
-                let stt_ready = managed_stt.then(|| speech.moonshine_ready());
-                let tts_ready = managed_tts.then(|| speech.pocket_ready());
+                let (stt, tts) = speech.status(config.voice.enabled(), managed_stt, managed_tts);
                 Response::SpeechStatus {
                     configured: config.voice.enabled(),
                     backend: if config.voice.enabled() {
@@ -280,21 +298,23 @@ fn handle_client(
                     }
                     .into(),
                     description: format!(
-                        "{}{}{}",
+                        "{} STT: {:?}{}. TTS: {:?}{}.",
                         config.voice.capability_report(),
-                        match &stt_ready {
-                            Some(Ok(())) => " Managed Moonshine STT ready: pinned hashes, C API 30000, Small Streaming, CPU requested at load.".to_owned(),
-                            Some(Err(error)) => format!(" Managed Moonshine STT unavailable: {error}"),
-                            None => String::new(),
-                        },
-                        match &tts_ready {
-                            Some(Ok(())) => " Managed Pocket TTS ready: pinned worker, full weights, tokenizer and Alba/Anna hashes; CPU worker loaded.".to_owned(),
-                            Some(Err(error)) => format!(" Managed Pocket TTS unavailable: {error}"),
-                            None => String::new(),
-                        }
+                        stt.state,
+                        stt.reason
+                            .as_deref()
+                            .map(|r| format!(" ({r})"))
+                            .unwrap_or_default(),
+                        tts.state,
+                        tts.reason
+                            .as_deref()
+                            .map(|r| format!(" ({r})"))
+                            .unwrap_or_default()
                     ),
                     observed_reachable: None,
                     observed_loaded: None,
+                    stt,
+                    tts,
                 }
             }
 
@@ -1160,8 +1180,8 @@ mod tests {
             .unwrap();
         let server = RunningServer::with_config(config);
         match server.request(&Request::SpeechStatus) {
-            Response::SpeechStatus { description, .. } => {
-                assert!(description.contains("Managed Pocket TTS ready"));
+            Response::SpeechStatus { tts, .. } => {
+                assert_eq!(tts.state, crate::protocol::SpeechRuntimePhase::Loading);
             }
             other => panic!("unexpected status: {other:?}"),
         }

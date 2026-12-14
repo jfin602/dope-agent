@@ -28,6 +28,14 @@ pub(crate) struct PocketWorker {
 }
 
 impl PocketWorker {
+    pub(crate) fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
+    pub(crate) fn exited(&mut self) -> io::Result<bool> {
+        Ok(self.child.try_wait()?.is_some())
+    }
+
     pub(crate) fn package_root() -> io::Result<PathBuf> {
         std::env::current_exe()?
             .parent()

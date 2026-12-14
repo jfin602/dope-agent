@@ -1,7 +1,7 @@
 //! Bounded, same-user speech transfer over the agent's existing Unix socket.
 
 use crate::ipc::socket_path;
-use crate::protocol::{Request, Response, SpeechKind};
+use crate::protocol::{Request, Response, SpeechKind, SpeechRuntimePhase, SpeechRuntimeStatus};
 use crate::voice::{MAX_TTS_BYTES, MAX_WAV_BYTES, VoiceConfig, validate_wav};
 use std::collections::VecDeque;
 use std::fs;
@@ -12,7 +12,8 @@ use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 const FRAME_LIMIT: usize = 4096;
 const CANCEL_HISTORY: usize = 128;
@@ -21,8 +22,65 @@ const CANCEL_HISTORY: usize = 128;
 pub(crate) struct SpeechShared {
     state: Mutex<SpeechState>,
     pub(crate) synthesis: Mutex<()>,
-    moonshine: Mutex<Option<crate::moonshine::Moonshine>>,
+    moonshine: Mutex<Option<crate::moonshine_worker::MoonshineWorker>>,
     pocket: Mutex<Option<crate::pocket::PocketWorker>>,
+    stt_state: Mutex<RuntimeState>,
+    tts_state: Mutex<RuntimeState>,
+    started: AtomicBool,
+}
+
+#[derive(Default)]
+struct RuntimeState {
+    epoch: u64,
+    failures: u8,
+    retry_at: Option<Instant>,
+    status: Option<SpeechRuntimeStatus>,
+}
+
+impl RuntimeState {
+    fn set_loading(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
+        self.status = Some(SpeechRuntimeStatus {
+            state: SpeechRuntimePhase::Loading,
+            reason: None,
+            epoch: self.epoch,
+            pid: None,
+        });
+    }
+
+    fn ready(&mut self, pid: u32) {
+        self.retry_at = None;
+        self.status = Some(SpeechRuntimeStatus {
+            state: SpeechRuntimePhase::Ready,
+            reason: None,
+            epoch: self.epoch,
+            pid: Some(pid),
+        });
+    }
+
+    fn succeeded(&mut self) {
+        self.failures = 0;
+    }
+
+    fn failed(&mut self, reason: impl ToString) {
+        self.epoch = self.epoch.wrapping_add(1);
+        self.failures = self.failures.saturating_add(1);
+        self.retry_at = (self.failures < 3)
+            .then(|| Instant::now() + Duration::from_millis(250 * (1_u64 << (self.failures - 1))));
+        self.status = Some(SpeechRuntimeStatus {
+            state: SpeechRuntimePhase::Unavailable,
+            reason: Some(reason.to_string()),
+            epoch: self.epoch,
+            pid: None,
+        });
+    }
+
+    fn due(&self) -> bool {
+        self.status
+            .as_ref()
+            .is_some_and(|s| s.state == SpeechRuntimePhase::Unavailable)
+            && self.retry_at.is_some_and(|at| Instant::now() >= at)
+    }
 }
 
 #[derive(Default)]
@@ -60,20 +118,43 @@ impl SpeechShared {
             .lock()
             .map_err(|_| io::Error::other("Moonshine worker poisoned"))?;
         if loaded.is_none() {
-            *loaded = Some(crate::moonshine::Moonshine::load(
+            *loaded = Some(crate::moonshine_worker::MoonshineWorker::start(
                 &crate::moonshine::Moonshine::package_root()?,
             )?);
         }
         Ok(())
     }
 
-    fn transcribe_managed(&self, wav: &[u8]) -> io::Result<String> {
-        self.moonshine_ready()?;
+    fn transcribe_managed(
+        &self,
+        id: u64,
+        wav: &[u8],
+        cancelled: &AtomicBool,
+    ) -> io::Result<String> {
+        let epoch = self.require_ready(&self.stt_state, "Moonshine")?;
+        if !self.started.load(Ordering::Acquire) {
+            self.moonshine_ready()?;
+        }
         let mut loaded = self
             .moonshine
             .lock()
             .map_err(|_| io::Error::other("Moonshine worker poisoned"))?;
-        loaded.as_mut().unwrap().transcribe(wav)
+        self.check_epoch(&self.stt_state, epoch, "Moonshine")?;
+        let result = loaded
+            .as_mut()
+            .ok_or_else(|| io::Error::other("Moonshine worker unavailable"))?
+            .transcribe(id, wav, cancelled);
+        match &result {
+            Ok(_) if self.started.load(Ordering::Acquire) => {
+                self.stt_state.lock().unwrap().succeeded()
+            }
+            Err(error) if error.kind() != io::ErrorKind::InvalidInput => {
+                *loaded = None;
+                self.mark_failed(&self.stt_state, error);
+            }
+            _ => {}
+        }
+        result
     }
 
     pub(crate) fn pocket_ready(&self) -> io::Result<()> {
@@ -97,19 +178,231 @@ impl SpeechShared {
         voice: &str,
         cancelled: &AtomicBool,
     ) -> io::Result<Vec<u8>> {
-        self.pocket_ready()?;
+        let epoch = self.require_ready(&self.tts_state, "Pocket")?;
+        if !self.started.load(Ordering::Acquire) {
+            self.pocket_ready()?;
+        }
         let mut loaded = self
             .pocket
             .lock()
             .map_err(|_| io::Error::other("Pocket worker poisoned"))?;
+        self.check_epoch(&self.tts_state, epoch, "Pocket")?;
         let result = loaded
             .as_mut()
-            .unwrap()
+            .ok_or_else(|| io::Error::other("Pocket worker unavailable"))?
             .synthesize(turn_id, phrase_id, text, voice, cancelled);
-        if result.is_err() {
-            *loaded = None;
+        match &result {
+            Ok(_) if self.started.load(Ordering::Acquire) => {
+                self.tts_state.lock().unwrap().succeeded()
+            }
+            Err(error) => {
+                *loaded = None;
+                self.mark_failed(&self.tts_state, error);
+            }
+            _ => {}
         }
         result
+    }
+
+    fn require_ready(&self, state: &Mutex<RuntimeState>, name: &str) -> io::Result<u64> {
+        if !self.started.load(Ordering::Acquire) {
+            return Ok(0);
+        }
+        let guard = state
+            .lock()
+            .map_err(|_| io::Error::other("Speech lifecycle poisoned"))?;
+        match guard.status.as_ref() {
+            Some(status) if status.state == SpeechRuntimePhase::Ready => Ok(status.epoch),
+            Some(status) => Err(io::Error::other(format!(
+                "{name} {:?}: {}",
+                status.state,
+                status.reason.as_deref().unwrap_or("not ready")
+            ))),
+            None => Err(io::Error::other(format!("{name} lifecycle unavailable"))),
+        }
+    }
+
+    fn check_epoch(&self, state: &Mutex<RuntimeState>, epoch: u64, name: &str) -> io::Result<()> {
+        if self.started.load(Ordering::Acquire) && self.require_ready(state, name)? != epoch {
+            return Err(io::Error::other(format!("{name} worker epoch changed")));
+        }
+        Ok(())
+    }
+
+    fn mark_failed(&self, state: &Mutex<RuntimeState>, error: &io::Error) {
+        if self.started.load(Ordering::Acquire) {
+            state.lock().unwrap().failed(error);
+        }
+    }
+
+    pub(crate) fn start_lifecycle(
+        self: &Arc<Self>,
+        config: &VoiceConfig,
+        stop: Arc<AtomicBool>,
+    ) -> io::Result<Vec<JoinHandle<()>>> {
+        let stt = config.enabled() && config.managed_stt();
+        let tts = config.enabled() && config.managed_tts();
+        if stt {
+            self.stt_state.lock().unwrap().set_loading();
+        }
+        if tts {
+            self.tts_state.lock().unwrap().set_loading();
+        }
+        self.started.store(true, Ordering::Release);
+        let mut workers = Vec::new();
+        if stt {
+            let shared = Arc::clone(self);
+            let stop = Arc::clone(&stop);
+            workers.push(
+                thread::Builder::new()
+                    .name("speech-stt-lifecycle".into())
+                    .spawn(move || {
+                        while !stop.load(Ordering::Acquire) {
+                            shared.tick_stt();
+                            thread::sleep(Duration::from_millis(100));
+                        }
+                    })?,
+            );
+        }
+        if tts {
+            let shared = Arc::clone(self);
+            workers.push(
+                thread::Builder::new()
+                    .name("speech-tts-lifecycle".into())
+                    .spawn(move || {
+                        while !stop.load(Ordering::Acquire) {
+                            shared.tick_tts();
+                            thread::sleep(Duration::from_millis(100));
+                        }
+                    })?,
+            );
+        }
+        Ok(workers)
+    }
+
+    fn tick_stt(&self) {
+        let Ok(mut worker) = self.moonshine.try_lock() else {
+            return;
+        };
+        let mut state = self.stt_state.lock().unwrap();
+        if let Some(active) = worker.as_mut() {
+            match active.exited() {
+                Ok(false) => return,
+                _ => {
+                    *worker = None;
+                    state.failed("Owned Moonshine worker exited");
+                }
+            }
+        }
+        if state.due() {
+            state.set_loading();
+        }
+        if state
+            .status
+            .as_ref()
+            .is_none_or(|s| s.state != SpeechRuntimePhase::Loading)
+        {
+            return;
+        }
+        drop(state);
+        let start = Instant::now();
+        let result = crate::moonshine::Moonshine::package_root()
+            .and_then(|root| crate::moonshine_worker::MoonshineWorker::start(&root));
+        let mut state = self.stt_state.lock().unwrap();
+        match result {
+            Ok(loaded) => {
+                tracing::info!(
+                    pid = loaded.pid(),
+                    load_ms = start.elapsed().as_millis() as u64,
+                    "Managed Moonshine ready"
+                );
+                state.ready(loaded.pid());
+                *worker = Some(loaded);
+            }
+            Err(error) => state.failed(error),
+        }
+    }
+
+    fn tick_tts(&self) {
+        let Ok(mut worker) = self.pocket.try_lock() else {
+            return;
+        };
+        let mut state = self.tts_state.lock().unwrap();
+        if let Some(active) = worker.as_mut() {
+            match active.exited() {
+                Ok(false) => return,
+                _ => {
+                    *worker = None;
+                    state.failed("Owned Pocket worker exited");
+                }
+            }
+        }
+        if state.due() {
+            state.set_loading();
+        }
+        if state
+            .status
+            .as_ref()
+            .is_none_or(|s| s.state != SpeechRuntimePhase::Loading)
+        {
+            return;
+        }
+        drop(state);
+        let start = Instant::now();
+        let result = crate::pocket::PocketWorker::package_root()
+            .and_then(|root| crate::pocket::PocketWorker::start(&root));
+        let mut state = self.tts_state.lock().unwrap();
+        match result {
+            Ok(loaded) => {
+                tracing::info!(
+                    pid = loaded.pid(),
+                    load_ms = start.elapsed().as_millis() as u64,
+                    "Managed Pocket ready"
+                );
+                state.ready(loaded.pid());
+                *worker = Some(loaded);
+            }
+            Err(error) => state.failed(error),
+        }
+    }
+
+    pub(crate) fn status(
+        &self,
+        enabled: bool,
+        managed_stt: bool,
+        managed_tts: bool,
+    ) -> (SpeechRuntimeStatus, SpeechRuntimeStatus) {
+        let disabled = SpeechRuntimeStatus::new(SpeechRuntimePhase::DisabledByUser);
+        let external = SpeechRuntimeStatus::new(SpeechRuntimePhase::ExternalConfigured);
+        if !enabled {
+            return (disabled.clone(), disabled);
+        }
+        let stt = if managed_stt {
+            self.stt_state
+                .lock()
+                .unwrap()
+                .status
+                .clone()
+                .unwrap_or_else(|| SpeechRuntimeStatus::new(SpeechRuntimePhase::Loading))
+        } else {
+            external.clone()
+        };
+        let tts = if managed_tts {
+            self.tts_state
+                .lock()
+                .unwrap()
+                .status
+                .clone()
+                .unwrap_or_else(|| SpeechRuntimeStatus::new(SpeechRuntimePhase::Loading))
+        } else {
+            external
+        };
+        (stt, tts)
+    }
+
+    pub(crate) fn stop_owned(&self) {
+        *self.moonshine.lock().unwrap() = None;
+        *self.pocket.lock().unwrap() = None;
     }
 
     pub(crate) fn cancel(&self, kind: SpeechKind, id: u64) {
@@ -185,12 +478,13 @@ pub(crate) fn serve_transcribe(
             "Voice is disabled",
         ))
     } else if config.managed_stt() {
-        shared.transcribe_managed(&wav)
+        shared.transcribe_managed(utterance_id, &wav, &request.flag)
     } else {
         config.transcribe(&wav)
     } {
         Ok(text) if !request.cancelled() => Response::SpeechTranscript { utterance_id, text },
         Ok(_) => stopped(kind, utterance_id),
+        Err(_) if request.cancelled() => stopped(kind, utterance_id),
         Err(error) => speech_error(kind, utterance_id, error),
     };
     write_frame(stream, &response)
@@ -452,5 +746,73 @@ pub(crate) fn cancel(kind: SpeechKind, id: u64) -> io::Result<()> {
             id: returned_id,
         } if returned_kind == kind && returned_id == id => Ok(()),
         other => Err(speech_failure(other, kind, id)),
+    }
+}
+
+#[cfg(test)]
+mod lifecycle_tests {
+    use super::*;
+
+    #[test]
+    fn retry_is_bounded_and_epochs_reject_stale_work() {
+        let shared = SpeechShared::default();
+        shared.started.store(true, Ordering::Release);
+        {
+            let mut state = shared.stt_state.lock().unwrap();
+            state.set_loading();
+            state.ready(123);
+        }
+        let first = shared
+            .require_ready(&shared.stt_state, "Moonshine")
+            .unwrap();
+        shared.stt_state.lock().unwrap().failed("worker exited");
+        assert!(
+            shared
+                .check_epoch(&shared.stt_state, first, "Moonshine")
+                .is_err()
+        );
+        for expected in 1..=3 {
+            let mut state = shared.stt_state.lock().unwrap();
+            if expected > 1 {
+                state.set_loading();
+                state.ready(123 + expected as u32);
+                state.failed("worker exited");
+            }
+            assert_eq!(state.failures, expected);
+            assert_eq!(state.retry_at.is_some(), expected < 3);
+        }
+        let mut state = shared.stt_state.lock().unwrap();
+        state.set_loading();
+        state.ready(456);
+        state.succeeded();
+        assert_eq!(state.failures, 0);
+        assert!(state.epoch > first);
+    }
+
+    #[test]
+    fn status_is_nonblocking_during_load_and_external_is_explicit() {
+        let shared = SpeechShared::default();
+        shared.started.store(true, Ordering::Release);
+        shared.stt_state.lock().unwrap().set_loading();
+        let _worker_lock = shared.moonshine.lock().unwrap();
+        let start = Instant::now();
+        let (stt, tts) = shared.status(true, true, false);
+        assert_eq!(stt.state, SpeechRuntimePhase::Loading);
+        assert_eq!(tts.state, SpeechRuntimePhase::ExternalConfigured);
+        assert!(start.elapsed() < Duration::from_millis(100));
+        let (stt, tts) = shared.status(false, true, true);
+        assert_eq!(stt.state, SpeechRuntimePhase::DisabledByUser);
+        assert_eq!(tts.state, SpeechRuntimePhase::DisabledByUser);
+    }
+
+    #[test]
+    fn cancellation_is_exact_and_does_not_poison_next_request() {
+        let shared = SpeechShared::default();
+        let current = shared.register(SpeechKind::Transcription, 91);
+        shared.cancel(SpeechKind::Transcription, 91);
+        assert!(current.cancelled());
+        drop(current);
+        let next = shared.register(SpeechKind::Transcription, 92);
+        assert!(!next.cancelled());
     }
 }

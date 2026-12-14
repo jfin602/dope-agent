@@ -86,6 +86,8 @@ pub enum Response {
         description: String,
         observed_reachable: Option<bool>,
         observed_loaded: Option<bool>,
+        stt: SpeechRuntimeStatus,
+        tts: SpeechRuntimeStatus,
     },
     SpeechTranscript {
         utterance_id: u64,
@@ -137,6 +139,35 @@ pub enum SpeechKind {
     Synthesis,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpeechRuntimePhase {
+    DisabledByUser,
+    ExternalConfigured,
+    Loading,
+    Ready,
+    Unavailable,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpeechRuntimeStatus {
+    pub state: SpeechRuntimePhase,
+    pub reason: Option<String>,
+    pub epoch: u64,
+    pub pid: Option<u32>,
+}
+
+impl SpeechRuntimeStatus {
+    pub fn new(state: SpeechRuntimePhase) -> Self {
+        Self {
+            state,
+            reason: None,
+            epoch: 0,
+            pid: None,
+        }
+    }
+}
+
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum StreamEvent {
@@ -154,7 +185,10 @@ pub struct Decision {
 
 #[cfg(test)]
 mod tests {
-    use super::{MemoryEntry, Request, Response, SpeechKind, StreamEvent, TurnState};
+    use super::{
+        MemoryEntry, Request, Response, SpeechKind, SpeechRuntimePhase, SpeechRuntimeStatus,
+        StreamEvent, TurnState,
+    };
 
     #[test]
     fn requests_round_trip() {
@@ -231,6 +265,8 @@ mod tests {
                 description: "configured".into(),
                 observed_reachable: None,
                 observed_loaded: None,
+                stt: SpeechRuntimeStatus::new(SpeechRuntimePhase::ExternalConfigured),
+                tts: SpeechRuntimeStatus::new(SpeechRuntimePhase::ExternalConfigured),
             },
             Response::SpeechTranscript {
                 utterance_id: 7,

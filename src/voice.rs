@@ -259,8 +259,8 @@ impl VoiceConfig {
             self.voice.as_deref().unwrap(),
             self.input,
             self.output,
-            if self.managed_stt {
-                "Device and TTS identity are unverified by this command."
+            if self.managed_stt || self.managed_tts {
+                "Managed runtime state follows; audio devices are unverified by this command."
             } else {
                 "Loaded identities and devices are unverified by this command."
             }

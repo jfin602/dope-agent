@@ -39,6 +39,7 @@ impl Agent {
 
         // Start the IPC server with shared configuration
         let mut ipc = IpcServer::bind(config)?;
+        ipc.start_speech()?;
 
         let started = Instant::now();
         let mut last_heartbeat = Instant::now();

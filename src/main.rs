@@ -8,6 +8,7 @@ mod ipc;
 mod logging;
 mod memory;
 mod moonshine;
+mod moonshine_worker;
 mod pocket;
 mod protocol;
 mod speech_ipc;
@@ -30,6 +31,28 @@ fn main() -> ExitCode {
     let command = env::args().nth(1);
 
     match command.as_deref() {
+        Some("moonshine-worker") => {
+            let mut args = env::args().skip(2);
+            let result = (|| {
+                let fd = args
+                    .next()
+                    .ok_or_else(|| std::io::Error::other("Missing worker descriptor"))?
+                    .parse::<i32>()
+                    .map_err(std::io::Error::other)?;
+                let root = args
+                    .next()
+                    .ok_or_else(|| std::io::Error::other("Missing package root"))?;
+                if args.next().is_some() {
+                    return Err(std::io::Error::other("Unexpected worker argument"));
+                }
+                moonshine::worker_main(fd, std::path::Path::new(&root))
+            })();
+            if result.is_ok() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
         Some("run") => {
             let agent = Agent::new();
 
@@ -65,9 +88,17 @@ fn main() -> ExitCode {
                             description,
                             observed_reachable,
                             observed_loaded,
+                            stt,
+                            tts,
                         }) => {
                             println!(
-                                "{description}\nSpeech configured: {configured}; backend: {backend}; observed reachable: {}; observed loaded: {}",
+                                "{description}\nSpeech configured: {configured}; backend: {backend}; STT: {:?} (epoch {}, pid {:?}); TTS: {:?} (epoch {}, pid {:?}); observed reachable: {}; observed loaded: {}",
+                                stt.state,
+                                stt.epoch,
+                                stt.pid,
+                                tts.state,
+                                tts.epoch,
+                                tts.pid,
                                 observed_reachable
                                     .map_or("unverified".to_owned(), |v| v.to_string()),
                                 observed_loaded.map_or("unverified".to_owned(), |v| v.to_string())
