@@ -81,6 +81,8 @@ fn parse_hotkey(value: &str) -> io::Result<Option<HotkeyBinding>> {
 pub(crate) struct VoiceConfig {
     enabled: bool,
     stt: Option<Url>,
+    managed_stt: bool,
+    managed_tts: bool,
     tts: Option<Url>,
     voice: Option<String>,
     input: String,
@@ -96,10 +98,8 @@ impl TryFrom<VoiceSettings> for VoiceConfig {
             return Err(invalid("Only push-to-talk voice mode is supported"));
         }
         for (name, value, expected) in [
-            ("DOPE_STT_PROVIDER", &settings.stt_provider, "voice-lab"),
             ("DOPE_STT_MODEL", &settings.stt_model, STT_MODEL),
             ("DOPE_STT_DEVICE", &settings.stt_device, "cpu"),
-            ("DOPE_TTS_PROVIDER", &settings.tts_provider, "voice-lab"),
             ("DOPE_TTS_MODEL", &settings.tts_model, TTS_MODEL),
             ("DOPE_TTS_DEVICE", &settings.tts_device, "cpu"),
         ] {
@@ -108,6 +108,26 @@ impl TryFrom<VoiceSettings> for VoiceConfig {
                     "{name} currently supports only {expected}"
                 )));
             }
+        }
+        let managed_stt = settings.stt_provider.as_deref() == Some("moonshine-native");
+        let managed_tts = settings.tts_provider.as_deref() == Some("pocket-native");
+        if settings
+            .stt_provider
+            .as_deref()
+            .is_some_and(|v| v != "voice-lab" && v != "moonshine-native")
+        {
+            return Err(invalid(
+                "DOPE_STT_PROVIDER must be voice-lab or moonshine-native",
+            ));
+        }
+        if settings
+            .tts_provider
+            .as_deref()
+            .is_some_and(|v| v != "voice-lab" && v != "pocket-native")
+        {
+            return Err(invalid(
+                "DOPE_TTS_PROVIDER must be voice-lab or pocket-native",
+            ));
         }
         if settings.tts_speed.is_some_and(|speed| speed != 1.0) {
             return Err(invalid("Pocket TTS supports only speed 1.0"));
@@ -130,8 +150,8 @@ impl TryFrom<VoiceSettings> for VoiceConfig {
             .map(|v| exact_url(v, "/api/tts"))
             .transpose()?;
         if settings.enabled
-            && (stt.is_none()
-                || tts.is_none()
+            && ((!managed_stt && stt.is_none())
+                || (!managed_tts && tts.is_none())
                 || settings.tts_voice.is_none()
                 || settings.stt_provider.is_none()
                 || settings.stt_model.is_none()
@@ -141,7 +161,7 @@ impl TryFrom<VoiceSettings> for VoiceConfig {
                 || settings.tts_device.is_none())
         {
             return Err(invalid(
-                "Enabled voice requires explicit STT/TTS provider, model, device, endpoint and TTS voice",
+                "Enabled voice requires explicit STT/TTS provider, model, device and voice (plus endpoint for each Voice Lab provider)",
             ));
         }
         let input = if settings.audio_input.is_empty() {
@@ -164,6 +184,8 @@ impl TryFrom<VoiceSettings> for VoiceConfig {
         Ok(Self {
             enabled: settings.enabled,
             stt,
+            managed_stt,
+            managed_tts,
             tts,
             voice: settings.tts_voice,
             input: input.to_owned(),
@@ -201,6 +223,15 @@ fn exact_url(value: &str, route: &str) -> io::Result<Url> {
 }
 
 impl VoiceConfig {
+    pub(crate) fn managed_stt(&self) -> bool {
+        self.managed_stt
+    }
+    pub(crate) fn managed_tts(&self) -> bool {
+        self.managed_tts
+    }
+    pub(crate) fn tts_voice(&self) -> &str {
+        self.voice.as_deref().unwrap_or("alba")
+    }
     pub(crate) fn enabled(&self) -> bool {
         self.enabled
     }
@@ -218,12 +249,21 @@ impl VoiceConfig {
             return "Voice disabled; text Ask remains available".to_owned();
         }
         format!(
-            "Voice configured: STT {STT_MODEL} via {}; TTS Pocket {TTS_MODEL} via {}, voice {}; input {}; output {}. Loaded identities and devices are unverified by this command.",
-            self.stt.as_ref().unwrap(),
-            self.tts.as_ref().unwrap(),
+            "Voice configured: STT {STT_MODEL} via {}; TTS Pocket {TTS_MODEL} via {}, voice {}; input {}; output {}. {}",
+            self.stt.as_ref().map_or("managed Moonshine", Url::as_str),
+            if self.managed_tts {
+                "managed Pocket"
+            } else {
+                self.tts.as_ref().map_or("unconfigured", Url::as_str)
+            },
             self.voice.as_deref().unwrap(),
             self.input,
-            self.output
+            self.output,
+            if self.managed_stt {
+                "Device and TTS identity are unverified by this command."
+            } else {
+                "Loaded identities and devices are unverified by this command."
+            }
         )
     }
 
@@ -235,6 +275,11 @@ impl VoiceConfig {
         if (encoding, channels, rate, bits) != (1, 1, 16_000, 16) || data_bytes > 30 * 16_000 * 2 {
             return Err(invalid(
                 "Transcription requires at most 30 seconds of mono 16 kHz PCM16 WAV",
+            ));
+        }
+        if self.managed_stt {
+            return Err(invalid(
+                "Managed transcription must use the daemon's native adapter",
             ));
         }
         let response = client()?
@@ -260,6 +305,11 @@ impl VoiceConfig {
         if text.trim().is_empty() || text.chars().count() > 2000 || text.len() > 6000 {
             return Err(invalid(
                 "Synthesis text must contain 1-2000 characters and at most 6000 bytes",
+            ));
+        }
+        if self.managed_tts {
+            return Err(invalid(
+                "Managed synthesis must use the daemon's Pocket worker",
             ));
         }
         let endpoint = self.tts.as_ref().unwrap();
@@ -460,6 +510,22 @@ mod tests {
             ..Default::default()
         };
         assert!(VoiceConfig::try_from(settings).is_err());
+
+        let managed = VoiceConfig::try_from(VoiceSettings {
+            enabled: true,
+            stt_provider: Some("moonshine-native".into()),
+            stt_model: Some(STT_MODEL.into()),
+            stt_device: Some("cpu".into()),
+            tts_provider: Some("pocket-native".into()),
+            tts_model: Some(TTS_MODEL.into()),
+            tts_device: Some("cpu".into()),
+            tts_voice: Some("anna".into()),
+            tts_speed: Some(1.0),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(managed.managed_tts());
+        assert!(managed.synthesize("Hello").is_err());
     }
 
     #[test]

@@ -6,6 +6,8 @@
   "release_inputs": {
     "pocket_release_tag": "v4.0.1",
     "pocket_source_commit": "a922b912dfa366975294afb568d815b305acde5d",
+    "pocket_worker_source": "vendor/pocket-worker at upstream commit a922b912dfa366975294afb568d815b305acde5d with C4 patch",
+    "pocket_worker_patch_sha256": "a2d952ce1592d8cc47b9731819cd01b5c53e07ff7b98089acc5b1f51debf4791",
     "pocket_archive_name": "pocket-tts-3.3.0-x86_64-unknown-linux-gnu.tar.gz",
     "pocket_archive_sha256": "9abff0aa138a804e44052952d8c3bdaae247fb267ca8f4b83fe178897d1a0559",
     "pocket_binary_reported_version": "3.3.0",
@@ -91,6 +93,14 @@
       "component": "pocket-rust-runtime",
       "license": "MIT",
       "source": "https://github.com/kyutai-labs/pocket-tts/releases/download/v4.0.1/pocket-tts-3.3.0-x86_64-unknown-linux-gnu.tar.gz"
+    },
+    {
+      "path": "bin/pocket-tts-worker",
+      "bytes": 11492136,
+      "sha256": "4ef79c799946b9f415738a9d72388b3ca94f34557658f402e2fb3c86cc4fd536",
+      "component": "pocket-private-rust-worker",
+      "license": "MIT",
+      "source": "vendor/pocket-worker at upstream commit a922b912dfa366975294afb568d815b305acde5d"
     },
     {
       "path": "lib/moonshine_voice.libs/libonnxruntime-13ab8084.so.1",

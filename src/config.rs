@@ -286,11 +286,21 @@ impl SettingsDraft {
             ("DOPE_MEMORY_ENABLED", self.memory_enabled.to_string()),
             ("DOPE_VOICE_ENABLED", self.voice_enabled.to_string()),
             ("DOPE_VOICE_MODE", "push-to-talk".into()),
-            ("DOPE_STT_PROVIDER", "voice-lab".into()),
+            (
+                "DOPE_STT_PROVIDER",
+                setting_value(original, "DOPE_STT_PROVIDER")
+                    .unwrap_or("voice-lab")
+                    .into(),
+            ),
             ("DOPE_STT_MODEL", "Moonshine English Small Streaming".into()),
             ("DOPE_STT_DEVICE", "cpu".into()),
             ("DOPE_STT_ENDPOINT", self.stt_endpoint.clone()),
-            ("DOPE_TTS_PROVIDER", "voice-lab".into()),
+            (
+                "DOPE_TTS_PROVIDER",
+                setting_value(original, "DOPE_TTS_PROVIDER")
+                    .unwrap_or("voice-lab")
+                    .into(),
+            ),
             ("DOPE_TTS_MODEL", "english_18m_2026-10".into()),
             ("DOPE_TTS_DEVICE", "cpu".into()),
             ("DOPE_TTS_ENDPOINT", self.tts_endpoint.clone()),
@@ -629,6 +639,32 @@ mod tests {
         assert_eq!(config.voice.hotkey().unwrap().keycode, 74);
         fs::write(&paths.config, "DOPE_VOICE_HOTKEY=keycode:2\n").unwrap();
         assert!(AgentConfig::load(&paths).is_err());
+    }
+
+    #[test]
+    fn managed_stt_selection_survives_settings_save() {
+        let (_dir, paths) = isolated_paths();
+        fs::create_dir_all(&paths.root).unwrap();
+        fs::set_permissions(&paths.root, fs::Permissions::from_mode(0o700)).unwrap();
+        let original = "DOPE_VOICE_ENABLED=true\nDOPE_STT_PROVIDER=moonshine-native\nDOPE_STT_MODEL=Moonshine English Small Streaming\nDOPE_STT_DEVICE=cpu\nDOPE_TTS_PROVIDER=voice-lab\nDOPE_TTS_MODEL=english_18m_2026-10\nDOPE_TTS_DEVICE=cpu\nDOPE_TTS_ENDPOINT=http://127.0.0.1:8765/api/tts\nDOPE_TTS_VOICE=alba\n";
+        fs::write(&paths.config, original).unwrap();
+        assert!(AgentConfig::load(&paths).unwrap().voice.managed_stt());
+        let (draft, baseline) = SettingsDraft::load(&paths).unwrap();
+        draft.save(&paths, &baseline).unwrap();
+        assert!(AgentConfig::load(&paths).unwrap().voice.managed_stt());
+    }
+
+    #[test]
+    fn managed_pocket_selection_survives_settings_save() {
+        let (_dir, paths) = isolated_paths();
+        fs::create_dir_all(&paths.root).unwrap();
+        fs::set_permissions(&paths.root, fs::Permissions::from_mode(0o700)).unwrap();
+        let original = "DOPE_VOICE_ENABLED=true\nDOPE_STT_PROVIDER=moonshine-native\nDOPE_STT_MODEL=Moonshine English Small Streaming\nDOPE_STT_DEVICE=cpu\nDOPE_TTS_PROVIDER=pocket-native\nDOPE_TTS_MODEL=english_18m_2026-10\nDOPE_TTS_DEVICE=cpu\nDOPE_TTS_VOICE=anna\nDOPE_TTS_SPEED=1.0\n";
+        fs::write(&paths.config, original).unwrap();
+        assert!(AgentConfig::load(&paths).unwrap().voice.managed_tts());
+        let (draft, baseline) = SettingsDraft::load(&paths).unwrap();
+        draft.save(&paths, &baseline).unwrap();
+        assert!(AgentConfig::load(&paths).unwrap().voice.managed_tts());
     }
 
     #[test]

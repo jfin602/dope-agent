@@ -261,18 +261,42 @@ fn handle_client(
                 state: crate::inference::turn_status(turn_id),
             },
 
-            Ok(Request::SpeechStatus) => Response::SpeechStatus {
-                configured: config.voice.enabled(),
-                backend: if config.voice.enabled() {
-                    "voice-lab"
-                } else {
-                    "disabled"
+            Ok(Request::SpeechStatus) => {
+                let managed_stt = config.voice.enabled() && config.voice.managed_stt();
+                let managed_tts = config.voice.enabled() && config.voice.managed_tts();
+                let stt_ready = managed_stt.then(|| speech.moonshine_ready());
+                let tts_ready = managed_tts.then(|| speech.pocket_ready());
+                Response::SpeechStatus {
+                    configured: config.voice.enabled(),
+                    backend: if config.voice.enabled() {
+                        match (managed_stt, managed_tts) {
+                            (true, true) => "moonshine-native + pocket-native",
+                            (true, false) => "moonshine-native + voice-lab TTS",
+                            (false, true) => "voice-lab STT + pocket-native",
+                            (false, false) => "voice-lab",
+                        }
+                    } else {
+                        "disabled"
+                    }
+                    .into(),
+                    description: format!(
+                        "{}{}{}",
+                        config.voice.capability_report(),
+                        match &stt_ready {
+                            Some(Ok(())) => " Managed Moonshine STT ready: pinned hashes, C API 30000, Small Streaming, CPU requested at load.".to_owned(),
+                            Some(Err(error)) => format!(" Managed Moonshine STT unavailable: {error}"),
+                            None => String::new(),
+                        },
+                        match &tts_ready {
+                            Some(Ok(())) => " Managed Pocket TTS ready: pinned worker, full weights, tokenizer and Alba/Anna hashes; CPU worker loaded.".to_owned(),
+                            Some(Err(error)) => format!(" Managed Pocket TTS unavailable: {error}"),
+                            None => String::new(),
+                        }
+                    ),
+                    observed_reachable: None,
+                    observed_loaded: None,
                 }
-                .into(),
-                description: config.voice.capability_report(),
-                observed_reachable: None,
-                observed_loaded: None,
-            },
+            }
 
             Ok(Request::SpeechCancel { kind, id }) => {
                 if id == 0 {
@@ -1113,6 +1137,87 @@ mod tests {
             })
             .unwrap();
         config
+    }
+
+    #[test]
+    #[ignore = "run test binary from the pinned C4 package bin directory"]
+    fn managed_pocket_private_ipc_concurrent_ids() {
+        let mut config = test_config();
+        Arc::get_mut(&mut config).unwrap().voice =
+            crate::voice::VoiceConfig::try_from(crate::voice::VoiceSettings {
+                enabled: true,
+                stt_provider: Some("voice-lab".into()),
+                stt_model: Some("Moonshine English Small Streaming".into()),
+                stt_device: Some("cpu".into()),
+                stt_endpoint: Some("http://127.0.0.1:8765/api/transcribe".into()),
+                tts_provider: Some("pocket-native".into()),
+                tts_model: Some("english_18m_2026-10".into()),
+                tts_device: Some("cpu".into()),
+                tts_voice: Some("anna".into()),
+                tts_speed: Some(1.0),
+                ..Default::default()
+            })
+            .unwrap();
+        let server = RunningServer::with_config(config);
+        match server.request(&Request::SpeechStatus) {
+            Response::SpeechStatus { description, .. } => {
+                assert!(description.contains("Managed Pocket TTS ready"));
+            }
+            other => panic!("unexpected status: {other:?}"),
+        }
+        thread::scope(|scope| {
+            let path = &server.socket.path;
+            let first = scope.spawn(|| {
+                crate::speech_ipc::synthesize_at(path, 601, 1, "Hello from Anna.").unwrap()
+            });
+            let second = scope.spawn(|| {
+                crate::speech_ipc::synthesize_at(path, 602, 2, "A second ordered phrase.").unwrap()
+            });
+            for wav in [first.join().unwrap(), second.join().unwrap()] {
+                let (encoding, channels, rate, bits, data) =
+                    crate::voice::validate_wav(&wav, crate::voice::MAX_TTS_BYTES).unwrap();
+                assert_eq!((encoding, channels, rate, bits), (1, 1, 24_000, 16));
+                assert!(data > 0);
+            }
+        });
+        thread::scope(|scope| {
+            let path = &server.socket.path;
+            let pending = scope.spawn(|| {
+                crate::speech_ipc::synthesize_at(
+                    path,
+                    603,
+                    1,
+                    &"This is a private cancellation test. ".repeat(50),
+                )
+            });
+            thread::sleep(Duration::from_millis(100));
+            assert_eq!(
+                server.request(&Request::SpeechCancel {
+                    kind: crate::protocol::SpeechKind::Synthesis,
+                    id: 603,
+                }),
+                Response::SpeechCancelled {
+                    kind: crate::protocol::SpeechKind::Synthesis,
+                    id: 603,
+                }
+            );
+            assert!(
+                pending
+                    .join()
+                    .unwrap()
+                    .unwrap_err()
+                    .to_string()
+                    .contains("Speech request cancelled")
+            );
+        });
+        let retry = crate::speech_ipc::synthesize_at(
+            &server.socket.path,
+            604,
+            1,
+            "The next private phrase is still available.",
+        )
+        .unwrap();
+        assert!(crate::voice::validate_wav(&retry, crate::voice::MAX_TTS_BYTES).is_ok());
     }
 
     #[test]

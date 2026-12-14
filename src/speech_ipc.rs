@@ -21,6 +21,8 @@ const CANCEL_HISTORY: usize = 128;
 pub(crate) struct SpeechShared {
     state: Mutex<SpeechState>,
     pub(crate) synthesis: Mutex<()>,
+    moonshine: Mutex<Option<crate::moonshine::Moonshine>>,
+    pocket: Mutex<Option<crate::pocket::PocketWorker>>,
 }
 
 #[derive(Default)]
@@ -52,6 +54,64 @@ impl Drop for SpeechRequest<'_> {
 }
 
 impl SpeechShared {
+    pub(crate) fn moonshine_ready(&self) -> io::Result<()> {
+        let mut loaded = self
+            .moonshine
+            .lock()
+            .map_err(|_| io::Error::other("Moonshine worker poisoned"))?;
+        if loaded.is_none() {
+            *loaded = Some(crate::moonshine::Moonshine::load(
+                &crate::moonshine::Moonshine::package_root()?,
+            )?);
+        }
+        Ok(())
+    }
+
+    fn transcribe_managed(&self, wav: &[u8]) -> io::Result<String> {
+        self.moonshine_ready()?;
+        let mut loaded = self
+            .moonshine
+            .lock()
+            .map_err(|_| io::Error::other("Moonshine worker poisoned"))?;
+        loaded.as_mut().unwrap().transcribe(wav)
+    }
+
+    pub(crate) fn pocket_ready(&self) -> io::Result<()> {
+        let mut loaded = self
+            .pocket
+            .lock()
+            .map_err(|_| io::Error::other("Pocket worker poisoned"))?;
+        if loaded.is_none() {
+            *loaded = Some(crate::pocket::PocketWorker::start(
+                &crate::pocket::PocketWorker::package_root()?,
+            )?);
+        }
+        Ok(())
+    }
+
+    fn synthesize_managed(
+        &self,
+        turn_id: u64,
+        phrase_id: u32,
+        text: &str,
+        voice: &str,
+        cancelled: &AtomicBool,
+    ) -> io::Result<Vec<u8>> {
+        self.pocket_ready()?;
+        let mut loaded = self
+            .pocket
+            .lock()
+            .map_err(|_| io::Error::other("Pocket worker poisoned"))?;
+        let result = loaded
+            .as_mut()
+            .unwrap()
+            .synthesize(turn_id, phrase_id, text, voice, cancelled);
+        if result.is_err() {
+            *loaded = None;
+        }
+        result
+    }
+
     pub(crate) fn cancel(&self, kind: SpeechKind, id: u64) {
         let mut state = self.state.lock().unwrap();
         let key = (kind, id);
@@ -119,7 +179,16 @@ pub(crate) fn serve_transcribe(
     if request.cancelled() {
         return write_frame(stream, &stopped(kind, utterance_id));
     }
-    let response = match config.transcribe(&wav) {
+    let response = match if !config.enabled() {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Voice is disabled",
+        ))
+    } else if config.managed_stt() {
+        shared.transcribe_managed(&wav)
+    } else {
+        config.transcribe(&wav)
+    } {
         Ok(text) if !request.cancelled() => Response::SpeechTranscript { utterance_id, text },
         Ok(_) => stopped(kind, utterance_id),
         Err(error) => speech_error(kind, utterance_id, error),
@@ -150,10 +219,15 @@ pub(crate) fn serve_synthesize(
     if request.cancelled() {
         return write_frame(stream, &stopped(kind, turn_id));
     }
-    let result = config.synthesize(text);
+    let result = if config.managed_tts() {
+        shared.synthesize_managed(turn_id, phrase_id, text, config.tts_voice(), &request.flag)
+    } else {
+        config.synthesize(text)
+    };
     let wav = match result {
         Ok(wav) if !request.cancelled() => wav,
         Ok(_) => return write_frame(stream, &stopped(kind, turn_id)),
+        Err(_) if request.cancelled() => return write_frame(stream, &stopped(kind, turn_id)),
         Err(error) => return write_frame(stream, &speech_error(kind, turn_id, error)),
     };
     if wav.len() > MAX_TTS_BYTES {
@@ -244,7 +318,7 @@ fn connect_at(path: &Path) -> io::Result<UnixStream> {
             "Speech daemon UID differs",
         ));
     }
-    // At most eight daemon workers can queue behind the shared Voice Lab WAV slot.
+    // At most eight daemon workers can queue behind serialized synthesis.
     stream.set_read_timeout(Some(Duration::from_secs(540)))?;
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
     Ok(stream)
@@ -305,6 +379,8 @@ pub(crate) fn transcribe_at(path: &Path, utterance_id: u64, wav: &[u8]) -> io::R
         },
     )?;
     stream.write_all(wav)?;
+    // A stuck native call must not hold a captured utterance indefinitely in the client.
+    stream.set_read_timeout(Some(Duration::from_secs(35)))?;
     match read_frame(&stream)? {
         Response::SpeechTranscript {
             utterance_id: returned,

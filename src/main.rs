@@ -7,6 +7,8 @@ mod inference;
 mod ipc;
 mod logging;
 mod memory;
+mod moonshine;
+mod pocket;
 mod protocol;
 mod speech_ipc;
 mod tools;
