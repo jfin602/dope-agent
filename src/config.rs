@@ -239,6 +239,7 @@ pub(crate) struct SettingsDraft {
     pub headroom_tokens: String,
     pub memory_enabled: bool,
     pub voice_enabled: bool,
+    pub speech_source: String,
     pub audio_input: String,
     pub audio_output: String,
     pub stt_endpoint: String,
@@ -264,6 +265,15 @@ impl SettingsDraft {
                 headroom_tokens: value("DOPE_HEADROOM_TOKENS", "512"),
                 memory_enabled: value("DOPE_MEMORY_ENABLED", "false") == "true",
                 voice_enabled: value("DOPE_VOICE_ENABLED", "false") == "true",
+                speech_source: match (
+                    value("DOPE_STT_PROVIDER", "voice-lab").as_str(),
+                    value("DOPE_TTS_PROVIDER", "voice-lab").as_str(),
+                ) {
+                    ("moonshine-native", "pocket-native") => "Bundled Balanced",
+                    ("voice-lab", "voice-lab") => "External Voice Lab",
+                    _ => "Mixed (preserve)",
+                }
+                .to_owned(),
                 audio_input: value("DOPE_AUDIO_INPUT", "default"),
                 audio_output: value("DOPE_AUDIO_OUTPUT", "default"),
                 stt_endpoint: value("DOPE_STT_ENDPOINT", "http://127.0.0.1:8765/api/transcribe"),
@@ -276,6 +286,20 @@ impl SettingsDraft {
     }
 
     pub(crate) fn save(&self, paths: &AgentPaths, original: &str) -> io::Result<String> {
+        let (stt_provider, tts_provider) = match self.speech_source.as_str() {
+            "Bundled Balanced" => ("moonshine-native", "pocket-native"),
+            "External Voice Lab" => ("voice-lab", "voice-lab"),
+            "Mixed (preserve)" => (
+                setting_value(original, "DOPE_STT_PROVIDER").unwrap_or("voice-lab"),
+                setting_value(original, "DOPE_TTS_PROVIDER").unwrap_or("voice-lab"),
+            ),
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Choose a speech source",
+                ));
+            }
+        };
         let settings = [
             ("DOPE_AGENT_MODEL", self.model.clone()),
             ("DOPE_AGENT_ENDPOINT", self.endpoint.clone()),
@@ -286,21 +310,11 @@ impl SettingsDraft {
             ("DOPE_MEMORY_ENABLED", self.memory_enabled.to_string()),
             ("DOPE_VOICE_ENABLED", self.voice_enabled.to_string()),
             ("DOPE_VOICE_MODE", "push-to-talk".into()),
-            (
-                "DOPE_STT_PROVIDER",
-                setting_value(original, "DOPE_STT_PROVIDER")
-                    .unwrap_or("voice-lab")
-                    .into(),
-            ),
+            ("DOPE_STT_PROVIDER", stt_provider.into()),
             ("DOPE_STT_MODEL", "Moonshine English Small Streaming".into()),
             ("DOPE_STT_DEVICE", "cpu".into()),
             ("DOPE_STT_ENDPOINT", self.stt_endpoint.clone()),
-            (
-                "DOPE_TTS_PROVIDER",
-                setting_value(original, "DOPE_TTS_PROVIDER")
-                    .unwrap_or("voice-lab")
-                    .into(),
-            ),
+            ("DOPE_TTS_PROVIDER", tts_provider.into()),
             ("DOPE_TTS_MODEL", "english_18m_2026-10".into()),
             ("DOPE_TTS_DEVICE", "cpu".into()),
             ("DOPE_TTS_ENDPOINT", self.tts_endpoint.clone()),
@@ -665,6 +679,29 @@ mod tests {
         let (draft, baseline) = SettingsDraft::load(&paths).unwrap();
         draft.save(&paths, &baseline).unwrap();
         assert!(AgentConfig::load(&paths).unwrap().voice.managed_tts());
+    }
+
+    #[test]
+    fn settings_source_switch_preserves_explicit_external_endpoints_and_disabled_voice() {
+        let (_dir, paths) = isolated_paths();
+        fs::create_dir(&paths.root).unwrap();
+        fs::set_permissions(&paths.root, fs::Permissions::from_mode(0o700)).unwrap();
+        let original = "DOPE_VOICE_ENABLED=false\nDOPE_STT_PROVIDER=voice-lab\nDOPE_TTS_PROVIDER=voice-lab\nDOPE_STT_ENDPOINT=http://127.0.0.1:7777/api/transcribe\nDOPE_TTS_ENDPOINT=http://127.0.0.1:7777/api/tts\nDOPE_AUDIO_INPUT=chosen.mic\nDOPE_AUDIO_OUTPUT=chosen.speaker\n";
+        fs::write(&paths.config, original).unwrap();
+        let (mut draft, baseline) = SettingsDraft::load(&paths).unwrap();
+        assert_eq!(draft.speech_source, "External Voice Lab");
+        assert!(!draft.voice_enabled);
+        draft.speech_source = "Bundled Balanced".into();
+        let bundled = draft.save(&paths, &baseline).unwrap();
+        assert!(bundled.contains("DOPE_STT_PROVIDER=moonshine-native"));
+        assert!(bundled.contains("DOPE_VOICE_ENABLED=false"));
+        assert!(bundled.contains("DOPE_STT_ENDPOINT=http://127.0.0.1:7777/api/transcribe"));
+        assert!(bundled.contains("DOPE_AUDIO_INPUT=chosen.mic"));
+        let (mut draft, baseline) = SettingsDraft::load(&paths).unwrap();
+        draft.speech_source = "External Voice Lab".into();
+        let external = draft.save(&paths, &baseline).unwrap();
+        assert!(external.contains("DOPE_STT_PROVIDER=voice-lab"));
+        assert!(external.contains("DOPE_TTS_ENDPOINT=http://127.0.0.1:7777/api/tts"));
     }
 
     #[test]

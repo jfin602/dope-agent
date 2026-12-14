@@ -2,14 +2,52 @@ use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 use std::cell::RefCell;
 use std::ffi::{CStr, OsStr};
 use std::io;
+use std::net::{TcpStream, ToSocketAddrs};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::rc::Rc;
+use std::time::Duration;
 
 use super::{AssistantWindow, hotkey};
 use crate::config::{AgentConfig, AgentPaths, SettingsDraft};
+use crate::protocol::{Request, Response, SpeechRuntimeStatus};
 use crate::voice::VoiceConfig;
+
+fn refresh_observed_status(window: slint::Weak<AssistantWindow>, endpoint: String) {
+    let _ = std::thread::Builder::new()
+        .name("desktop-settings-status".into())
+        .spawn(move || {
+            let speech = crate::ipc::request_with_approval(&Request::SpeechStatus, &mut |_, _| Ok(false));
+            let reasoning = reqwest::Url::parse(&endpoint)
+                .ok()
+                .and_then(|url| {
+                    let addresses = (url.host_str()?.to_owned(), url.port_or_known_default()?)
+                        .to_socket_addrs()
+                        .ok()?;
+                    Some(addresses.into_iter().any(|address| {
+                        TcpStream::connect_timeout(&address, Duration::from_millis(500)).is_ok()
+                    }))
+                })
+                .unwrap_or(false);
+            let _ = window.upgrade_in_event_loop(move |ui| {
+                if !ui.get_settings_open() { return; }
+                let state = |status: SpeechRuntimeStatus| format!("{:?}{}", status.state,
+                    status.reason.map_or(String::new(), |reason| format!(": {reason}")));
+                ui.set_settings_speech_status(match speech {
+                    Ok(Response::SpeechStatus { stt, tts, description, .. }) =>
+                        format!("{description}\nSTT: {}; TTS: {}", state(stt), state(tts)),
+                    Ok(Response::Error { message }) => format!("Speech status unavailable: {message}"),
+                    _ => "Speech status unavailable: agent not responding".to_owned(),
+                }.into());
+                ui.set_settings_reasoning_status(if reasoning {
+                    "Reasoning server reachable; model readiness is unverified."
+                } else {
+                    "Reasoning server unavailable; text and speech answers need a separately loaded model."
+                }.into());
+            });
+        });
+}
 
 #[derive(Clone)]
 struct DeviceChoices(Vec<(String, String)>); // (display label, exact PulseAudio name)
@@ -113,7 +151,8 @@ fn is_installed_profile(
     uid: u32,
 ) -> bool {
     home == account_home
-        && executable == account_home.join(".local/bin/dope-agent")
+        && std::fs::canonicalize(account_home.join(".local/bin/dope-agent"))
+            .is_ok_and(|installed| installed == executable)
         && runtime == Path::new(&format!("/run/user/{uid}"))
 }
 
@@ -235,6 +274,13 @@ pub(super) fn install(
             }
         }
         ui.set_settings_status("Saved and applied. Agent restarted.".into());
+        refresh_observed_status(
+            ui.as_weak(),
+            AgentPaths::new()
+                .ok()
+                .and_then(|paths| AgentConfig::load(&paths).ok())
+                .map_or(String::new(), |config| config.endpoint),
+        );
     });
 
     let baseline = Rc::new(RefCell::new(None::<String>));
@@ -272,6 +318,7 @@ pub(super) fn install(
         ui.set_settings_headroom_tokens(draft.headroom_tokens.into());
         ui.set_settings_memory_enabled(draft.memory_enabled);
         ui.set_settings_voice_enabled(draft.voice_enabled);
+        ui.set_settings_speech_source(draft.speech_source.into());
         ui.set_settings_stt_endpoint(draft.stt_endpoint.into());
         ui.set_settings_tts_endpoint(draft.tts_endpoint.into());
         ui.set_settings_tts_voice(draft.tts_voice.into());
@@ -318,6 +365,7 @@ pub(super) fn install(
             }
             .into(),
         );
+        refresh_observed_status(ui.as_weak(), ui.get_settings_endpoint().to_string());
     });
 
     let save_window = window.as_weak();
@@ -351,6 +399,7 @@ pub(super) fn install(
             headroom_tokens: ui.get_settings_headroom_tokens().to_string(),
             memory_enabled: ui.get_settings_memory_enabled(),
             voice_enabled: ui.get_settings_voice_enabled(),
+            speech_source: ui.get_settings_speech_source().to_string(),
             audio_input: ui.get_settings_audio_input().to_string(),
             audio_output: ui.get_settings_audio_output().to_string(),
             stt_endpoint: ui.get_settings_stt_endpoint().to_string(),
@@ -413,19 +462,24 @@ mod tests {
 
     #[test]
     fn only_installed_binary_with_account_home_and_runtime_may_restart() {
-        let home = Path::new("/home/example");
-        let installed = home.join(".local/bin/dope-agent");
+        let directory = tempfile::tempdir().unwrap();
+        let home = directory.path();
+        let version = home.join(".local/share/dope-agent/versions/test/bin/dope-agent");
+        std::fs::create_dir_all(version.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(home.join(".local/bin")).unwrap();
+        std::fs::write(&version, b"test").unwrap();
+        std::os::unix::fs::symlink(&version, home.join(".local/bin/dope-agent")).unwrap();
         let runtime = Path::new("/run/user/1000");
-        assert!(is_installed_profile(&installed, home, home, runtime, 1000));
+        assert!(is_installed_profile(&version, home, home, runtime, 1000));
         assert!(!is_installed_profile(
-            &installed,
+            &version,
             Path::new("/tmp/test-home"),
             home,
             runtime,
             1000,
         ));
         assert!(!is_installed_profile(
-            &installed,
+            &version,
             home,
             home,
             Path::new("/tmp/test-runtime"),

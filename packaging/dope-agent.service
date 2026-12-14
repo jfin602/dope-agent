@@ -1,0 +1,11 @@
+[Unit]
+Description=Dope Agent user daemon
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/dope-agent run
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target

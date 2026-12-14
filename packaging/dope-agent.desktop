@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Dope Agent
+Comment=Local voice and text assistant
+Exec=dope-agent desktop
+Terminal=false
+Categories=Utility;
+StartupNotify=true

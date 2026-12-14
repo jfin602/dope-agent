@@ -1,4 +1,4 @@
-.PHONY: verify build install deploy run start stop status logs
+.PHONY: verify build dev-install install deploy run start stop status logs
 
 verify:
 	cargo fmt --all
@@ -9,10 +9,14 @@ verify:
 build:
 	cargo build
 
-install:
+dev-install:
 	cargo install --locked --path . --root "$(HOME)/.local" --force
 
-deploy: install
+install:
+	@echo "Use the offline archive's install.sh for product installation; make dev-install installs only a development binary." >&2
+	@exit 1
+
+deploy: dev-install
 	systemctl --user restart dope-agent
 
 run:
