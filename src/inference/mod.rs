@@ -112,7 +112,13 @@ fn ask_selected_inner(
     let lease = turn_id.map(TurnLease::start).transpose()?;
     let cancelled = lease.as_ref().map(|lease| lease.cancelled.as_ref());
     ensure_active(cancelled)?;
-    let mut grant = read_path.map(ReadGrant::from_user_selection).transpose()?;
+    let local_capabilities =
+        capability_question(prompt) || (read_path.is_none() && file_open_request(prompt));
+    let mut grant = if local_capabilities {
+        None
+    } else {
+        read_path.map(ReadGrant::from_user_selection).transpose()?
+    };
     let mut selected_prompt = prompt.to_owned();
     if let Some(path) = read_path {
         selected_prompt.push_str(&format!(
@@ -131,7 +137,8 @@ fn ask_selected_inner(
         ));
     }
     let (inspect_enabled, open_enabled) = tool_relevance(prompt);
-    let tool_turn = grant.is_some() || write_path.is_some() || inspect_enabled || open_enabled;
+    let tool_turn = !local_capabilities
+        && (grant.is_some() || write_path.is_some() || inspect_enabled || open_enabled);
     let messages = {
         let history = config
             .conversation
@@ -143,19 +150,26 @@ fn ask_selected_inner(
             history.build_prompt(&selected_prompt, &config.budget)?
         }
     };
-    let (answer, persistable) = run_agent_with_status(
-        config,
-        prompt,
-        &messages,
-        &mut grant,
-        write_path,
-        AgentRun {
-            other_tools: true,
-            on_answer: turn_id.map(|_| on_answer as &mut AnswerSink<'_>),
-            cancelled,
-        },
-        confirm,
-    )?;
+    let (answer, persistable) = if local_capabilities {
+        (
+            request::capability_answer(read_path.is_some(), write_path.is_some()),
+            true,
+        )
+    } else {
+        run_agent_with_status(
+            config,
+            prompt,
+            &messages,
+            &mut grant,
+            write_path,
+            AgentRun {
+                other_tools: true,
+                on_answer: turn_id.map(|_| on_answer as &mut AnswerSink<'_>),
+                cancelled,
+            },
+            confirm,
+        )?
+    };
     // Hold cancellation out of the short commit section so a completed pair is never half-cancelled.
     let _commit_guard = if turn_id.is_some() {
         Some(
@@ -204,6 +218,9 @@ fn ask_selected_inner(
 }
 
 fn tool_relevance(prompt: &str) -> (bool, bool) {
+    if capability_question(prompt) {
+        return (false, false);
+    }
     let lower = prompt.to_ascii_lowercase();
     let relevant = |words: &[&str]| words.iter().any(|word| lower.contains(word));
     (
@@ -221,8 +238,47 @@ fn tool_relevance(prompt: &str) -> (bool, bool) {
             "linux",
             "os details",
         ]),
-        relevant(&["open", "launch", "visit", "browse", "website"]),
+        !file_open_request(prompt) && relevant(&["open", "launch", "visit", "browse", "website"]),
     )
+}
+
+fn capability_question(prompt: &str) -> bool {
+    let lower = prompt.to_ascii_lowercase();
+    let clauses: Vec<_> = lower
+        .split(['?', '.', '!'])
+        .map(str::trim)
+        .filter(|clause| !clause.is_empty())
+        .collect();
+    !clauses.is_empty()
+        && clauses.iter().all(|clause| {
+            matches!(
+                *clause,
+                "can you open files"
+                    | "can you read files"
+                    | "can you access files"
+                    | "what tools are available to you"
+                    | "what tools do you have"
+                    | "what tools can you use"
+                    | "what are your capabilities"
+                    | "what can you do"
+            )
+        })
+}
+
+fn file_open_request(prompt: &str) -> bool {
+    let words: Vec<_> = prompt
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .map(str::to_ascii_lowercase)
+        .collect();
+    words.windows(2).any(|pair| {
+        matches!(pair[0].as_str(), "open" | "browse")
+            && matches!(pair[1].as_str(), "file" | "files")
+    }) || words.windows(3).any(|triple| {
+        triple[0] == "open"
+            && matches!(triple[1].as_str(), "this" | "the" | "my" | "a")
+            && matches!(triple[2].as_str(), "file" | "files")
+    })
 }
 
 const MAX_TOOL_ROUNDS: usize = 4;
@@ -754,6 +810,143 @@ mod tests {
             crate::memory::MemoryStore::open_at(path).unwrap(),
         )));
         config
+    }
+
+    #[test]
+    fn f1_capability_answers_are_local_and_state_permission_limits() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let config = test_config(&listener);
+        for prompt in [
+            "Can you open files? What tools are available to you?",
+            "open files",
+            "Can you read files?",
+        ] {
+            let answer = ask(&config, prompt).unwrap();
+            assert!(answer.contains("No read file is selected"));
+            assert!(answer.contains("first 4096 bytes"));
+            assert!(answer.contains("2048 bytes"));
+            assert!(answer.contains("require your approval of the exact action"));
+            assert!(answer.contains("no action tools are enabled or executed"));
+            assert!(answer.contains("read:") && answer.contains("inspect:"));
+            assert!(answer.contains("open:") && answer.contains("write:"));
+            assert!(!tool_relevance(prompt).1);
+        }
+        let mut chunks = Vec::new();
+        let streamed = ask_selected_stream(
+            &config,
+            91_001,
+            "Can you open files? What tools are available to you?",
+            None,
+            None,
+            &mut |_| panic!("Capability reply must not request approval"),
+            &mut |chunk| {
+                chunks.push(chunk.to_owned());
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(streamed.contains("No read file is selected"));
+        assert!(chunks.is_empty());
+        assert_eq!(turn_status(91_001), TurnState::Settled);
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+    }
+
+    #[test]
+    fn f1_capability_selection_does_not_read_or_write() {
+        let dir = private_tempdir();
+        let selected = dir.path().join("nonexistent.txt");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let config = test_config(&listener);
+        let answer = ask_selected(
+            &config,
+            "What tools do you have?",
+            Some(&selected),
+            Some(&selected),
+            &mut |_| panic!("No action requested"),
+        )
+        .unwrap();
+        assert!(answer.contains("A read file is selected, but I have not read it"));
+        assert!(answer.contains("does not authorize writing without approval"));
+        assert!(!selected.exists());
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+    }
+
+    #[test]
+    fn f1_selected_file_still_requires_read_without_open() {
+        let dir = private_tempdir();
+        let path = dir.path().join("selected.txt");
+        fs::write(&path, "F1 selected content").unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let config = test_config(&listener);
+        let server = thread::spawn(move || {
+            let (mut wire, _) = listener.accept().unwrap();
+            let body = mock_request(&mut wire);
+            assert_eq!(body["tools"].as_array().unwrap().len(), 1);
+            assert_eq!(body["tools"][0]["function"]["name"], "read");
+            assert_eq!(body["tool_choice"], "required");
+            mock_response(
+                &mut wire,
+                "200 OK",
+                &tool_call("read", r#"{"path":"selected.txt"}"#).to_string(),
+            );
+            let (mut wire, _) = listener.accept().unwrap();
+            let body = mock_request(&mut wire);
+            assert!(body.get("tools").is_none());
+            assert!(body["messages"].to_string().contains("F1 selected content"));
+            mock_response(
+                &mut wire,
+                "200 OK",
+                &text_reply("F1 selected content").to_string(),
+            );
+        });
+        assert_eq!(
+            ask_with_file(&config, "Open this file", &path).unwrap(),
+            "F1 selected content"
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn f1_launch_and_inspect_requests_keep_their_tools() {
+        for (prompt, name) in [
+            ("Open https://example.com", "open"),
+            ("Can you open this website?", "open"),
+            ("Launch the calculator app", "open"),
+            ("Inspect system memory", "inspect"),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let config = test_config(&listener);
+            let server = thread::spawn(move || {
+                let (mut wire, _) = listener.accept().unwrap();
+                let body = mock_request(&mut wire);
+                assert_eq!(body["tools"].as_array().unwrap().len(), 1);
+                assert_eq!(body["tools"][0]["function"]["name"], name);
+                // A hostile provider cannot turn any of these into an unselected file read.
+                mock_response(
+                    &mut wire,
+                    "200 OK",
+                    &tool_call("read", r#"{"path":"private.txt"}"#).to_string(),
+                );
+            });
+            assert!(
+                ask(&config, prompt)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("Tool is not enabled")
+            );
+            server.join().unwrap();
+        }
+        assert!(!capability_question(
+            "What tools do you have? Open https://example.com"
+        ));
     }
 
     fn private_tempdir() -> tempfile::TempDir {

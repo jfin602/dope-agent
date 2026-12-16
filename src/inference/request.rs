@@ -91,6 +91,43 @@ pub(super) fn assistant_tool_calls(calls: &[ToolCall]) -> Value {
     })
 }
 
+pub(super) fn capability_answer(read_selected: bool, write_selected: bool) -> String {
+    let definitions = build_with_tools(
+        "",
+        &[],
+        0,
+        &["read", "inspect", "open", "write"],
+        false,
+        &[],
+    );
+    let mut answer = String::from("Available capabilities: ");
+    for tool in definitions["tools"]
+        .as_array()
+        .expect("Known tool definitions")
+    {
+        let function = &tool["function"];
+        answer.push_str(function["name"].as_str().expect("Tool name"));
+        answer.push_str(": ");
+        answer.push_str(function["description"].as_str().expect("Tool description"));
+        answer.push_str(". ");
+    }
+    answer.push_str("Read is limited to the first 4096 bytes of one selected UTF-8 regular file. Inspect covers OS, memory, CPU load, root disk, uptime and process count. Write is limited to 2048 bytes in a selected .txt or .md destination. Opening an app or URL and writing always require your approval of the exact action. I cannot browse arbitrary files. ");
+    answer.push_str(if read_selected {
+        "A read file is selected, but I have not read it for this capability question. "
+    } else {
+        "No read file is selected. Select a file explicitly before asking me to read it. "
+    });
+    answer.push_str(if write_selected {
+        "A write destination is selected; it does not authorize writing without approval. "
+    } else {
+        "No write destination is selected. "
+    });
+    answer.push_str(
+        "For this reply, no action tools are enabled or executed and no model request is made.",
+    );
+    answer
+}
+
 pub(super) fn tool_result(call_id: &str, content: &str) -> Value {
     json!({
         "role": "tool",
