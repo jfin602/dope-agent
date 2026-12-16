@@ -420,7 +420,7 @@ fn run_agent_with_status(
                 enabled.push("write");
             }
             let mut body = request::build_with_tools(
-                model,
+                &config.model,
                 messages,
                 config.budget.reserved_output,
                 &enabled,
@@ -437,9 +437,6 @@ fn run_agent_with_status(
                     "Agent tool context exceeds input budget",
                 )
                 .into());
-            }
-            if let Some(image) = image {
-                request::attach_image(&mut body, messages.len() - 1, image);
             }
             let reply = loop {
                 ensure_active(options.cancelled)?;
@@ -1086,7 +1083,8 @@ mod tests {
             let dir = private_tempdir();
             let path = dir.path().join("memory.db");
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-            let config = enabled_config(&listener, &path);
+            let mut config = enabled_config(&listener, &path);
+            config.budget.reserved_output = recovery::RETRY_OUTPUT;
             let server = thread::spawn(move || {
                 let (mut wire, _) = listener.accept().unwrap();
                 let request = mock_request(&mut wire);

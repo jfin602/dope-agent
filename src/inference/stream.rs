@@ -188,14 +188,8 @@ pub(super) fn decode<R: BufRead>(
     if finish.as_deref() == Some("length") {
         return Err(super::provider::output_limit());
     }
-    match finish.as_deref() {
-        Some("stop" | "tool_calls") => {}
-        Some("length") => {
-            return Err(invalid(
-                "Model reached its output token limit before finishing",
-            ));
-        }
-        _ => return Err(invalid("Model stream did not finish successfully")),
+    if !matches!(finish.as_deref(), Some("stop" | "tool_calls")) {
+        return Err(invalid("Model stream did not finish successfully"));
     }
     if finish.as_deref() == Some("tool_calls") && calls.is_empty() {
         return Err(invalid("Model stream omitted tool calls"));
