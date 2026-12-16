@@ -252,7 +252,11 @@ fn should_apply_result(active_id: u64, result_id: u64, state: &str) -> bool {
     active_id == result_id && state == "processing"
 }
 
-fn spawn_ask(work: impl FnOnce() + Send + 'static) -> io::Result<std::thread::JoinHandle<()>> {
+fn spawn_ask(
+    acknowledge: impl FnOnce(),
+    work: impl FnOnce() + Send + 'static,
+) -> io::Result<std::thread::JoinHandle<()>> {
+    acknowledge();
     std::thread::Builder::new()
         .name("desktop-ask".into())
         .spawn(work)
@@ -260,21 +264,6 @@ fn spawn_ask(work: impl FnOnce() + Send + 'static) -> io::Result<std::thread::Jo
 
 fn should_apply_progress(active_id: u64, result_id: u64, state: &str, cancelled: bool) -> bool {
     !cancelled && should_apply_result(active_id, result_id, state)
-}
-
-fn should_acknowledge(
-    active_id: u64,
-    request_id: u64,
-    state: &str,
-    voice_state: &str,
-    visible: bool,
-) -> bool {
-    visible && voice_state != "settling" && should_apply_result(active_id, request_id, state)
-}
-
-enum SpeechWork {
-    Acknowledge,
-    Answer(String),
 }
 
 fn speak_queued(
@@ -291,15 +280,14 @@ fn speak_queued(
         .as_ref()
         .filter(|turn| turn.request_id == request_id)
         .map(|turn| turn.acknowledgement.clone());
-    drain_speech_queue(receiver, &speech_cancelled, |work, phrase_id| {
-        let phrase = match work {
-            SpeechWork::Acknowledge => {
-                return acknowledgement
-                    .as_ref()
-                    .map_or(Ok(()), |ack| ack.speak(config.output_device()));
-            }
-            SpeechWork::Answer(phrase) => phrase,
-        };
+    if let Some(acknowledgement) = acknowledgement {
+        acknowledgement.speak(config.output_device());
+    }
+    let mut first_error = None;
+    for (index, phrase) in receiver.into_iter().enumerate() {
+        if cancelled.load(Ordering::Acquire) || first_error.is_some() {
+            continue;
+        }
         let status_window = window.clone();
         let status_active = active.clone();
         let status_cancelled = speech_cancelled.clone();
@@ -382,7 +370,6 @@ fn drain_speech_queue(
 struct VoiceTurn {
     request_id: u64,
     cancelled: Arc<AtomicBool>,
-    speech_cancelled: Arc<AtomicBool>,
     acknowledgement: Arc<acknowledgement::Acknowledgement>,
 }
 
@@ -510,7 +497,6 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
         close_queued_voice.lock().unwrap().take();
         if let Some(turn) = close_active_voice.lock().unwrap().as_ref() {
             turn.cancelled.store(true, Ordering::Release);
-            turn.speech_cancelled.store(true, Ordering::Release);
             turn.acknowledgement.stop();
             let turn_id = turn.request_id;
             let _ = std::thread::Builder::new()
@@ -754,7 +740,6 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
         let active = cancel_active_voice.lock().unwrap();
         if let Some(turn) = active.as_ref() {
             turn.cancelled.store(true, Ordering::Release);
-            turn.speech_cancelled.store(true, Ordering::Release);
             turn.acknowledgement.stop();
             let speech_id = turn.request_id;
             let _ = std::thread::Builder::new()
@@ -973,7 +958,6 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         if let Some(previous) = submit_active_voice.lock().unwrap().take() {
             previous.cancelled.store(true, Ordering::Release);
-            previous.speech_cancelled.store(true, Ordering::Release);
             previous.acknowledgement.stop();
             let id = previous.request_id;
             let _ = std::thread::Builder::new()
@@ -988,19 +972,12 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
         let selected_model = ui.get_selected_model().to_string();
         ui.set_read_path("".into());
         ui.set_write_path("".into());
-        ui.set_image_path("".into());
-        ui.set_attachment_name("".into());
         let request_id = generation.fetch_add(2, Ordering::Relaxed).wrapping_add(2);
-        let acknowledgement = Arc::new(acknowledgement::Acknowledgement::new(request_id - 1));
-        if let Some(previous) = submit_ack.borrow_mut().replace(acknowledgement.clone()) {
-            previous.stop();
-        }
         if voice_id != 0 {
             *submit_active_voice.lock().unwrap() = Some(VoiceTurn {
                 request_id,
                 cancelled: Arc::new(AtomicBool::new(false)),
-                speech_cancelled: Arc::new(AtomicBool::new(false)),
-                acknowledgement: acknowledgement.clone(),
+                acknowledgement: Arc::new(acknowledgement::Acknowledgement::new(request_id - 1)),
             });
             ui.set_voice_state("thinking".into());
         } else {
@@ -1010,7 +987,6 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
         ui.set_voice_preview("".into());
         ui.set_user_message(prompt.clone().into());
         ui.set_reply("".into());
-        ui.set_request_progress("".into());
         ui.set_provisional_reply("".into());
         ui.set_status("".into());
         ui.set_memory_open(false);
@@ -1025,12 +1001,9 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
         let result_pending_voice = submit_pending_voice.clone();
         let result_voice_state = submit_voice_state.clone();
         let result_voice_config = submit_voice_config.borrow().clone();
-        let (speech_sender, speech_receiver) = mpsc::sync_channel::<SpeechWork>(2);
-        let speech_sender = Arc::new(speech_sender);
-        // A pending timer must not keep the answer worker waiting for channel closure.
-        let timer_sender = Arc::downgrade(&speech_sender);
-        let worker_ack = acknowledgement.clone();
-        let spawn = spawn_ask(move || {
+        let spawn = spawn_ask(
+            || ui.set_request_progress(acknowledgement::TEXT.into()),
+            move || {
                 let is_voice = voice_id != 0;
                 let read_path = (!read_path.trim().is_empty()).then_some(read_path);
                 let write_path = (!write_path.trim().is_empty()).then_some(write_path);
@@ -1099,10 +1072,13 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
                 } else {
                     (None, None)
                 };
-                let acknowledgement = worker_ack;
+                let acknowledgement = result_active_voice
+                    .lock().unwrap().as_ref()
+                    .filter(|turn| turn.request_id == request_id)
+                    .map(|turn| turn.acknowledgement.clone());
                 let approval_window = worker_window.clone();
                 let mut approve = |_: &str, summary: &str| {
-                    acknowledgement.stop();
+                    if let Some(ack) = &acknowledgement { ack.stop(); }
                     if cancelled.as_ref().is_some_and(|flag| flag.load(Ordering::Acquire)) {
                         return Ok(false);
                     }
@@ -1155,6 +1131,7 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
                         {
                             return Ok(());
                         }
+                        if let Some(ack) = &acknowledgement { ack.stop(); }
                         provisional.push_str(delta);
                         for phrase in phrases.push(delta) {
                             acknowledgement.stop();
@@ -1183,7 +1160,7 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
                 } else {
                     crate::ipc::request_with_approval(&request, &mut approve)
                 };
-                acknowledgement.stop();
+                if let Some(ack) = &acknowledgement { ack.stop(); }
                 let uncertain = is_voice && result.is_err() && !wait_for_turn_settlement(request_id);
                 let (state, text) = answer(result);
                 if is_voice
@@ -1492,7 +1469,6 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     if let Some(turn) = active_voice.lock().unwrap().as_ref() {
         turn.cancelled.store(true, Ordering::Release);
-        turn.speech_cancelled.store(true, Ordering::Release);
         turn.acknowledgement.stop();
     }
     event_loop_result?;
@@ -1515,122 +1491,31 @@ mod tests {
     }
 
     #[test]
-    fn delayed_ack_ask_starts_once_without_waiting_for_the_deadline() {
-        use std::sync::{
-            Arc,
-            atomic::{AtomicUsize, Ordering},
-        };
-        let calls = Arc::new(AtomicUsize::new(0));
-        let worker_calls = calls.clone();
-        spawn_ask(move || {
-            worker_calls.fetch_add(1, Ordering::SeqCst);
-        })
+    fn f2_acknowledgement_precedes_worker_output_and_stale_progress_is_rejected() {
+        use std::sync::{Arc, Mutex};
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let worker_events = events.clone();
+        spawn_ask(
+            || events.lock().unwrap().push("temporary acknowledgement"),
+            move || {
+                let mut events = worker_events.lock().unwrap();
+                assert_eq!(*events, ["temporary acknowledgement"]);
+                events.push("provider output");
+            },
+        )
         .unwrap()
         .join()
         .unwrap();
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
-    }
-
-    #[test]
-    fn delayed_ack_lifecycle_rejects_hidden_replaced_and_nonprocessing_callbacks() {
-        assert!(super::should_acknowledge(
-            2,
-            2,
-            "processing",
-            "thinking",
-            true
-        ));
-        for state in ["approval", "error", "settling", "success", "idle"] {
-            assert!(!super::should_acknowledge(2, 2, state, "thinking", true));
-        }
-        assert!(!super::should_acknowledge(
-            2,
-            2,
-            "processing",
-            "settling",
-            true
-        ));
-        assert!(!super::should_acknowledge(
-            2,
-            1,
-            "processing",
-            "thinking",
-            true
-        ));
-        assert!(!super::should_acknowledge(
-            2,
-            2,
-            "processing",
-            "thinking",
-            false
-        ));
-        assert!(!should_apply_progress(2, 2, "processing", true));
+        assert_eq!(
+            *events.lock().unwrap(),
+            ["temporary acknowledgement", "provider output"]
+        );
+        assert!(should_apply_progress(2, 2, "processing", false));
         assert!(!should_apply_progress(2, 1, "processing", false));
-    }
-
-    #[test]
-    fn delayed_ack_cue_failure_preserves_serial_answer_queue_and_phrase_ids() {
-        use super::{SpeechWork, drain_speech_queue};
-        use std::sync::{atomic::AtomicBool, mpsc};
-        let (sender, receiver) = mpsc::sync_channel(2);
-        sender.try_send(SpeechWork::Acknowledge).unwrap();
-        sender.try_send(SpeechWork::Answer("Four.".into())).unwrap();
-        drop(sender);
-        let mut events = Vec::new();
-        drain_speech_queue(receiver, &AtomicBool::new(false), |work, id| match work {
-            SpeechWork::Acknowledge => {
-                events.push("cue failed");
-                Err(io::Error::other("TTS unavailable"))
-            }
-            SpeechWork::Answer(text) => {
-                assert_eq!(id, 1);
-                assert_eq!(text, "Four.");
-                events.push("answer played");
-                Ok(())
-            }
-        })
-        .unwrap();
-        assert_eq!(events, ["cue failed", "answer played"]);
-    }
-
-    #[test]
-    fn muted_speech_queue_does_not_play_pending_phrases() {
-        use super::{SpeechWork, drain_speech_queue};
-        use std::sync::{atomic::AtomicBool, mpsc};
-        let (sender, receiver) = mpsc::channel();
-        sender
-            .send(SpeechWork::Answer("Text still exists.".into()))
-            .unwrap();
-        drop(sender);
-        let muted = AtomicBool::new(true);
-        let mut played = false;
-        drain_speech_queue(receiver, &muted, |_, _| {
-            played = true;
-            Ok(())
-        })
-        .unwrap();
-        assert!(!played);
-    }
-
-    #[test]
-    fn delayed_ack_timer_does_not_keep_answer_queue_open() {
-        use std::sync::{Arc, mpsc};
-        let (sender, receiver) = mpsc::sync_channel::<super::SpeechWork>(2);
-        let sender = Arc::new(sender);
-        let timer_sender = Arc::downgrade(&sender);
-        sender
-            .try_send(super::SpeechWork::Answer("Four.".into()))
-            .unwrap();
-        drop(sender);
-        assert!(matches!(
-            receiver.try_recv(),
-            Ok(super::SpeechWork::Answer(_))
-        ));
-        assert!(matches!(
-            receiver.try_recv(),
-            Err(mpsc::TryRecvError::Disconnected)
-        ));
-        assert!(timer_sender.upgrade().is_none());
+        assert!(!should_apply_progress(2, 2, "processing", true));
+        assert!(!should_apply_progress(2, 2, "approval", false));
+        assert!(!should_apply_progress(2, 2, "success", false));
+        assert!(!should_apply_progress(2, 2, "error", false));
     }
 
     #[test]

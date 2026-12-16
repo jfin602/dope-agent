@@ -477,8 +477,8 @@ export component AssistantWindow inherits Window {
         y: root.height - root.composer-height - 30px;
         width: root.attachment-name == "" ? root.width - 28px : root.width - 190px;
         height: 19px;
-        text: root.voice-state == "settling" ? root.voice-status : (root.inference-state == "approval" ? "Approve or deny this exact action (expires in 60s)" : (root.voice-state == "listening" ? "Listening... release to send" : (root.voice-state == "transcribing" ? "Transcribing..." : (root.voice-state == "synthesizing" || root.voice-state == "speaking" ? root.voice-status : (root.inference-state == "processing" ? "Processing…" : (root.voice-status != "" ? root.voice-status : root.status))))));
-        color: root.voice-state == "error" || root.inference-state == "error" ? #efa0a0 : #b4b4ae;
+        text: root.voice-state == "settling" ? root.voice-status : (root.inference-state == "approval" ? "Approve or deny this exact action (expires in 60s)" : (root.voice-state == "listening" ? "Listening... release to send" : (root.voice-state == "transcribing" ? "Transcribing..." : (root.voice-state == "synthesizing" || root.voice-state == "speaking" ? root.voice-status : (root.inference-state == "processing" ? "Waiting for the agent response..." : (root.voice-status != "" ? root.voice-status : root.status))))));
+        color: root.voice-state == "error" || root.inference-state == "error" ? #f1a5a5 : #929eaf;
         font-size: 11px;
         vertical-alignment: center;
         overflow: elide;

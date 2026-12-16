@@ -1086,8 +1086,7 @@ mod tests {
             let dir = private_tempdir();
             let path = dir.path().join("memory.db");
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-            let mut config = enabled_config(&listener, &path);
-            config.budget.reserved_output = recovery::RETRY_OUTPUT;
+            let config = enabled_config(&listener, &path);
             let server = thread::spawn(move || {
                 let (mut wire, _) = listener.accept().unwrap();
                 let request = mock_request(&mut wire);
