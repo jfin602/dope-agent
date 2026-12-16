@@ -46,8 +46,8 @@ The pre-existing prompt files and C7 receipt remain owner-owned and are excluded
 | --- | --- | --- |
 | F1 | PASS; working source and isolated commit-candidate checks | `a215e590a96a9917b3b78524ceea1a417fe8ab61` |
 | F2 | PASS after authorized repair; source/mock and isolated commit candidate | `b69d4f5ec1e7836eb0c86c82b63a9117c48a5d80` |
-| F3 | PASS after authorized repair; source/mock, isolated candidate and direct provider measurement | Pending commit |
-| F4 | Pending F3 boundary commit | None |
+| F3 | PASS after authorized repair; source/mock, isolated candidate and direct provider measurement | `49810540ba984ce6da4d8fd5aa06f8881069bf9f` |
+| F4 | PASS: source/mock, isolated IPC and live reasoning-enabled answers | Pending commit |
 
 ## Commit separation
 
@@ -101,3 +101,12 @@ Original question remains F1 source-qualified trusted local completion with no m
 ## F3 repair passed — 2026-12-16
 
 On explicit repair/continue authorization, corrected the missing provider-test timeout argument and static error-object bound. Prior failures are retained. Six focused F3 tests passed; full working verification passed 163/0/5 ignored and isolated task-only candidate passed 152/0/5 ignored, including formatting, all-target compile and strict Clippy. No extra live model calls occurred. Candidate includes five inference files plus two documentation updates; owner state remains exact in 20 unchanged and seven shared original paths. F3 receipt now records PASS. The local commit SHA will be recorded after creation, before F4 starts.
+
+
+## F4 integration passed — 2026-12-16
+
+F3 boundary committed as `49810540ba984ce6da4d8fd5aa06f8881069bf9f`. F4 repeated source checks (163 passed, 0 failed, 5 ignored), focused IPC (18 passed, 0 failed, 1 ignored), and built the task-only F3 source for isolated integration. All 42 tracked build inputs matched the committed blobs. Scripted integration: 14 IPC exchanges plus CLI, 13 fixture provider calls, exact approval/cancellation/terminal events, 8 completed saved pairs and no incomplete or acknowledgement rows. A temporary-profile setup rejection preceded these checks; the harness permissions were repaired in a fresh profile, with zero prior IPC/provider requests and no weakened product validation.
+
+The authorized loaded model completed both live reasoning-enabled streamed questions: simple arithmetic in 4.915 s and train average speed in 34.746 s, each one provider request, `stop`, no retry. The latter correctly answered 40 km/h with the total-time calculation. SSE usage was not supplied; reasoning-channel presence was measured without retaining raw reasoning. Automatic live retry was not observed; exact retry success/failure and non-duplication were verified with scripted IPC. The original question completed locally through text, stream and CLI with no provider/action call. Native GUI, audible TTS, physical audio and installed acceptance remain NOT RUN.
+
+Final task changes across F1–F4: `src/inference/mod.rs`, `request.rs`, `provider.rs`, `stream.rs`, new `recovery.rs` and `recovery_tests.rs`; `src/desktop/mod.rs`, new `src/desktop/acknowledgement.rs`; `ui/assistant.slint`; task-owned additions to `docs/CONFIG.md` and `docs/VOICE.md`; four qualification receipts and this progress record. F4 itself changes only its receipt and orchestration bookkeeping. Original owner state remains intact in 20 byte-identical and seven shared paths. Temporary daemons/proxy exited and owned sockets were removed. No push, installed changes, hardware activation, model download, course advancement or other stack. Evidence: `/tmp/dope-f5-bjbl61e9/F4/`.
