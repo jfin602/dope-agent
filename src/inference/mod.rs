@@ -164,13 +164,8 @@ fn ask_selected_inner(
     let lease = turn_id.map(TurnLease::start).transpose()?;
     let cancelled = lease.as_ref().map(|lease| lease.cancelled.as_ref());
     ensure_active(cancelled)?;
-    let model = model.unwrap_or(&config.model);
-    if model.is_empty() || model.len() > 128 || model.chars().any(char::is_control) {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "Invalid model ID").into());
-    }
-    let image = image_path.map(image::data_url).transpose()?;
-    let local_capabilities = image.is_none()
-        && (capability_question(prompt) || (read_path.is_none() && file_open_request(prompt)));
+    let local_capabilities =
+        capability_question(prompt) || (read_path.is_none() && file_open_request(prompt));
     let mut grant = if local_capabilities {
         None
     } else {
@@ -203,11 +198,7 @@ fn ask_selected_inner(
     }
     let (inspect_enabled, open_enabled) = tool_relevance(prompt);
     let tool_turn = !local_capabilities
-        && (grant.is_some()
-            || write_path.is_some()
-            || inspect_enabled
-            || open_enabled
-            || image.is_some());
+        && (grant.is_some() || write_path.is_some() || inspect_enabled || open_enabled);
     let messages = {
         let history = config
             .conversation
@@ -229,14 +220,10 @@ fn ask_selected_inner(
     } else {
         run_agent_with_status(
             config,
-            AgentRequest {
-                model,
-                prompt,
-                messages: &messages,
-                image: image.as_deref(),
-                write_path,
-            },
+            prompt,
+            &messages,
             &mut grant,
+            write_path,
             AgentRun {
                 other_tools: true,
                 on_answer: turn_id.map(|_| on_answer as &mut AnswerSink<'_>),
