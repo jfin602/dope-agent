@@ -105,6 +105,9 @@ pub(super) fn decode<R: BufRead>(
             if choices.len() != 1 || choices[0]["index"] != 0 {
                 return Err(invalid("Model SSE choice index is invalid"));
             }
+            if finish.is_some() {
+                return Err(invalid("Model stream sent a choice after its terminal"));
+            }
             let choice = &choices[0];
             if let Some(reason) = choice["finish_reason"].as_str()
                 && finish.replace(reason.to_owned()).is_some()
@@ -167,6 +170,9 @@ pub(super) fn decode<R: BufRead>(
     }
     if !done || !event.is_empty() {
         return Err(invalid("Model stream ended before [DONE]"));
+    }
+    if finish.as_deref() == Some("length") {
+        return Err(super::provider::output_limit());
     }
     if !matches!(finish.as_deref(), Some("stop" | "tool_calls")) {
         return Err(invalid("Model stream did not finish successfully"));

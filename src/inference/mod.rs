@@ -1,4 +1,5 @@
 mod provider;
+mod recovery;
 mod request;
 mod stream;
 
@@ -323,6 +324,10 @@ fn run_agent_with_status(
     let mut write_attempted = false;
     let mut action_outcomes = Vec::new();
     let mut action_failed = false;
+    let deadline = std::time::Instant::now() + recovery::TURN_TIMEOUT;
+    let final_only = grant.is_some() || write_path.is_some() || inspect_enabled || open_enabled;
+    let mut retried = false;
+    let mut emitted = false;
     let run = (|| -> AgentResult<String> {
         loop {
             ensure_active(options.cancelled)?;
@@ -340,7 +345,7 @@ fn run_agent_with_status(
             if options.other_tools && after_required_read && write_path.is_some() {
                 enabled.push("write");
             }
-            let body = request::build_with_tools(
+            let mut body = request::build_with_tools(
                 &config.model,
                 messages,
                 config.budget.reserved_output,
@@ -359,17 +364,43 @@ fn run_agent_with_status(
                 )
                 .into());
             }
-            let reply = if let Some(on_answer) = options.on_answer.as_deref_mut() {
-                provider::complete_stream(
-                    &config.endpoint,
-                    &body,
-                    rounds,
-                    config.stream_reasoning_effort.as_deref(),
-                    options.cancelled,
-                    on_answer,
-                )?
-            } else {
-                provider::complete(&config.endpoint, &body, rounds)?
+            let reply = loop {
+                ensure_active(options.cancelled)?;
+                let timeout = recovery::remaining(deadline)?;
+                let attempt = if let Some(on_answer) = options.on_answer.as_deref_mut() {
+                    provider::complete_stream(
+                        &config.endpoint,
+                        &body,
+                        rounds,
+                        config.stream_reasoning_effort.as_deref(),
+                        timeout,
+                        options.cancelled,
+                        &mut |delta| {
+                            if !final_only {
+                                emitted = true;
+                                on_answer(delta)?;
+                            }
+                            Ok(())
+                        },
+                    )
+                } else {
+                    provider::complete(&config.endpoint, &body, rounds, timeout)
+                };
+                ensure_active(options.cancelled)?;
+                match attempt {
+                    Ok(reply) => break reply,
+                    Err(error) => {
+                        if !provider::is_output_limit(error.as_ref())
+                            || retried
+                            || emitted
+                            || !action_outcomes.is_empty()
+                            || !recovery::raise_output(&mut body, &config.budget, deadline)
+                        {
+                            return Err(error);
+                        }
+                        retried = true;
+                    }
+                }
             };
             ensure_active(options.cancelled)?;
             match reply {
@@ -711,6 +742,7 @@ fn ensure_active(cancelled: Option<&AtomicBool>) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    include!("recovery_tests.rs");
     use super::*;
     use crate::context::agent_context::AgentContext;
     use crate::context::context_budget::ContextBudget;
@@ -973,7 +1005,8 @@ mod tests {
             let dir = private_tempdir();
             let path = dir.path().join("memory.db");
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-            let config = enabled_config(&listener, &path);
+            let mut config = enabled_config(&listener, &path);
+            config.budget.reserved_output = recovery::RETRY_OUTPUT;
             let server = thread::spawn(move || {
                 let (mut wire, _) = listener.accept().unwrap();
                 let request = mock_request(&mut wire);

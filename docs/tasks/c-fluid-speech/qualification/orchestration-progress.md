@@ -45,9 +45,9 @@ The pre-existing prompt files and C7 receipt remain owner-owned and are excluded
 | Boundary | Result | Local SHA |
 | --- | --- | --- |
 | F1 | PASS; working source and isolated commit-candidate checks | `a215e590a96a9917b3b78524ceea1a417fe8ab61` |
-| F2 | PASS after authorized repair; source/mock and isolated commit candidate | Pending local commit |
-| F3 | Pending F2 commit | — |
-| F4 | Pending F3 gate | — |
+| F2 | PASS after authorized repair; source/mock and isolated commit candidate | `b69d4f5ec1e7836eb0c86c82b63a9117c48a5d80` |
+| F3 | PASS after authorized repair; source/mock, isolated candidate and direct provider measurement | Pending commit |
+| F4 | Pending F3 boundary commit | None |
 
 ## Commit separation
 
@@ -77,3 +77,27 @@ Final preservation check: 23 original paths byte-identical, and all owner-added/
 ## Authorized resume — 2026-12-16
 
 User requested diagnosis/repair, commit and continuation of F5. Resume HEAD was F1 `a215e590a96a9917b3b78524ceea1a417fe8ab61`; exact dirty paths/diff and failed source snapshot were captured under `/tmp/dope-f5-bjbl61e9/resume/`. The F2 test now uses the existing prompt API and rejects `length` by typed error plus unchanged memory, avoiding both private-field access and dependence on the owner's uncommitted error wording. First isolated candidate: 145 passed / 1 failed / 5 ignored; preserved. Final checks: 6 focused passed; full working tree 157 passed / 0 failed / 5 ignored; isolated task-only commit candidate 146 passed / 0 failed / 5 ignored. Both full checks include formatting, all-target compilation and strict Clippy. No native fixtures were activated.
+
+### Resumed result and final boundary
+
+F2 was committed as `b69d4f5ec1e7836eb0c86c82b63a9117c48a5d80`. It contains only four task-owned source files and two qualification records. A whole-diff bookkeeping comparison encountered different Git hunk alignment of a closing brace; independent per-file comparison confirmed exactly the original owner additions/deletions remain in all four shared files. The other 23 original paths retain their original bytes. Index is empty.
+
+F3 read-only model preflight then returned HTTP 200 (0.097 s): configured `gemma-4-26b-a4b-qat` is not the loaded model; corresponding `google/gemma-4-26b-a4b-qat` is explicitly not-loaded. Only `gemma-4-a4b-98e-v7-coderx-it` is loaded. F3 is BLOCKED and budget qualification remains unmeasured; zero generation requests and no recovery implementation. F4 was not run. See `F3-reasoning-and-recovery.md` for exact settings, source inspection and limits.
+
+The remaining task-owned uncommitted changes are this orchestration update and the new F3 blocked receipt. F1/F2 source and tests are committed; all residual source changes belong to the starting owner state. No push, installed configuration/service changes, model loading/substitution, physical audio, GUI qualification or checkpoint advancement occurred. Original question: trusted local completed capability answer, source-qualified without a provider request. Reasoning-enabled completion remains unqualified.
+
+
+## Authorized loaded-model selection and F3 stop — 2026-12-16
+
+The owner explicitly authorized the loaded `gemma-4-a4b-98e-v7-coderx-it` for isolated qualification. F2 HEAD remained the resume boundary. Installed configuration was unchanged. Three direct, sequential, reasoning-enabled probes measured: 512 tokens / `length` / 35.928 s; a candidate separate reasoning cap of 32 still produced 512 total and 367 reasoning tokens / `length` / 36.398 s; a total cap of 1024 completed at 598 tokens (367 reasoning), `stop`, 43.725 s. Correct final answer: 40 km/h. No unsupported separate-budget field was added to application requests.
+
+The new F3 attempt changes `src/inference/mod.rs`, `src/inference/provider.rs`, `src/inference/stream.rs` and adds `src/inference/recovery.rs` plus `src/inference/recovery_tests.rs`. It is **uncommitted and does not compile**: E0061 (existing provider test missing new timeout argument) and E0521 (typed error check missing static object lifetime). The first all-target compilation gate exited 101; six new tests were authored but zero executed. No subsequent repair, test, commit or F4 run. Prior F1/F2 passing counts and SHAs remain unchanged.
+
+The F3 receipt preserves the earlier model-unavailable stop, all three new probe results, exact source failure and qualification limits. Task-owned uncommitted records are that receipt and this progress update. Evidence and failed source snapshots: `/tmp/dope-f5-bjbl61e9/model-resume/`. Original owner preservation: 22 of 27 paths byte-identical, five shared files retain exactly their original owner-added/deleted lines. Index empty, HEAD `b69d4f5ec1e7836eb0c86c82b63a9117c48a5d80`.
+
+Original question remains F1 source-qualified trusted local completion with no model or action call. The train probe is successful direct reasoning-enabled model evidence, not end-to-end application recovery. GUI, audible TTS, physical audio and installed acceptance remain unqualified. No push, service/config change, downloads, course advancement or another stack. Resume requires repairing the two F3 compilation errors and passing its gates before any F3 commit or F4 work.
+
+
+## F3 repair passed — 2026-12-16
+
+On explicit repair/continue authorization, corrected the missing provider-test timeout argument and static error-object bound. Prior failures are retained. Six focused F3 tests passed; full working verification passed 163/0/5 ignored and isolated task-only candidate passed 152/0/5 ignored, including formatting, all-target compile and strict Clippy. No extra live model calls occurred. Candidate includes five inference files plus two documentation updates; owner state remains exact in 20 unchanged and seven shared original paths. F3 receipt now records PASS. The local commit SHA will be recorded after creation, before F4 starts.

@@ -3,6 +3,30 @@ use serde_json::Value;
 use std::io::{self, BufReader, Read};
 use std::time::Duration;
 
+#[derive(Debug)]
+pub(super) struct OutputLimit;
+
+impl std::fmt::Display for OutputLimit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "Model did not finish successfully: output token limit reached; no completed answer",
+        )
+    }
+}
+
+impl std::error::Error for OutputLimit {}
+
+pub(super) fn output_limit() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, OutputLimit)
+}
+
+pub(super) fn is_output_limit(error: &(dyn std::error::Error + Send + Sync + 'static)) -> bool {
+    error
+        .downcast_ref::<io::Error>()
+        .and_then(io::Error::get_ref)
+        .is_some_and(|source| source.is::<OutputLimit>())
+}
+
 #[derive(Deserialize)]
 pub(super) struct Completion {
     choices: Vec<Choice>,
@@ -11,6 +35,7 @@ pub(super) struct Completion {
 #[derive(Deserialize)]
 pub(super) struct Choice {
     message: Message,
+    finish_reason: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -82,9 +107,10 @@ pub(super) fn complete(
     endpoint: &str,
     body: &Value,
     round: usize,
+    timeout: Duration,
 ) -> Result<ProviderReply, Box<dyn std::error::Error + Send + Sync>> {
     let client = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(120))
+        .timeout(timeout.min(Duration::from_secs(120)))
         .build()?;
 
     let response = client.post(endpoint).json(body).send().map_err(|error| {
@@ -131,6 +157,17 @@ pub(super) fn complete(
         .next()
         .ok_or("Model returned no choices")?;
 
+    match choice.finish_reason.as_deref() {
+        Some("length") => return Err(output_limit().into()),
+        Some("stop" | "tool_calls") | None => {}
+        Some(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Model did not finish successfully",
+            )
+            .into());
+        }
+    }
     classify(choice.message, body, round)
 }
 
@@ -167,11 +204,12 @@ pub(super) fn complete_stream(
     body: &Value,
     round: usize,
     reasoning_effort: Option<&str>,
+    timeout: Duration,
     cancelled: Option<&std::sync::atomic::AtomicBool>,
     on_answer: &mut dyn FnMut(&str) -> io::Result<()>,
 ) -> Result<ProviderReply, Box<dyn std::error::Error + Send + Sync>> {
     let client = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(120))
+        .timeout(timeout.min(Duration::from_secs(120)))
         .build()?;
     let mut streaming_body = body.clone();
     streaming_body["stream"] = Value::Bool(true);
@@ -419,7 +457,7 @@ mod tests {
             "stream": false
         });
 
-        let result = complete(&endpoint, &request_body, 0).unwrap();
+        let result = complete(&endpoint, &request_body, 0, Duration::from_secs(120)).unwrap();
 
         // Verify the assistant response was extracted
         match result {
