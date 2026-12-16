@@ -48,6 +48,8 @@ export component AssistantWindow inherits Window {
     in-out property <string> status: "";
     in-out property <string> inference-state: "idle";
     in-out property <string> reply: "";
+    in-out property <string> provisional-reply: "";
+    in-out property <string> request-progress: "";
     in-out property <string> user-message: "";
     in-out property <string> read-path: "";
     in-out property <string> write-path: "";
@@ -89,6 +91,8 @@ export component AssistantWindow inherits Window {
     private property <string> transcript-text:
         (root.approval-summary == "" ? "" : "ACTION APPROVAL\n" + root.approval-summary + "\n\n")
         + (root.user-message == "" ? "" : "YOU\n" + root.user-message + "\n\n")
+        + (root.request-progress == "" ? "" : root.request-progress + "\n\n")
+        + (root.provisional-reply == "" ? "" : "ANSWER IN PROGRESS\n" + root.provisional-reply + "\n\n")
         + (root.reply == "" ? "" : "DOPE AGENT\n" + root.reply + "\n\n")
         + (root.voice-preview == "" ? "" : "VOICE PREVIEW (not sent)\n" + root.voice-preview);
 
@@ -460,7 +464,7 @@ export component AssistantWindow inherits Window {
         y: root.height - 84px;
         width: root.width - 36px;
         height: 19px;
-        text: root.voice-state == "settling" ? root.voice-status : (root.inference-state == "approval" ? "Approve or deny this exact action (expires in 60s)" : (root.voice-state == "listening" ? "Listening... release to send" : (root.voice-state == "transcribing" ? "Transcribing..." : (root.voice-state == "synthesizing" || root.voice-state == "speaking" ? root.voice-status : (root.inference-state == "processing" ? "Thinking..." : (root.voice-status != "" ? root.voice-status : root.status))))));
+        text: root.voice-state == "settling" ? root.voice-status : (root.inference-state == "approval" ? "Approve or deny this exact action (expires in 60s)" : (root.voice-state == "listening" ? "Listening... release to send" : (root.voice-state == "transcribing" ? "Transcribing..." : (root.voice-state == "synthesizing" || root.voice-state == "speaking" ? root.voice-status : (root.inference-state == "processing" ? "Waiting for the agent response..." : (root.voice-status != "" ? root.voice-status : root.status))))));
         color: root.voice-state == "error" || root.inference-state == "error" ? #f1a5a5 : #929eaf;
         font-size: 11px;
         vertical-alignment: center;

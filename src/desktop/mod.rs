@@ -13,6 +13,7 @@ use crate::voice_capture::{Capture, Phase, VoiceState};
 use crate::voice_phrases::Phrases;
 use crate::voice_playback;
 
+mod acknowledgement;
 mod activation;
 mod hotkey;
 mod settings;
@@ -214,6 +215,20 @@ fn should_apply_result(active_id: u64, result_id: u64, state: &str) -> bool {
     active_id == result_id && state == "processing"
 }
 
+fn spawn_ask(
+    acknowledge: impl FnOnce(),
+    work: impl FnOnce() + Send + 'static,
+) -> io::Result<std::thread::JoinHandle<()>> {
+    acknowledge();
+    std::thread::Builder::new()
+        .name("desktop-ask".into())
+        .spawn(work)
+}
+
+fn should_apply_progress(active_id: u64, result_id: u64, state: &str, cancelled: bool) -> bool {
+    !cancelled && should_apply_result(active_id, result_id, state)
+}
+
 fn speak_queued(
     receiver: mpsc::Receiver<String>,
     config: crate::voice::VoiceConfig,
@@ -222,6 +237,15 @@ fn speak_queued(
     active: Arc<Mutex<Option<VoiceTurn>>>,
     request_id: u64,
 ) -> io::Result<()> {
+    let acknowledgement = active
+        .lock()
+        .unwrap()
+        .as_ref()
+        .filter(|turn| turn.request_id == request_id)
+        .map(|turn| turn.acknowledgement.clone());
+    if let Some(acknowledgement) = acknowledgement {
+        acknowledgement.speak(config.output_device());
+    }
     let mut first_error = None;
     for (index, phrase) in receiver.into_iter().enumerate() {
         if cancelled.load(Ordering::Acquire) || first_error.is_some() {
@@ -289,6 +313,7 @@ fn speak_queued(
 struct VoiceTurn {
     request_id: u64,
     cancelled: Arc<AtomicBool>,
+    acknowledgement: Arc<acknowledgement::Acknowledgement>,
 }
 
 fn request_turn_cancel(turn_id: u64) -> io::Result<TurnState> {
@@ -400,6 +425,7 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
         close_queued_voice.lock().unwrap().take();
         if let Some(turn) = close_active_voice.lock().unwrap().as_ref() {
             turn.cancelled.store(true, Ordering::Release);
+            turn.acknowledgement.stop();
             let turn_id = turn.request_id;
             let _ = std::thread::Builder::new()
                 .name("speech-close-synthesis".into())
@@ -425,6 +451,8 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
             eprintln!("Could not close desktop window: {error}");
         }
         if let Some(ui) = close_window.upgrade() {
+            ui.set_request_progress("".into());
+            ui.set_provisional_reply("".into());
             ui.set_memory_open(false);
             ui.set_settings_open(false);
             ui.set_memory_confirming(false);
@@ -602,11 +630,14 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
         let active = cancel_active_voice.lock().unwrap();
         if let Some(turn) = active.as_ref() {
             turn.cancelled.store(true, Ordering::Release);
+            turn.acknowledgement.stop();
             let speech_id = turn.request_id;
             let _ = std::thread::Builder::new()
                 .name("speech-synthesis-cancel".into())
                 .spawn(move || { let _ = crate::speech_ipc::cancel(crate::protocol::SpeechKind::Synthesis, speech_id); });
             if let Some(ui) = cancel_window.upgrade() {
+            ui.set_request_progress("".into());
+            ui.set_provisional_reply("".into());
                 let provider_active = ui.get_inference_state() == "processing"
                     || ui.get_inference_state() == "approval";
                 if provider_active {
@@ -677,6 +708,8 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         drop(active);
         if let Some(ui) = cancel_window.upgrade() {
+            ui.set_request_progress("".into());
+            ui.set_provisional_reply("".into());
             ui.set_voice_state("idle".into());
             ui.set_voice_status(
                 "Voice capture stopped; any in-flight transcription is ignored.".into(),
@@ -760,6 +793,7 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         if let Some(previous) = submit_active_voice.lock().unwrap().take() {
             previous.cancelled.store(true, Ordering::Release);
+            previous.acknowledgement.stop();
             let id = previous.request_id;
             let _ = std::thread::Builder::new()
                 .name("speech-replaced-cancel".into())
@@ -771,11 +805,12 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
         let write_path = ui.get_write_path().to_string();
         ui.set_read_path("".into());
         ui.set_write_path("".into());
-        let request_id = generation.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+        let request_id = generation.fetch_add(2, Ordering::Relaxed).wrapping_add(2);
         if voice_id != 0 {
             *submit_active_voice.lock().unwrap() = Some(VoiceTurn {
                 request_id,
                 cancelled: Arc::new(AtomicBool::new(false)),
+                acknowledgement: Arc::new(acknowledgement::Acknowledgement::new(request_id - 1)),
             });
             ui.set_voice_state("thinking".into());
         } else {
@@ -785,6 +820,7 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
         ui.set_voice_preview("".into());
         ui.set_user_message(prompt.clone().into());
         ui.set_reply("".into());
+        ui.set_provisional_reply("".into());
         ui.set_status("".into());
         ui.set_memory_open(false);
         ui.set_memory_confirming(false);
@@ -798,9 +834,9 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
         let result_pending_voice = submit_pending_voice.clone();
         let result_voice_state = submit_voice_state.clone();
         let result_voice_config = submit_voice_config.borrow().clone();
-        let spawn = std::thread::Builder::new()
-            .name("desktop-ask".into())
-            .spawn(move || {
+        let spawn = spawn_ask(
+            || ui.set_request_progress(acknowledgement::TEXT.into()),
+            move || {
                 let is_voice = voice_id != 0;
                 let read_path = (!read_path.trim().is_empty()).then_some(read_path);
                 let write_path = (!write_path.trim().is_empty()).then_some(write_path);
@@ -854,8 +890,18 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
                 } else {
                     (None, None)
                 };
+                let acknowledgement = result_active_voice
+                    .lock().unwrap().as_ref()
+                    .filter(|turn| turn.request_id == request_id)
+                    .map(|turn| turn.acknowledgement.clone());
                 let approval_window = worker_window.clone();
                 let mut approve = |_: &str, summary: &str| {
+                    if let Some(ack) = &acknowledgement { ack.stop(); }
+                    if cancelled.as_ref().is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                        return Ok(false);
+                    }
+                    let approval_generation = result_generation.clone();
+                    let approval_cancelled = cancelled.clone();
                     let (sender, receiver) = mpsc::channel();
                     *worker_pending
                         .lock()
@@ -863,6 +909,9 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
                     let summary = summary.to_owned();
                     approval_window
                         .upgrade_in_event_loop(move |ui| {
+                            if !should_apply_progress(approval_generation.load(Ordering::Relaxed), request_id,
+                                &ui.get_inference_state(), approval_cancelled.as_ref().is_some_and(|flag| flag.load(Ordering::Acquire))) { return; }
+                            ui.set_request_progress("Waiting for your approval.".into());
                             ui.set_approval_summary(summary.into());
                             ui.set_inference_state("approval".into());
                         })
@@ -874,7 +923,13 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
                         .lock()
                         .map_err(|_| io::Error::other("Approval state poisoned"))?
                         .take();
+                    let approval_generation = result_generation.clone();
+                    let approval_cancelled = cancelled.clone();
                     let _ = approval_window.upgrade_in_event_loop(move |ui| {
+                        if approval_generation.load(Ordering::Relaxed) != request_id { return; }
+                        if !approval_cancelled.as_ref().is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                            ui.set_request_progress("Waiting for the agent response...".into());
+                        }
                         ui.set_approval_summary("".into());
                         ui.set_inference_state("processing".into());
                     });
@@ -894,6 +949,7 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
                         {
                             return Ok(());
                         }
+                        if let Some(ack) = &acknowledgement { ack.stop(); }
                         provisional.push_str(delta);
                         for phrase in phrases.push(delta) {
                             if let Some(sender) = &speech_sender {
@@ -904,13 +960,16 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
                         }
                         let visible = provisional.clone();
                         let generation = progress_generation.clone();
+                        let progress_cancelled = cancelled.clone();
                         let _ = progress_window.upgrade_in_event_loop(move |ui| {
-                            if should_apply_result(
+                            if should_apply_progress(
                                 generation.load(Ordering::Relaxed),
                                 request_id,
                                 &ui.get_inference_state(),
+                                progress_cancelled.as_ref().is_some_and(|flag| flag.load(Ordering::Acquire)),
                             ) {
-                                ui.set_reply(visible.into());
+                                ui.set_request_progress("Receiving answer text...".into());
+                                ui.set_provisional_reply(visible.into());
                             }
                         });
                         Ok(())
@@ -918,6 +977,7 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
                 } else {
                     crate::ipc::request_with_approval(&request, &mut approve)
                 };
+                if let Some(ack) = &acknowledgement { ack.stop(); }
                 let uncertain = is_voice && result.is_err() && !wait_for_turn_settlement(request_id);
                 let (state, text) = answer(result);
                 if is_voice
@@ -946,6 +1006,8 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
                         request_id,
                         &ui.get_inference_state(),
                     ) {
+                        ui.set_request_progress("".into());
+                        ui.set_provisional_reply("".into());
                         ui.set_reply(text.into());
                         ui.set_inference_state(if uncertain { "settling" } else { state }.into());
                     }
@@ -1033,6 +1095,8 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
                 ui.set_voice_state("error".into());
             }
             ui.set_inference_state("error".into());
+            ui.set_request_progress("".into());
+            ui.set_provisional_reply("".into());
             ui.set_reply(format!("Could not start request: {error}").into());
         }
     });
@@ -1115,6 +1179,7 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
     let event_loop_result = slint::run_event_loop_until_quit();
     if let Some(turn) = active_voice.lock().unwrap().as_ref() {
         turn.cancelled.store(true, Ordering::Release);
+        turn.acknowledgement.stop();
     }
     event_loop_result?;
     window.hide()?;
@@ -1124,7 +1189,7 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{answer, should_apply_result};
+    use super::{answer, should_apply_progress, should_apply_result, spawn_ask};
     use crate::protocol::Response;
     use std::io;
 
@@ -1133,6 +1198,34 @@ mod tests {
         assert!(should_apply_result(2, 2, "processing"));
         assert!(!should_apply_result(2, 1, "processing"));
         assert!(!should_apply_result(2, 2, "success"));
+    }
+
+    #[test]
+    fn f2_acknowledgement_precedes_worker_output_and_stale_progress_is_rejected() {
+        use std::sync::{Arc, Mutex};
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let worker_events = events.clone();
+        spawn_ask(
+            || events.lock().unwrap().push("temporary acknowledgement"),
+            move || {
+                let mut events = worker_events.lock().unwrap();
+                assert_eq!(*events, ["temporary acknowledgement"]);
+                events.push("provider output");
+            },
+        )
+        .unwrap()
+        .join()
+        .unwrap();
+        assert_eq!(
+            *events.lock().unwrap(),
+            ["temporary acknowledgement", "provider output"]
+        );
+        assert!(should_apply_progress(2, 2, "processing", false));
+        assert!(!should_apply_progress(2, 1, "processing", false));
+        assert!(!should_apply_progress(2, 2, "processing", true));
+        assert!(!should_apply_progress(2, 2, "approval", false));
+        assert!(!should_apply_progress(2, 2, "success", false));
+        assert!(!should_apply_progress(2, 2, "error", false));
     }
 
     #[test]

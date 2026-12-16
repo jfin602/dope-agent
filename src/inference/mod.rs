@@ -968,6 +968,73 @@ mod tests {
     }
 
     #[test]
+    fn f2_only_completed_answers_enter_memory_and_acknowledgements_never_reach_provider() {
+        for (turn_id, finish_reason) in [(92_001, "stop"), (92_002, "length")] {
+            let dir = private_tempdir();
+            let path = dir.path().join("memory.db");
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let config = enabled_config(&listener, &path);
+            let server = thread::spawn(move || {
+                let (mut wire, _) = listener.accept().unwrap();
+                let request = mock_request(&mut wire);
+                assert_eq!(request["stream"], true);
+                assert!(!request.to_string().contains("Got it. I'm working on that."));
+                let content = serde_json::json!({"choices":[{"index":0,"delta":{"content":"The answer is four."}}]});
+                let finish = serde_json::json!({"choices":[{"index":0,"delta":{},"finish_reason":finish_reason}]});
+                let body = format!("data: {content}\n\ndata: {finish}\n\ndata: [DONE]\n\n");
+                write!(wire, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            });
+            let mut provisional = Vec::new();
+            let result = ask_selected_stream(
+                &config,
+                turn_id,
+                "What is two plus two?",
+                None,
+                None,
+                &mut |_| panic!("No action requested"),
+                &mut |text| {
+                    provisional.push(text.to_owned());
+                    Ok(())
+                },
+            );
+            server.join().unwrap();
+            assert!(provisional.is_empty(), "Default reasoning is final-only");
+            if finish_reason == "stop" {
+                assert_eq!(result.unwrap(), "The answer is four.");
+                assert_eq!(
+                    stored_rows(&path),
+                    vec![(
+                        "What is two plus two?".into(),
+                        "The answer is four.".into(),
+                        0
+                    )]
+                );
+            } else {
+                let error = result.unwrap_err();
+                assert_eq!(
+                    error.downcast_ref::<io::Error>().unwrap().kind(),
+                    io::ErrorKind::InvalidData
+                );
+                assert!(stored_rows(&path).is_empty());
+                let next_prompt = config
+                    .conversation
+                    .lock()
+                    .unwrap()
+                    .build_prompt("Next turn", &config.budget)
+                    .unwrap();
+                let fresh_prompt = AgentContext::new()
+                    .build_prompt("Next turn", &config.budget)
+                    .unwrap();
+                assert_eq!(
+                    serde_json::to_value(next_prompt).unwrap(),
+                    serde_json::to_value(fresh_prompt).unwrap()
+                );
+            }
+            assert_eq!(turn_status(turn_id), TurnState::Settled);
+        }
+    }
+
+    #[test]
     fn deleting_a_saved_pair_rebuilds_live_context_and_preserves_surviving_flags() {
         let dir = private_tempdir();
         let path = dir.path().join("memory.db");
