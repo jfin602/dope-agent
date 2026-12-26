@@ -8,6 +8,7 @@ mod ipc;
 mod logging;
 mod moonshine;
 mod moonshine_worker;
+mod observation;
 mod pocket;
 mod protocol;
 mod speech_ipc;

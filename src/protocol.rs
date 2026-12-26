@@ -5,7 +5,11 @@ use serde::{Deserialize, Serialize};
 pub enum Request {
     Ping,
     Uptime,
-    Models,
+    ObservationStatus,
+    ObservationChange {
+        expected_epoch: u64,
+        action: ObservationAction,
+    },
     Ask {
         prompt: String,
     },
@@ -97,9 +101,8 @@ pub struct MemoryEntry {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Response {
     Pong,
-    Models {
-        configured: String,
-        available: Vec<String>,
+    ObservationStatus {
+        status: ObservationStatus,
     },
     Uptime {
         seconds: u64,
@@ -163,6 +166,49 @@ pub enum Response {
     Error {
         message: String,
     },
+}
+
+/// A scope is an owner selection, not proof that an X11 target still exists.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ObservationScope {
+    Window { id: u32 },
+    Display { name: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ObservationAction {
+    Grant {
+        scope: ObservationScope,
+        excluded_apps: Vec<String>,
+        seconds: u32,
+    },
+    Pause,
+    Resume,
+    Revoke,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ObservationPhase {
+    Off,
+    Armed,
+    Capturing,
+    SendingImage,
+    Paused,
+    Expired,
+}
+
+/// Only the daemon's current status can authorize a capture attempt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ObservationStatus {
+    pub phase: ObservationPhase,
+    pub epoch: u64,
+    pub scope: Option<ObservationScope>,
+    pub excluded_apps: Vec<String>,
+    pub expires_in_seconds: Option<u32>,
+    pub interpretation_storage_enabled: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

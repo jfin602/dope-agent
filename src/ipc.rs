@@ -1,4 +1,4 @@
-use crate::protocol::{Decision, Request, Response, StreamEvent};
+use crate::protocol::{Decision, ObservationAction, Request, Response, StreamEvent};
 use crate::speech_ipc::SpeechShared;
 
 use std::cell::{Cell, RefCell};
@@ -126,20 +126,7 @@ impl IpcServer {
 
         match self.listener.accept() {
             Ok((mut stream, _)) => {
-                let mut credentials = std::mem::MaybeUninit::<libc::ucred>::uninit();
-                let mut length = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
-                let valid_peer = unsafe {
-                    libc::getsockopt(
-                        stream.as_raw_fd(),
-                        libc::SOL_SOCKET,
-                        libc::SO_PEERCRED,
-                        credentials.as_mut_ptr().cast(),
-                        &mut length,
-                    ) == 0
-                        && length as usize == std::mem::size_of::<libc::ucred>()
-                        && credentials.assume_init().uid == libc::geteuid()
-                };
-                if !valid_peer {
+                if !same_user_peer(&stream, unsafe { libc::geteuid() }) {
                     return Ok(());
                 }
                 if self.workers.len() >= MAX_WORKERS {
@@ -197,6 +184,23 @@ impl IpcServer {
                 index += 1;
             }
         }
+    }
+}
+
+/// The socket is private, and peer credentials are checked again on admission.
+fn same_user_peer(stream: &UnixStream, expected_uid: libc::uid_t) -> bool {
+    let mut credentials = std::mem::MaybeUninit::<libc::ucred>::uninit();
+    let mut length = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            credentials.as_mut_ptr().cast(),
+            &mut length,
+        ) == 0
+            && length as usize == std::mem::size_of::<libc::ucred>()
+            && credentials.assume_init().uid == expected_uid
     }
 }
 
@@ -270,10 +274,50 @@ fn handle_client(
                 }
             }
 
-            Ok(Request::Models) => Response::Models {
-                configured: config.model.clone(),
-                available: crate::inference::models(&config),
+            Ok(Request::ObservationStatus) => match config.observation.lock() {
+                Ok(mut policy) => match policy.status() {
+                    Ok(status) => Response::ObservationStatus { status },
+                    Err(error) => Response::Error {
+                        message: error.to_string(),
+                    },
+                },
+                Err(_) => Response::Error {
+                    message: "Observation state unavailable".into(),
+                },
             },
+
+            Ok(Request::ObservationChange {
+                expected_epoch,
+                action,
+            }) => {
+                // Do not hold the policy lock while waiting for the owner's confirmation.
+                let approved = if let ObservationAction::Grant { ref scope, .. } = action {
+                    approval(
+                        &mut stream,
+                        &format!("Allow on-demand screen observation of {scope:?}"),
+                    )
+                    .unwrap_or(false)
+                } else {
+                    true
+                };
+                if !approved {
+                    Response::Error {
+                        message: "Observation grant not approved".into(),
+                    }
+                } else {
+                    match config.observation.lock() {
+                        Ok(mut policy) => match policy.change(expected_epoch, action) {
+                            Ok(status) => Response::ObservationStatus { status },
+                            Err(error) => Response::Error {
+                                message: error.to_string(),
+                            },
+                        },
+                        Err(_) => Response::Error {
+                            message: "Observation state unavailable".into(),
+                        },
+                    }
+                }
+            }
 
             Ok(Request::CancelTurn { turn_id }) => Response::TurnStatus {
                 turn_id,
@@ -792,6 +836,10 @@ fn request_at_with_approval(
         | Request::PrivateAsk { .. }
         | Request::MemoryCorrect { .. }
         | Request::MemoryDelete { .. } => Duration::from_secs(180),
+        Request::ObservationChange {
+            action: ObservationAction::Grant { .. },
+            ..
+        } => Duration::from_secs(180),
         _ => Duration::from_secs(5),
     };
 
@@ -1173,6 +1221,9 @@ mod tests {
             budget: ContextBudget::new(8192, 512, 512),
             memory_enabled: false,
             engine: std::sync::Arc::new(std::sync::Mutex::new(ContextEngine::transient().unwrap())),
+            observation: std::sync::Arc::new(std::sync::Mutex::new(
+                crate::observation::ObservationPolicy::new().unwrap(),
+            )),
             context_started: true,
         })
     }
@@ -1544,6 +1595,62 @@ mod tests {
         assert!(
             matches!(server.request(&Request::Uptime), Response::Uptime { formatted, .. } if formatted.ends_with("seconds"))
         );
+    }
+
+    #[test]
+    fn observation_ipc_requires_same_user_and_fresh_confirmed_grant() {
+        use crate::protocol::{ObservationAction, ObservationPhase, ObservationScope};
+
+        let server = RunningServer::new();
+        let Response::ObservationStatus { status: initial } =
+            server.request(&Request::ObservationStatus)
+        else {
+            panic!("missing status")
+        };
+        assert_eq!(initial.phase, ObservationPhase::Off);
+        assert!(!initial.interpretation_storage_enabled);
+        let grant = Request::ObservationChange {
+            expected_epoch: initial.epoch,
+            action: ObservationAction::Grant {
+                scope: ObservationScope::Window { id: 42 },
+                excluded_apps: vec!["secret.app".into()],
+                seconds: 60,
+            },
+        };
+        assert!(matches!(server.request(&grant), Response::Error { .. }));
+        let armed =
+            request_at_with_approval(&grant, &server.socket.path, &mut |_, _| Ok(true)).unwrap();
+        let Response::ObservationStatus { status: armed } = armed else {
+            panic!("missing grant status")
+        };
+        assert_eq!(armed.phase, ObservationPhase::Armed);
+        assert_eq!(armed.scope, Some(ObservationScope::Window { id: 42 }));
+        assert_eq!(armed.excluded_apps, ["secret.app"]);
+        assert!(matches!(
+            request_at_with_approval(&grant, &server.socket.path, &mut |_, _| Ok(true)).unwrap(),
+            Response::Error { .. }
+        ));
+
+        let pause = server.request(&Request::ObservationChange {
+            expected_epoch: armed.epoch,
+            action: ObservationAction::Pause,
+        });
+        let Response::ObservationStatus { status: paused } = pause else {
+            panic!("missing pause status")
+        };
+        assert_eq!(paused.phase, ObservationPhase::Paused);
+        let revoked = server.request(&Request::ObservationChange {
+            expected_epoch: paused.epoch,
+            action: ObservationAction::Revoke,
+        });
+        assert!(
+            matches!(revoked, Response::ObservationStatus { status } if status.phase == ObservationPhase::Off && status.scope.is_none())
+        );
+
+        let stream = UnixStream::connect(&server.socket.path).unwrap();
+        let uid = unsafe { libc::geteuid() };
+        assert!(super::same_user_peer(&stream, uid));
+        assert!(!super::same_user_peer(&stream, uid.wrapping_add(1)));
     }
 
     #[test]

@@ -1077,6 +1077,9 @@ mod tests {
                 crate::context::engine::ContextEngine::transient().unwrap(),
             )),
             context_started: true,
+            observation: std::sync::Arc::new(Mutex::new(
+                crate::observation::ObservationPolicy::new().unwrap(),
+            )),
         }
     }
 
@@ -2085,6 +2088,9 @@ mod tests {
                 crate::context::engine::ContextEngine::transient().unwrap(),
             )),
             context_started: true,
+            observation: std::sync::Arc::new(Mutex::new(
+                crate::observation::ObservationPolicy::new().unwrap(),
+            )),
         };
 
         let context = AgentContext::new();
@@ -2273,6 +2279,9 @@ mod tests {
                 crate::context::engine::ContextEngine::transient().unwrap(),
             )),
             context_started: true,
+            observation: std::sync::Arc::new(Mutex::new(
+                crate::observation::ObservationPolicy::new().unwrap(),
+            )),
         };
 
         let error = ask(&config, "Latest").err().unwrap();
