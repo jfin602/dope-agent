@@ -169,12 +169,19 @@ fn main() -> ExitCode {
             let mut args = env::args().skip(2);
             let mut read_path = None;
             let mut write_path = None;
+            let mut private = false;
             let mut words = Vec::new();
             while let Some(arg) = args.next() {
-                if words.is_empty() && (arg == "--file" || arg == "--output") {
+                if words.is_empty() && arg == "--private" {
+                    if private {
+                        eprintln!("--private may appear only once");
+                        return ExitCode::FAILURE;
+                    }
+                    private = true;
+                } else if words.is_empty() && (arg == "--file" || arg == "--output") {
                     let Some(path) = args.next() else {
                         eprintln!(
-                            "Usage: dope-agent ask [--file path] [--output path.txt] <message>"
+                            "Usage: dope-agent ask [--private] [--file path] [--output path.txt] <message>"
                         );
                         return ExitCode::FAILURE;
                     };
@@ -204,8 +211,17 @@ fn main() -> ExitCode {
             }
             let prompt = words.join(" ");
             if prompt.trim().is_empty() {
-                eprintln!("Usage: dope-agent ask [--file path] [--output path.txt] <message>");
+                eprintln!(
+                    "Usage: dope-agent ask [--private] [--file path] [--output path.txt] <message>"
+                );
                 return ExitCode::FAILURE;
+            }
+            if private {
+                return commands::ipc_action(Request::PrivateAsk {
+                    prompt,
+                    read_path,
+                    write_path,
+                });
             }
             match (read_path, write_path) {
                 (None, None) => commands::ipc_action(Request::Ask { prompt }),

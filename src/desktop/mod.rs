@@ -113,9 +113,9 @@ fn load_memory_page(
                         );
                         ui.set_memory_status(
                             if empty {
-                                "No saved exchanges on this page."
+                                "No context exchanges on this page."
                             } else {
-                                "Select a saved exchange to delete it."
+                                "Select a context exchange to forget it."
                             }
                             .into(),
                         );
@@ -155,7 +155,7 @@ fn delete_memory_row(window: slint::Weak<AssistantWindow>, generation: Arc<Atomi
         .spawn(move || {
             let deleted = crate::ipc::request_with_approval(
                 &Request::MemoryDelete { id },
-                &mut |_, summary| Ok(summary == format!("Delete saved exchange #{id}")),
+                &mut |_, summary| Ok(summary == format!("Forget context exchange #{id}")),
             );
             let result = match deleted {
                 Ok(Response::MemoryDeleted { .. }) => Some(crate::ipc::request_with_approval(
@@ -187,7 +187,7 @@ fn delete_memory_row(window: slint::Weak<AssistantWindow>, generation: Arc<Atomi
                                         .into(),
                                 );
                                 ui.set_memory_status(
-                                    format!("Deleted saved exchange #{id}.").into(),
+                                    format!("Forgot context exchange #{id}.").into(),
                                 );
                             }
                             _ => ui.set_memory_status(
@@ -968,8 +968,8 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         let read_path = ui.get_read_path().to_string();
         let write_path = ui.get_write_path().to_string();
-        let image_path = ui.get_image_path().to_string();
-        let selected_model = ui.get_selected_model().to_string();
+        let private = ui.get_private_next();
+        ui.set_private_next(false);
         ui.set_read_path("".into());
         ui.set_write_path("".into());
         let request_id = generation.fetch_add(2, Ordering::Relaxed).wrapping_add(2);
@@ -1007,9 +1007,14 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
                 let is_voice = voice_id != 0;
                 let read_path = (!read_path.trim().is_empty()).then_some(read_path);
                 let write_path = (!write_path.trim().is_empty()).then_some(write_path);
-                let image_path = (!image_path.trim().is_empty()).then_some(image_path);
-                let model = (!selected_model.trim().is_empty()).then_some(selected_model);
-                let request = if is_voice {
+                let request = if is_voice && private {
+                    Request::PrivateAskStream {
+                        turn_id: request_id,
+                        prompt,
+                        read_path,
+                        write_path,
+                    }
+                } else if is_voice {
                     Request::AskStream {
                         turn_id: request_id,
                         prompt,
@@ -1018,11 +1023,9 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
                         model,
                         image_path,
                     }
-                } else if read_path.is_none()
-                    && write_path.is_none()
-                    && image_path.is_none()
-                    && model.is_none()
-                {
+                } else if private {
+                    Request::PrivateAsk { prompt, read_path, write_path }
+                } else if read_path.is_none() && write_path.is_none() {
                     Request::Ask { prompt }
                 } else {
                     Request::AskWithSelection {

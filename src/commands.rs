@@ -9,8 +9,8 @@ pub fn ipc_action(request: Request) -> ExitCode {
     };
     match crate::ipc::request_with_approval(&request, &mut |_, summary| {
         if let Some(id) = delete_id {
-            if summary != format!("Delete saved exchange #{id}") || !io::stdin().is_terminal() {
-                eprintln!("Memory deletion requires an interactive terminal confirmation.");
+            if summary != format!("Forget context exchange #{id}") || !io::stdin().is_terminal() {
+                eprintln!("Forgetting context requires an interactive terminal confirmation.");
                 return Ok(false);
             }
             eprint!("{summary}? Type yes to confirm: ");
@@ -44,7 +44,7 @@ pub fn ipc_action(request: Request) -> ExitCode {
             next_before_id,
         }) => {
             if entries.is_empty() {
-                println!("No saved exchanges on this page.");
+                println!("No context exchanges on this page.");
             }
             for entry in entries {
                 println!(
@@ -67,7 +67,7 @@ pub fn ipc_action(request: Request) -> ExitCode {
         }
 
         Ok(Response::MemoryDeleted { id }) => {
-            println!("Deleted saved exchange #{id}.");
+            println!("Forgot context exchange #{id}.");
             ExitCode::SUCCESS
         }
 
@@ -111,8 +111,9 @@ pub fn help() {
             "run      Run the agent in the foreground\n",
             "ask      Ask the agent a question\n",
             "ask --file <path> <message>  Ask about a selected file\n",
-            "memory list [before-id]  Show saved exchange previews\n",
-            "memory delete <id>     Delete one saved exchange (confirmation required)\n",
+            "ask --private <message>      Ask one isolated private turn\n",
+            "memory list [before-id]  Show active context previews\n",
+            "memory delete <id>     Forget one exchange (confirmation required)\n",
             "voice status            Show configured local speech capability\n",
             "voice probe <wav>       Probe STT/TTS without microphone or playback\n",
             "ping     Check the agent connection\n",

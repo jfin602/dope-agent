@@ -1,6 +1,6 @@
 # S1-P2 — fresh document schema and legacy-file rejection
 
-Status: prepared, not executed. Run only after S1-P1's contract, receipt and commit are accepted and direct implementation is authorized; otherwise teach the learner one bounded schema exercise and wait for their attempt. The owner released v1 data, IDs and five-exchange behavior as disposable placeholders.
+Status: executed under explicit whole-stack authorization; see [S1-P2 receipt](../../qualification/stack-01-p02.md). The owner released v1 data, IDs and five-exchange behavior as disposable placeholders. The instructions below record this boundary's scope.
 
 ## Prompt
 

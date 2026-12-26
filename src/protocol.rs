@@ -22,6 +22,12 @@ pub enum Request {
         #[serde(default)]
         image_path: Option<String>,
     },
+    /// Explicitly isolated request. Selected paths still need their usual grants.
+    PrivateAsk {
+        prompt: String,
+        read_path: Option<String>,
+        write_path: Option<String>,
+    },
     AskStream {
         turn_id: u64,
         prompt: String,
@@ -31,6 +37,12 @@ pub enum Request {
         model: Option<String>,
         #[serde(default)]
         image_path: Option<String>,
+    },
+    PrivateAskStream {
+        turn_id: u64,
+        prompt: String,
+        read_path: Option<String>,
+        write_path: Option<String>,
     },
     CancelTurn {
         turn_id: u64,
@@ -223,6 +235,11 @@ mod tests {
                 model: Some("test-model".into()),
                 image_path: None,
             },
+            Request::PrivateAsk {
+                prompt: "Only this turn".into(),
+                read_path: None,
+                write_path: None,
+            },
             Request::AskStream {
                 turn_id: 9,
                 prompt: "Say hello".into(),
@@ -230,6 +247,12 @@ mod tests {
                 write_path: None,
                 model: None,
                 image_path: None,
+            },
+            Request::PrivateAskStream {
+                turn_id: 10,
+                prompt: "Say privately".into(),
+                read_path: None,
+                write_path: None,
             },
             Request::CancelTurn { turn_id: 9 },
             Request::TurnStatus { turn_id: 9 },

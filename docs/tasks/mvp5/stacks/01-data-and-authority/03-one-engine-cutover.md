@@ -1,6 +1,6 @@
 # S1-P3 — one engine cutover
 
-Status: prepared, not executed. Run only after S1-P2's fresh-schema gate and scoped commit are accepted and direct implementation is authorized; otherwise teach one bounded engine exercise and wait for the learner's attempt.
+Status: executed under explicit whole-stack authorization; see [S1-P3 receipt](../../qualification/stack-01-p03.md). The instructions below record this boundary's scope.
 
 ## Prompt
 

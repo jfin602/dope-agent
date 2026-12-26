@@ -223,8 +223,13 @@ mod tests {
 
     #[test]
     fn builds_chat_completion_body_from_selected_messages() {
-        let mut context = AgentContext::new();
-        context.append_exchange("Earlier question", "Earlier answer");
+        let context = AgentContext::from_stored(vec![crate::context::engine::ExchangeDocument {
+            id: 1,
+            created_at: "2026-12-26T00:00:00Z".into(),
+            request: "Earlier question".into(),
+            answer: "Earlier answer".into(),
+            tool_backed: false,
+        }]);
 
         let messages = context
             .build_prompt("Latest question", &ContextBudget::new(8192, 512, 512))

@@ -1,6 +1,6 @@
 # MVP 5 — five-stack delivery roadmap
 
-Status: planning plus the accepted S1-P1 documentation boundary. This roadmap organizes the owner-approved [context](../../CONTEXT.md) and [memory](../../MEMORY.md) contracts; it does not mark implementation complete or authorize a prompt run. Execute one bounded prompt at a time through the [grand orchestrator](GRAND-ORCHESTRATOR.md), with a recorded gate and a scoped commit at each accepted boundary.
+Status: Stack 1 source-qualified through its four scoped boundary receipts; later stacks remain planned and unqualified. This roadmap organizes the owner-approved [context](../../CONTEXT.md) and [memory](../../MEMORY.md) contracts. Execute one bounded prompt at a time through the [grand orchestrator](GRAND-ORCHESTRATOR.md), with a recorded gate and a scoped commit at each accepted boundary.
 
 | Order | Stack and user-visible result | Planned prompt boundaries | Gate before the next stack |
 | --- | --- | --- | --- |
@@ -18,9 +18,9 @@ Status: planning plus the accepted S1-P1 documentation boundary. This roadmap or
 - The v1 transcript, its IDs and its five-exchange behavior are disposable placeholders. Preserve the complete latest request, tool-backed history exclusions, exact-action approvals and cancellation semantics. Do not hold a database lock across model I/O, capture, audio or approval waits.
 - Use isolated fixtures and source-built processes for early gates. Do not open, retire or overwrite the owner's real database, inspect a live screen, operate microphone/speakers, install or restart a service from a prompt that lacks the corresponding authorization. Report unavailable native/live evidence as open, not passed.
 
-## Architecture questions to settle in Stack 1
+## Stack 1 decisions (accepted)
 
-The current source stores successful pairs in `MemoryStore` and separately appends bounded history to `AgentContext`. The first contract prompt must trace the exact Ask, cancellation, save, restore and deletion order and decide whether **session-only informational turns** enter the new engine at all. It must specify fresh document identity, private isolation, and how a legacy file is rejected unchanged until explicit operator retirement. These decisions are reviewed before schema implementation.
+The [S1-P1 contract](stacks/01-data-and-authority/contract.md) traced the former dual-authority flow and chose a fresh document identity, disposable private turns and unchanged legacy-file rejection. Informational denied/failed-action outcomes return to the client without entering future context. S1-P2 through P4 implemented and source-qualified that decision; live and installed evidence remain separate.
 
 ## Planned handoffs
 

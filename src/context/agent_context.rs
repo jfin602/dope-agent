@@ -29,10 +29,20 @@ impl AgentContext {
         }
     }
 
+    /// Construct one immutable prompt snapshot from engine-owned documents.
     pub(crate) fn from_stored(exchanges: Vec<ExchangeDocument>) -> Self {
         let mut context = Self::new();
-        for exchange in exchanges {
-            context.append(&exchange.request, &exchange.answer, exchange.tool_backed);
+        let first = exchanges.len().saturating_sub(MAX_RECENT_EXCHANGES);
+        for exchange in exchanges.into_iter().skip(first) {
+            context.messages.push(ChatMessage {
+                role: "user".into(),
+                content: exchange.request,
+            });
+            context.messages.push(ChatMessage {
+                role: "assistant".into(),
+                content: exchange.answer,
+            });
+            context.tool_exchanges.push(exchange.tool_backed);
         }
         context
     }
@@ -140,41 +150,23 @@ impl AgentContext {
 
         Ok(messages)
     }
-
-    // Save the user prompt and assistant response
-    #[cfg(test)]
-    pub(crate) fn append_exchange(&mut self, prompt: &str, answer: &str) {
-        self.append(prompt, answer, false);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn append_tool_exchange(&mut self, prompt: &str, answer: &str) {
-        self.append(prompt, answer, true);
-    }
-
-    fn append(&mut self, prompt: &str, answer: &str, is_tool: bool) {
-        self.messages.push(ChatMessage {
-            role: "user".into(),
-            content: prompt.into(),
-        });
-
-        self.messages.push(ChatMessage {
-            role: "assistant".into(),
-            content: answer.into(),
-        });
-        self.tool_exchanges.push(is_tool);
-
-        // If messages is over 5 exchanges or 10 chatmessages
-        if self.messages.len() > 1 + (2 * MAX_RECENT_EXCHANGES) {
-            self.messages.drain(1..3); // Removes the oldest 2 messages
-            self.tool_exchanges.remove(0);
-        }
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn append_for_test(context: &mut AgentContext, prompt: &str, answer: &str, tool_backed: bool) {
+        context.messages.push(ChatMessage {
+            role: "user".into(),
+            content: prompt.into(),
+        });
+        context.messages.push(ChatMessage {
+            role: "assistant".into(),
+            content: answer.into(),
+        });
+        context.tool_exchanges.push(tool_backed);
+    }
 
     #[test]
     fn new_agent_context_has_system_message() {
@@ -220,8 +212,8 @@ mod tests {
     #[test]
     fn file_prompt_skips_previous_file_answers_but_keeps_normal_history() {
         let mut context = AgentContext::new();
-        context.append_exchange("What is Rust?", "A language");
-        context.append_tool_exchange("Read the file", "OLD_CODE");
+        append_for_test(&mut context, "What is Rust?", "A language", false);
+        append_for_test(&mut context, "Read the file", "OLD_CODE", true);
         let budget = ContextBudget::new(8192, 512, 512);
 
         let file_prompt = context.build_tool_prompt("Read it again", &budget).unwrap();
@@ -246,7 +238,7 @@ mod tests {
     #[test]
     fn tool_prompt_excludes_previous_write_answer() {
         let mut context = AgentContext::new();
-        context.append_tool_exchange("Save note", "File saved: OLD_MARKER");
+        append_for_test(&mut context, "Save note", "File saved: OLD_MARKER", true);
         let budget = ContextBudget::new(8192, 512, 512);
         let messages = context.build_tool_prompt("Save new note", &budget).unwrap();
         assert!(
@@ -281,10 +273,15 @@ mod tests {
     #[test]
     fn build_prompt_selects_newest_consecutive_exchanges_in_order() {
         let mut cv = AgentContext::new();
-        cv.append_exchange("Question 1", "Answer 1");
-        cv.append_exchange(&format!("Question 2 {}", "long ".repeat(30)), "Answer 2");
-        cv.append_exchange("Question 3", "Answer 3");
-        cv.append_exchange("Question 4", "Answer 4");
+        append_for_test(&mut cv, "Question 1", "Answer 1", false);
+        append_for_test(
+            &mut cv,
+            &format!("Question 2 {}", "long ".repeat(30)),
+            "Answer 2",
+            false,
+        );
+        append_for_test(&mut cv, "Question 3", "Answer 3", false);
+        append_for_test(&mut cv, "Question 4", "Answer 4", false);
 
         let original: Vec<_> = cv
             .messages
@@ -338,7 +335,7 @@ mod tests {
     #[test]
     fn build_prompt_keeps_unicode_latest_message_without_history() {
         let mut cv = AgentContext::new();
-        cv.append_exchange("Question 1", "Answer 1");
+        append_for_test(&mut cv, "Question 1", "Answer 1", false);
         let latest = "こんにちは 🌍";
         let available = ContextBudget::estimate_message_tokens("system", SYSTEM_PROMPT)
             + ContextBudget::estimate_message_tokens("user", latest);
@@ -353,13 +350,13 @@ mod tests {
     }
 
     #[test]
-    fn append_exchange_preserves_message_order() {
+    fn snapshot_messages_preserve_order() {
         let mut cv = AgentContext::new();
 
         // cv should already have the system message
         // this adds a user message and a model response.
         // for a total of 3 mock messages
-        cv.append_exchange("What is Rust?", "A programming language.");
+        append_for_test(&mut cv, "What is Rust?", "A programming language.", false);
 
         // Correct length
         assert_eq!(cv.messages.len(), 3);
@@ -376,28 +373,20 @@ mod tests {
     }
 
     #[test]
-    fn working_history_keeps_five_recent_exchanges() {
-        let mut cv = AgentContext::new();
-
-        let mut i = 0;
-        while i < MAX_RECENT_EXCHANGES + 1 {
-            cv.append_exchange("What is Rust?", "A programming language.");
-            i += 1;
-        }
-
-        // The correct message count is maintained: MAX_RECENT_EXCHANGES*2+1
-        assert_eq!(cv.messages.len(), (MAX_RECENT_EXCHANGES * 2) + 1); // The +1 is for the system prompt
-        // Starts with system prompt
-        assert_eq!(cv.messages[0].role, "system");
-        // IS system prompt
-        assert_eq!(cv.messages[0].content, SYSTEM_PROMPT);
-        // Second to last is user
-        assert_eq!(cv.messages[3].role, "user");
-        // Second to last matches
-        assert_eq!(cv.messages[3].content, "What is Rust?");
-        // Last message should be an assistant
-        assert_eq!(cv.messages[4].role, "assistant");
-        // Last message should match
-        assert_eq!(cv.messages[4].content, "A programming language.");
+    fn snapshot_keeps_sixteen_recent_documents() {
+        let documents = (1..=MAX_RECENT_EXCHANGES + 1)
+            .map(|id| ExchangeDocument {
+                id: id as i64,
+                created_at: "2026-12-26T00:00:00Z".into(),
+                request: format!("Question {id}"),
+                answer: format!("Answer {id}"),
+                tool_backed: false,
+            })
+            .collect();
+        let snapshot = AgentContext::from_stored(documents);
+        assert_eq!(snapshot.messages.len(), 1 + 2 * MAX_RECENT_EXCHANGES);
+        assert_eq!(snapshot.messages[0].content, SYSTEM_PROMPT);
+        assert_eq!(snapshot.messages[1].content, "Question 2");
+        assert_eq!(snapshot.messages.last().unwrap().content, "Answer 17");
     }
 }

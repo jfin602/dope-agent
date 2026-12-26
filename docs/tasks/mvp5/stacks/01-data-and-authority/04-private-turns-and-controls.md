@@ -1,6 +1,6 @@
 # S1-P4 — private turns and new-store controls
 
-Status: prepared, not executed. Run only after S1-P3's single-authority gate and scoped commit are accepted and direct implementation is authorized; otherwise teach one bounded private-turn exercise and wait for the learner's attempt.
+Status: executed under explicit whole-stack authorization; see [S1-P4 receipt](../../qualification/stack-01-p04.md). The instructions below record this boundary's scope.
 
 ## Prompt
 

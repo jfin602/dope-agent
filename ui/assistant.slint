@@ -58,6 +58,7 @@ export component AssistantWindow inherits Window {
     in-out property <string> attachment-name: "";
     in-out property <bool> picking-attachment: false;
     in-out property <string> status: "";
+    in-out property <bool> private-next: false;
     in-out property <string> inference-state: "idle";
     in-out property <string> reply: "";
     in-out property <string> provisional-reply: "";
@@ -174,7 +175,7 @@ export component AssistantWindow inherits Window {
         border-radius: 3px;
         background: root.memory-open ? #ff7a1a : (memory-touch.has-hover ? #484848 : #262626);
         accessible-role: button;
-        accessible-label: root.memory-open ? "Close saved memory" : "Inspect saved memory";
+        accessible-label: root.memory-open ? "Close context" : "Inspect context";
         accessible-action-default => {
             if (root.inference-state != "approval") {
                 root.memory-open = !root.memory-open;
@@ -430,8 +431,8 @@ export component AssistantWindow inherits Window {
             y: root.memory-confirming ? 76px : 44px;
             width: parent.width - 20px;
             height: 18px;
-            text: root.memory-busy ? "Loading saved memory..." : root.memory-status;
-            color: #b4b4ae;
+                text: root.memory-busy ? "Loading context..." : root.memory-status;
+            color: #929eaf;
             font-size: 11px;
             overflow: elide;
         }
@@ -473,9 +474,9 @@ export component AssistantWindow inherits Window {
     }
 
     Text {
-        x: 14px;
-        y: root.height - root.composer-height - 30px;
-        width: root.attachment-name == "" ? root.width - 28px : root.width - 190px;
+        x: 18px;
+        y: root.height - 84px;
+        width: root.width - 155px;
         height: 19px;
         text: root.voice-state == "settling" ? root.voice-status : (root.inference-state == "approval" ? "Approve or deny this exact action (expires in 60s)" : (root.voice-state == "listening" ? "Listening... release to send" : (root.voice-state == "transcribing" ? "Transcribing..." : (root.voice-state == "synthesizing" || root.voice-state == "speaking" ? root.voice-status : (root.inference-state == "processing" ? "Waiting for the agent response..." : (root.voice-status != "" ? root.voice-status : root.status))))));
         color: root.voice-state == "error" || root.inference-state == "error" ? #f1a5a5 : #929eaf;
@@ -484,29 +485,14 @@ export component AssistantWindow inherits Window {
         overflow: elide;
     }
 
-    if root.attachment-name != "": Text {
-        x: root.width - 184px;
-        y: root.height - root.composer-height - 30px;
-        width: 152px;
-        height: 19px;
-        text: "Attached: " + root.attachment-name;
-        color: #ffb15c;
-        font-size: 11px;
-        overflow: elide;
-        vertical-alignment: center;
-    }
-
-    if root.attachment-name != "": Rectangle {
-        x: root.width - 29px;
-        y: root.height - root.composer-height - 28px;
-        width: 16px;
-        height: 16px;
-        background: #383838;
-        accessible-role: button;
-        accessible-label: "Remove attached file";
-        accessible-action-default => { root.clear-attachment(); }
-        Text { text: "×"; color: #efefec; font-size: 14px; horizontal-alignment: center; vertical-alignment: center; }
-        TouchArea { clicked => { root.clear-attachment(); } }
+    CheckBox {
+        x: root.width - 132px;
+        y: root.height - 84px;
+        width: 116px;
+        height: 20px;
+        text: "Private next";
+        checked <=> root.private-next;
+        enabled: root.inference-state != "processing" && root.inference-state != "approval";
     }
 
     Rectangle {

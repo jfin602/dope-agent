@@ -14,29 +14,16 @@ use std::{error::Error, io};
 
 use crate::config::AgentConfig;
 use crate::context::agent_context::{AgentContext, ChatMessage};
+use crate::context::engine::ContextEngine;
 use crate::protocol::{Response, TurnState};
 use crate::tools::read::ReadGrant;
 
 type AgentResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
 
-#[derive(Clone, Copy, Default)]
-pub(crate) struct TurnSelection<'a> {
-    pub(crate) read_path: Option<&'a Path>,
-    pub(crate) write_path: Option<&'a Path>,
-    pub(crate) model: Option<&'a str>,
-    pub(crate) image_path: Option<&'a Path>,
-}
-
-pub(crate) fn models(config: &AgentConfig) -> Vec<String> {
-    let mut available = vec![config.model.clone()];
-    if let Ok(listed) = provider::list_models(&config.endpoint) {
-        for model in listed {
-            if !available.contains(&model) {
-                available.push(model);
-            }
-        }
-    }
-    available
+/// Turn identity and privacy travel together so all Ask variants share settlement rules.
+struct AskMode {
+    turn_id: Option<u64>,
+    private: bool,
 }
 
 pub(crate) fn memory_list(config: &AgentConfig, before_id: Option<i64>) -> io::Result<Response> {
@@ -112,10 +99,32 @@ pub(crate) fn ask_selected(
     ask_selected_context(
         config,
         prompt,
-        TurnSelection {
-            read_path,
-            write_path,
-            ..TurnSelection::default()
+        read_path,
+        write_path,
+        AskMode {
+            turn_id: None,
+            private: false,
+        },
+        confirm,
+        &mut |_| Ok(()),
+    )
+}
+
+pub(crate) fn ask_private(
+    config: &AgentConfig,
+    prompt: &str,
+    read_path: Option<&Path>,
+    write_path: Option<&Path>,
+    confirm: &mut dyn FnMut(&str) -> io::Result<bool>,
+) -> AgentResult<String> {
+    ask_selected_inner(
+        config,
+        prompt,
+        read_path,
+        write_path,
+        AskMode {
+            turn_id: None,
+            private: true,
         },
         confirm,
     )
@@ -144,10 +153,34 @@ pub(crate) fn ask_selected_stream(
         config,
         turn_id,
         prompt,
-        TurnSelection {
-            read_path,
-            write_path,
-            ..TurnSelection::default()
+        read_path,
+        write_path,
+        AskMode {
+            turn_id: Some(turn_id),
+            private: false,
+        },
+        confirm,
+        on_answer,
+    )
+}
+
+pub(crate) fn ask_private_stream(
+    config: &AgentConfig,
+    turn_id: u64,
+    prompt: &str,
+    read_path: Option<&Path>,
+    write_path: Option<&Path>,
+    confirm: &mut dyn FnMut(&str) -> io::Result<bool>,
+    on_answer: &mut dyn FnMut(&str) -> io::Result<()>,
+) -> AgentResult<String> {
+    ask_selected_inner(
+        config,
+        prompt,
+        read_path,
+        write_path,
+        AskMode {
+            turn_id: Some(turn_id),
+            private: true,
         },
         confirm,
         on_answer,
@@ -168,23 +201,21 @@ pub(crate) fn ask_selected_stream_context(
 fn ask_selected_inner(
     config: &AgentConfig,
     prompt: &str,
-    selection: TurnSelection<'_>,
-    turn_id: Option<u64>,
+    read_path: Option<&Path>,
+    write_path: Option<&Path>,
+    mode: AskMode,
     confirm: &mut dyn FnMut(&str) -> io::Result<bool>,
     on_answer: &mut dyn FnMut(&str) -> io::Result<()>,
 ) -> AgentResult<String> {
-    let TurnSelection {
-        read_path,
-        write_path,
-        model,
-        image_path,
-    } = selection;
+    let AskMode { turn_id, private } = mode;
     let _turn_guard = TURN_LOCK
         .lock()
         .map_err(|_| io::Error::other("Agent turn lock poisoned"))?;
     let lease = turn_id.map(TurnLease::start).transpose()?;
     let cancelled = lease.as_ref().map(|lease| lease.cancelled.as_ref());
     ensure_active(cancelled)?;
+    // This instance is scoped to one request and cannot see or mutate normal records.
+    let mut private_engine = private.then(ContextEngine::transient).transpose()?;
     let local_capabilities =
         capability_question(prompt) || (read_path.is_none() && file_open_request(prompt));
     let mut grant = if local_capabilities {
@@ -221,11 +252,14 @@ fn ask_selected_inner(
     let tool_turn = !local_capabilities
         && (grant.is_some() || write_path.is_some() || inspect_enabled || open_enabled);
     let messages = {
-        let exchanges = config
-            .engine
-            .lock()
-            .map_err(|_| io::Error::other("Context engine lock poisoned"))?
-            .recent_exchanges()?;
+        let exchanges = match private_engine.as_ref() {
+            Some(engine) => engine.recent_exchanges()?,
+            None => config
+                .engine
+                .lock()
+                .map_err(|_| io::Error::other("Context engine lock poisoned"))?
+                .recent_exchanges()?,
+        };
         let history = AgentContext::from_stored(exchanges);
         if tool_turn {
             history.build_tool_prompt(&selected_prompt, &config.budget)?
@@ -278,12 +312,16 @@ fn ask_selected_inner(
         .into());
     }
     if persistable {
-        config
-            .engine
-            .lock()
-            .map_err(|_| io::Error::other("Context engine lock poisoned"))?
-            .commit_exchange(prompt, &answer, tool_turn)
-            .map_err(|error| io::Error::other(format!("Context commit failed: {error}")))?;
+        if let Some(engine) = private_engine.as_mut() {
+            engine.commit_exchange(prompt, &answer, tool_turn)?;
+        } else {
+            config
+                .engine
+                .lock()
+                .map_err(|_| io::Error::other("Context engine lock poisoned"))?
+                .commit_exchange(prompt, &answer, tool_turn)
+                .map_err(|error| io::Error::other(format!("Context commit failed: {error}")))?;
+        }
     }
     Ok(answer)
 }
@@ -1297,6 +1335,151 @@ mod tests {
         assert_eq!(records.len(), 2);
         assert_eq!(records[0].request, "first question");
         assert_eq!(records[1].answer, "second answer");
+    }
+
+    #[test]
+    fn private_text_and_streamed_turns_cannot_cross_normal_context() {
+        for persistent in [false, true] {
+            let dir = private_tempdir();
+            let path = dir.path().join("memory.db");
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let config = if persistent {
+                enabled_config(&listener, &path)
+            } else {
+                test_config(&listener)
+            };
+            config
+                .engine
+                .lock()
+                .unwrap()
+                .commit_exchange("normal seed", "NORMAL_SECRET", false)
+                .unwrap();
+            let server = thread::spawn(move || {
+                for round in 0..3 {
+                    let (mut wire, _) = listener.accept().unwrap();
+                    let request = mock_request(&mut wire);
+                    let encoded = request.to_string();
+                    if round < 2 {
+                        assert!(!encoded.contains("NORMAL_SECRET"));
+                        assert!(!encoded.contains("normal seed"));
+                    } else {
+                        assert!(encoded.contains("NORMAL_SECRET"));
+                        assert!(!encoded.contains("PRIVATE_TEXT_SECRET"));
+                        assert!(!encoded.contains("PRIVATE_VOICE_SECRET"));
+                    }
+                    if round == 1 {
+                        assert_eq!(request["stream"], true);
+                        let event = serde_json::json!({"choices":[{"index":0,"delta":{"content":"PRIVATE_VOICE_SECRET"},"finish_reason":"stop"}]});
+                        let body = format!("data: {event}\n\ndata: [DONE]\n\n");
+                        write!(wire, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+                    } else {
+                        let answer = if round == 0 {
+                            "PRIVATE_TEXT_SECRET"
+                        } else {
+                            "normal final"
+                        };
+                        mock_response(&mut wire, "200 OK", &text_reply(answer).to_string());
+                    }
+                }
+            });
+            assert_eq!(
+                ask_private(&config, "private text question", None, None, &mut |_| Ok(
+                    false
+                ))
+                .unwrap(),
+                "PRIVATE_TEXT_SECRET"
+            );
+            assert_eq!(
+                ask_private_stream(
+                    &config,
+                    if persistent { 95_001 } else { 95_002 },
+                    "private voice question",
+                    None,
+                    None,
+                    &mut |_| Ok(false),
+                    &mut |_| Ok(())
+                )
+                .unwrap(),
+                "PRIVATE_VOICE_SECRET"
+            );
+            assert_eq!(ask(&config, "next normal").unwrap(), "normal final");
+            server.join().unwrap();
+            let records = config.engine.lock().unwrap().recent_exchanges().unwrap();
+            assert_eq!(records.len(), 2);
+            assert_eq!(records[0].answer, "NORMAL_SECRET");
+            assert_eq!(records[1].answer, "normal final");
+            if persistent {
+                drop(config);
+                let restarted = crate::context::engine::ContextEngine::open_at(&path).unwrap();
+                assert_eq!(restarted.recent_exchanges().unwrap().len(), 2);
+                assert!(
+                    !fs::read(&path)
+                        .unwrap()
+                        .windows(b"PRIVATE_TEXT_SECRET".len())
+                        .any(|w| w == b"PRIVATE_TEXT_SECRET")
+                );
+            } else {
+                assert!(!path.exists());
+            }
+        }
+    }
+
+    #[test]
+    fn private_cancel_and_denied_action_leave_normal_engine_unchanged() {
+        let dir = private_tempdir();
+        let path = dir.path().join("memory.db");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut config = enabled_config(&listener, &path);
+        config.stream_reasoning_effort = Some("none".into());
+        config
+            .engine
+            .lock()
+            .unwrap()
+            .commit_exchange("kept", "normal fact", false)
+            .unwrap();
+        let server = thread::spawn(move || {
+            let (mut wire, _) = listener.accept().unwrap();
+            let request = mock_request(&mut wire);
+            assert_eq!(request["stream"], true);
+            assert!(!request.to_string().contains("normal fact"));
+            let event = serde_json::json!({"choices":[{"index":0,"delta":{"content":"private answer"},"finish_reason":"stop"}]});
+            let body = format!("data: {event}\n\ndata: [DONE]\n\n");
+            write!(wire, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            for round in 0..2 {
+                let (mut wire, _) = listener.accept().unwrap();
+                let request = mock_request(&mut wire);
+                assert!(!request.to_string().contains("normal fact"));
+                let response = if round == 0 {
+                    tool_call("open", r#"{"kind":"url","url":"https://example.com"}"#)
+                } else {
+                    text_reply("I did not open it")
+                };
+                mock_response(&mut wire, "200 OK", &response.to_string());
+            }
+        });
+        let cancelled = ask_private_stream(
+            &config,
+            96_001,
+            "private voice",
+            None,
+            None,
+            &mut |_| panic!("No action"),
+            &mut |_| {
+                assert_eq!(cancel_turn(96_001), TurnState::CancelRequested);
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(cancelled.to_string().contains("cancelled"));
+        assert_eq!(turn_status(96_001), TurnState::Settled);
+        let denied =
+            ask_private(&config, "Open the website", None, None, &mut |_| Ok(false)).unwrap();
+        assert!(denied.contains("User denied"));
+        server.join().unwrap();
+        let records = config.engine.lock().unwrap().recent_exchanges().unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].answer, "normal fact");
+        assert_eq!(stored_rows(&path).len(), 1);
     }
 
     #[test]

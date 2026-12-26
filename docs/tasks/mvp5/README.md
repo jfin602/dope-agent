@@ -1,8 +1,8 @@
 # MVP 5 — context and memory prompt stacks
 
-Status: architecture approved; the five-stack delivery plan is prepared and the S1-P1 documentation gate is recorded. No MVP 5 implementation or source qualification gate is claimed. The owner reports MVP 4 complete; reconcile older course and qualification wording against its receipts separately, without retroactively marking learner exercises passed.
+Status: architecture approved; Stack 1 is implemented and source-qualified in separate S1-P1 through P4 boundary receipts. Later stacks, live-model, desktop and installed qualification remain open. Historical learner exercises are not retroactively marked passed.
 
-Start with the [five-stack roadmap](ROADMAP.md). Use the [grand orchestrator](GRAND-ORCHESTRATOR.md) to select, check, and close **one prompt boundary at a time**. [Stack 1 — data and authority](stacks/01-data-and-authority/README.md) is the only expanded stack so far. Preparing these prompts does not authorize their implementation.
+Start with the [five-stack roadmap](ROADMAP.md). Use the [grand orchestrator](GRAND-ORCHESTRATOR.md) to select, check, and close **one prompt boundary at a time**. [Stack 1 — data and authority](stacks/01-data-and-authority/README.md) is the only expanded stack so far. Later prompt preparation does not authorize its implementation.
 
 The original eight task drafts below remain as historical design reference. Their v1 migration and five-exchange parity instructions are superseded by the accepted Stack 1 contract; do not execute the drafts as prompts. Later stacks will split their mixed scopes before implementation.
 

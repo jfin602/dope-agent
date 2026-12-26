@@ -1,14 +1,14 @@
 # Memory and model context
 
-**Current source:** the daemon keeps at most five exchanges in working memory and builds a bounded model prompt with the complete latest request. With explicit opt-in, it saves completed successful exchanges in SQLite and restores the newest five at startup. The owner can inspect bounded previews and delete one saved exchange through CLI or the optional Slint inspector. See [ARCHITECTURE.md](ARCHITECTURE.md).
+**Current source:** one version-5 SQLite context engine owns normal completed exchanges. It uses the locked `memory.db` only with explicit opt-in and otherwise uses `:memory:`. A prompt snapshot selects up to sixteen recent exchanges while preserving the complete latest request. CLI and Slint expose bounded new-document previews and one-ID forget; explicit private text and streamed voice turns use disposable engines. See [ARCHITECTURE.md](ARCHITECTURE.md) and the [Stack 1 receipts](tasks/mvp5/qualification/).
 
-**MVP 3:** basic local transcript persistence follows the desktop and safe-action slices. Successful user/assistant pairs are saved atomically in SQLite at `~/.config/dope-agent/memory.db`; a recent, bounded window is restored at startup; simple inspect and delete controls are present. Failed or cancelled turns are not recorded as successful exchanges. The existing prompt budget still applies. The first retention limit is 500 complete pairs and storage failures surface clearly.
+**Historical MVP 3:** basic local transcript persistence saved successful user/assistant pairs at `~/.config/dope-agent/memory.db` with a five-pair working buffer. Its original gates and receipts remain historical evidence; the owner released that schema and data as disposable placeholders for Stack 1.
 
-**MVP 5 — unified context engine (owner-approved 2026-12-26, not implemented):** one authoritative SQLite hybrid document-relational system for every memory and context category, including permissioned desktop observations. The owner later designated v1 transcript data and the five-exchange buffer as disposable placeholders. Build a fresh schema and retire the independent conversation buffer; reject an existing legacy file without changing it until a separate operator action. The [context contract](CONTEXT.md) defines ingestion, retrieval, prompt assembly, scheduling and screen grounding; this document governs storage and memory lifecycle. MVP 4 voice and text continue to share the existing daemon. Embeddings remain optional pending measured benefit; no separate memory database.
+**MVP 5 — unified context engine (Stack 1 source-qualified):** the fresh exchange schema and single normal authority are implemented; v1 is rejected unchanged until an explicit operator retirement. Other document kinds, indexed recall, provenance, permissioned observation and scheduling remain future stacks. The [context contract](CONTEXT.md) defines those gates. Embeddings remain optional pending measured benefit; no separate memory database.
 
 ## User experience and invariants
 
-The assistant is one continuous experience, not a list of chats. Summoning or dismissing the popup never selects, creates or destroys a context. In MVP 1, this is the daemon's five-exchange working history; in MVP 3, recent successful history can be restored after restart. Later, topic and episode IDs may allow unrelated discussions to be suspended and resumed without a user-facing chat selector. Fresh context is not deletion; forgetting is a distinct operation.
+The assistant is one continuous experience, not a list of chats. Summoning or dismissing the popup never selects, creates or destroys a context. Normal context now comes from the daemon-owned engine; enabled exchanges survive restart. Later, topic and episode IDs may allow unrelated discussions to be suspended and resumed without a user-facing chat selector. Fresh context is not deletion; forgetting is a distinct operation.
 
 Persistent data is not the model's context window. Rust builds a new bounded request for each turn. Recall is best-effort and should acknowledge uncertainty instead of inventing history.
 
@@ -21,9 +21,9 @@ Persistent data is not the model's context window. Rust builds a new bounded req
 | Semantic | User-stated facts/preferences, corrected facts, learned project knowledge with provenance | Durable until expiry, correction or deletion; inferred facts marked uncertain |
 | Environmental | Opt-in active app and event-driven screen interpretations, user-selected evidence | Raw images transient; permitted minimized observations may persist only with explicit storage permission |
 
-### Current v1 storage and behavior (historical baseline until replaced)
+### Historical v1 storage and behavior (retired from source)
 
-The following describes implemented v1, not the future authority model. Preserve its acceptance history and protections.
+The following describes the former implementation. Its acceptance history remains evidence for that revision, not a claim about the current source.
 
 Approved storage location: `memory.db` lives alongside `config.env` in the single persistent agent home at `~/.config/dope-agent/` (not in a separate `~/.local/share` tree). See [CONFIG.md](CONFIG.md). The database is created and opened at startup only when `DOPE_MEMORY_ENABLED=true`; the default is off. Explicit list/delete commands can open an existing database while new writes are disabled, and never create one.
 
@@ -39,13 +39,7 @@ Deletion prevents a record from returning through live context or normal restart
 
 MVP 3 persistence uses SQLite through `rusqlite`, transactions and the smallest schema needed for successful exchanges and deletion. MVP 5 replaces this dual authority with a fresh unified document engine and adds indexed lookup and SQLite FTS5 because relevance-based recall is a core requirement. V1 data and its retention rule are not imported as product requirements; the source's historical checks and receipts still describe v1. Local embeddings are optional only after benchmark evidence. Derived indexes are rebuildable and not authoritative memory. No remote vector DB is needed.
 
-## Selected project-brain isolation contract (2026-12-27; not implemented)
-
-Per [PROJECTS.md](PROJECTS.md), the general brain retains `~/.config/dope-agent/memory.db` (or `:memory:` when general persistence disabled); creating a named project deliberately allocates `~/.config/dope-agent/projects/<stable-id>/memory.db` with the **same schema and lifecycle**. Each project has its own durable exchanges, FTS, lessons, episodes, summaries, sources, revisions and retention. No project record is automatically copied to global, another project, or a common transcript. The same configured model, speech and daemon serve every brain; selected brain ID is part of trusted Rust state, not a model tool argument. Memory inspect/delete/correct/forget commands must identify the active brain in the UI and bind both brain ID and record ID.
-
-The existing global five-exchange `AgentContext` is **not isolation-safe** if reused while switching databases. Replace it with correctly partitioned state before enabling selection; no shared mutable history across brain boundaries. Bind queued events, tool approvals, voice streams and maintenance to brain ID + epoch to reject late contamination. Project registration metadata files are not an alternate memory store. Creation of a project is a visible persistence opt-in regardless of the general `DOPE_MEMORY_ENABLED` flag; private turns are still temporary and project raw source is not automatically persisted. Separate files reduce accidental cross-contamination but do not provide encryption, cryptographic erasure or corruption-proof storage.
-
-## Selected MVP 5 document model (not implemented)
+## Selected MVP 5 document model (exchange kind implemented; other kinds planned)
 
 Use bundled SQLite through existing rusqlite. One primary document collection is the initial design, with typed Rust payloads serialized as JSON (SQLite JSONB only if measured or needed and verified against the bundled version). Keep required metadata relational and indexed; use additional relational tables for evidence edges, revisions, and bounded maintenance as needed. FTS5 is a rebuildable derived index, not authoritative data. No external database or mandatory embeddings.
 
@@ -78,7 +72,7 @@ Follow [CONTEXT.md](CONTEXT.md): retrieve deterministically by scope, recency, l
 
 ## MVP 2 transient tool context (implemented for four tools)
 
-A tool-using turn contains an assistant `tool_calls` message and a matching `role: "tool"` result for every call ID. Those messages stay in a temporary, budgeted **current-turn** transcript. Working `AgentContext` retains only complete user/assistant pairs. Earlier tool-backed exchanges are excluded from later tool-enabled requests, while normal chat history remains available. Raw tool results are not stored in working history. A selected-file result is re-read for each new request and marked if truncated.
+A tool-using turn contains an assistant `tool_calls` message and a matching `role: "tool"` result for every call ID. Those messages stay in a temporary, budgeted **current-turn** transcript. The context engine stores only eligible completed user/assistant exchange documents; the prompt formatter creates an immutable snapshot from them. Earlier tool-backed exchanges are excluded from later tool-enabled requests, while normal chat history remains available. Raw tool results are not stored. A selected-file result is re-read for each new request and marked if truncated.
 
 Advertised schemas, call JSON, result messages, formatting overhead and reserved output all consume context. Bound tool rounds, total calls and result size. If a necessary call/result pair cannot fit, report a clear error rather than silently dropping protocol messages; explicit partial file reads must identify truncation. Tool outputs and file contents are untrusted data and not authority for new tool calls. Tool grants/approvals are Rust state, not part of LLM history.
 

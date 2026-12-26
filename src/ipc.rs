@@ -419,6 +419,25 @@ fn handle_client(
                 }
             }
 
+            Ok(Request::PrivateAsk {
+                prompt,
+                read_path,
+                write_path,
+            }) => {
+                match crate::inference::ask_private(
+                    &config,
+                    &prompt,
+                    read_path.as_deref().map(Path::new),
+                    write_path.as_deref().map(Path::new),
+                    &mut |summary| approval(&mut stream, summary),
+                ) {
+                    Ok(text) => Response::Message { text },
+                    Err(error) => Response::Error {
+                        message: format!("Private request failed: {error}"),
+                    },
+                }
+            }
+
             Ok(Request::AskStream {
                 turn_id,
                 prompt,
@@ -438,12 +457,33 @@ fn handle_client(
                         &config,
                         turn_id,
                         &prompt,
-                        crate::inference::TurnSelection {
-                            read_path: read_path.as_deref().map(Path::new),
-                            write_path: write_path.as_deref().map(Path::new),
-                            model: model.as_deref(),
-                            image_path: image_path.as_deref().map(Path::new),
-                        },
+                        read_path.as_deref(),
+                        write_path.as_deref(),
+                        false,
+                    );
+                }
+            }
+
+            Ok(Request::PrivateAskStream {
+                turn_id,
+                prompt,
+                read_path,
+                write_path,
+            }) => {
+                if turn_id == 0 {
+                    Response::Error {
+                        message: "Invalid stream turn ID".into(),
+                    }
+                } else {
+                    stream.set_write_timeout(Some(Duration::from_secs(60)))?;
+                    return stream_ask(
+                        &mut stream,
+                        &config,
+                        turn_id,
+                        &prompt,
+                        read_path.as_deref(),
+                        write_path.as_deref(),
+                        true,
                     );
                 }
             }
@@ -463,7 +503,7 @@ fn handle_client(
                         message: "Memory ID must be positive".into(),
                     }
                 } else {
-                    match approval(&mut stream, &format!("Delete saved exchange #{id}")) {
+                    match approval(&mut stream, &format!("Forget context exchange #{id}")) {
                         Ok(true) => match crate::inference::memory_delete(&config, id) {
                             Ok(response) => response,
                             Err(error) => Response::Error {
@@ -471,10 +511,10 @@ fn handle_client(
                             },
                         },
                         Ok(false) => Response::Error {
-                            message: "Memory deletion cancelled".into(),
+                            message: "Context forget cancelled".into(),
                         },
                         Err(error) => Response::Error {
-                            message: format!("Memory deletion not approved: {error}"),
+                            message: format!("Context forget not approved: {error}"),
                         },
                     }
                 }
@@ -540,29 +580,46 @@ fn stream_ask(
     config: &AgentConfig,
     turn_id: u64,
     prompt: &str,
-    selection: crate::inference::TurnSelection<'_>,
+    read_path: Option<&str>,
+    write_path: Option<&str>,
+    private: bool,
 ) -> io::Result<()> {
     let wire = RefCell::new(stream);
     let next = Cell::new(0_u64);
     let started = Instant::now();
     let first_answer = Cell::new(false);
-    let result = crate::inference::ask_selected_stream_context(
-        config,
-        turn_id,
-        prompt,
-        selection,
-        &mut |summary| approval(&mut wire.borrow_mut(), summary),
-        &mut |text| {
-            if !first_answer.replace(true) {
-                tracing::debug!(
-                    turn_id,
-                    elapsed_ms = started.elapsed().as_millis(),
-                    "First classified answer delta"
-                );
-            }
-            stream_chunks(&mut wire.borrow_mut(), turn_id, &next, text, false)
-        },
-    );
+    let mut confirm = |summary: &str| approval(&mut wire.borrow_mut(), summary);
+    let mut on_answer = |text: &str| {
+        if !first_answer.replace(true) {
+            tracing::debug!(
+                turn_id,
+                elapsed_ms = started.elapsed().as_millis(),
+                "First classified answer delta"
+            );
+        }
+        stream_chunks(&mut wire.borrow_mut(), turn_id, &next, text, false)
+    };
+    let result = if private {
+        crate::inference::ask_private_stream(
+            config,
+            turn_id,
+            prompt,
+            read_path.map(Path::new),
+            write_path.map(Path::new),
+            &mut confirm,
+            &mut on_answer,
+        )
+    } else {
+        crate::inference::ask_selected_stream(
+            config,
+            turn_id,
+            prompt,
+            read_path.map(Path::new),
+            write_path.map(Path::new),
+            &mut confirm,
+            &mut on_answer,
+        )
+    };
     tracing::debug!(
         turn_id,
         elapsed_ms = started.elapsed().as_millis(),
@@ -611,11 +668,14 @@ fn request_stream_at_with_approval(
     on_approval: &mut dyn FnMut(&str, &str) -> io::Result<bool>,
     on_delta: &mut dyn FnMut(&str) -> io::Result<()>,
 ) -> io::Result<Response> {
-    let Request::AskStream { turn_id, .. } = command else {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "Expected streaming Ask",
-        ));
+    let turn_id = match command {
+        Request::AskStream { turn_id, .. } | Request::PrivateAskStream { turn_id, .. } => turn_id,
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Expected streaming Ask",
+            ));
+        }
     };
     let mut stream = UnixStream::connect(path)?;
     stream.set_read_timeout(Some(Duration::from_secs(180)))?;
@@ -702,6 +762,7 @@ fn request_at_with_approval(
         Request::Ask { .. }
         | Request::AskWithFile { .. }
         | Request::AskWithSelection { .. }
+        | Request::PrivateAsk { .. }
         | Request::MemoryDelete { .. } => Duration::from_secs(180),
         _ => Duration::from_secs(5),
     };
@@ -1490,7 +1551,7 @@ mod tests {
             &Request::MemoryDelete { id: 1 },
             &server.socket.path,
             &mut |_, summary| {
-                assert_eq!(summary, "Delete saved exchange #1");
+                assert_eq!(summary, "Forget context exchange #1");
                 Ok(true)
             },
         )
@@ -1513,6 +1574,34 @@ mod tests {
         drop(server);
         fs::write(&path, "invalid SQLite bytes").unwrap();
         assert!(ContextEngine::open_existing_at(&path).is_err());
+    }
+
+    #[test]
+    fn private_ipc_text_and_stream_use_isolated_context() {
+        let server = RunningServer::with_config(test_config());
+        let question = "Can you open files?";
+        assert!(matches!(server.request(&Request::PrivateAsk {
+            prompt: question.into(), read_path: None, write_path: None,
+        }), Response::Message { text } if text.contains("No read file is selected")));
+        let streamed = request_stream_at_with_approval(
+            &Request::PrivateAskStream {
+                turn_id: 97_001,
+                prompt: question.into(),
+                read_path: None,
+                write_path: None,
+            },
+            &server.socket.path,
+            &mut |_, _| panic!("No action requested"),
+            &mut |_| Ok(()),
+        )
+        .unwrap();
+        assert!(
+            matches!(streamed, Response::Message { text } if text.contains("No read file is selected"))
+        );
+        assert!(
+            matches!(server.request(&Request::MemoryList { before_id: None }),
+            Response::MemoryPage { entries, .. } if entries.is_empty())
+        );
     }
 
     #[test]
