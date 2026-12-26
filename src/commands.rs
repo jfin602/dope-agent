@@ -1,4 +1,4 @@
-use crate::protocol::{Request, Response};
+use crate::protocol::{ObservationAction, ObservationScope, ObservationStatus, Request, Response};
 use std::io::{self, IsTerminal, Write};
 use std::process::ExitCode;
 
@@ -7,10 +7,27 @@ pub fn ipc_action(request: Request) -> ExitCode {
         Request::MemoryDelete { id } => Some(*id),
         _ => None,
     };
+    let observation_grant = matches!(
+        &request,
+        Request::ObservationChange {
+            action: ObservationAction::Grant { .. },
+            ..
+        }
+    );
     match crate::ipc::request_with_approval(&request, &mut |_, summary| {
         if let Some(id) = delete_id {
             if summary != format!("Forget context document #{id}") || !io::stdin().is_terminal() {
                 eprintln!("Forgetting context requires an interactive terminal confirmation.");
+                return Ok(false);
+            }
+            eprint!("{summary}? Type yes to confirm: ");
+            io::stderr().flush()?;
+            let mut answer = String::new();
+            return Ok(io::stdin().read_line(&mut answer)? > 0 && answer.trim() == "yes");
+        }
+        if observation_grant {
+            if !io::stdin().is_terminal() {
+                eprintln!("Screen observation requires an interactive terminal confirmation.");
                 return Ok(false);
             }
             eprint!("{summary}? Type yes to confirm: ");
@@ -36,6 +53,11 @@ pub fn ipc_action(request: Request) -> ExitCode {
 
         Ok(Response::Message { text }) => {
             println!("{text}");
+            ExitCode::SUCCESS
+        }
+
+        Ok(Response::ObservationStatus { status }) => {
+            println!("{}", observation_status_text(&status));
             ExitCode::SUCCESS
         }
 
@@ -96,8 +118,7 @@ pub fn ipc_action(request: Request) -> ExitCode {
             | Response::SpeechTranscript { .. }
             | Response::SpeechAudio { .. }
             | Response::SpeechCancelled { .. }
-            | Response::SpeechError { .. }
-            | Response::ObservationStatus { .. },
+            | Response::SpeechError { .. },
         ) => ExitCode::FAILURE,
 
         Ok(Response::Error { message }) => {
@@ -110,6 +131,49 @@ pub fn ipc_action(request: Request) -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+pub(crate) fn observation_status_text(status: &ObservationStatus) -> String {
+    let scope = match &status.scope {
+        Some(ObservationScope::Window { id }) => format!("window #{id}"),
+        Some(ObservationScope::Display { name }) => format!("display {name}"),
+        None => "none".to_owned(),
+    };
+    let excluded = if status.excluded_apps.is_empty() {
+        "none".to_owned()
+    } else {
+        status.excluded_apps.join(", ")
+    };
+    format!(
+        "Screen observation: {:?}; scope: {scope}; excluded apps: {excluded}; expires in: {}; capture supported: {}; interpretation storage: off; epoch: {}",
+        status.phase,
+        status.expires_in_seconds.map_or_else(
+            || "none".into(),
+            |seconds| {
+                if seconds == 0 {
+                    "under 1 second".into()
+                } else {
+                    format!("{seconds} seconds")
+                }
+            }
+        ),
+        status.capture_supported,
+        status.epoch
+    )
+}
+
+/// Read the current daemon epoch once; a concurrent change fails instead of retrying consent.
+pub(crate) fn observation_action(action: ObservationAction) -> ExitCode {
+    let status =
+        crate::ipc::request_with_approval(&Request::ObservationStatus, &mut |_, _| Ok(false));
+    let Ok(Response::ObservationStatus { status }) = status else {
+        eprintln!("Could not read current screen observation status.");
+        return ExitCode::FAILURE;
+    };
+    ipc_action(Request::ObservationChange {
+        expected_epoch: status.epoch,
+        action,
+    })
 }
 
 pub fn memory_delete(id: i64) -> ExitCode {
@@ -135,6 +199,9 @@ pub fn help() {
             "memory delete <id>     Forget a document and dependent corrections (confirmation required)\n",
             "voice status            Show configured local speech capability\n",
             "voice probe <wav>       Probe STT/TTS without microphone or playback\n",
+            "observe status         Show live screen permission\n",
+            "observe grant-window <id> <seconds> [excluded-app ...]  Confirm a selected X11 window\n",
+            "observe pause|resume|revoke  Change live screen permission\n",
             "ping     Check the agent connection\n",
             "uptime   Show agent uptime\n",
             "version  Show package version\n",

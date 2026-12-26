@@ -87,6 +87,7 @@ impl ObservationPolicy {
             }),
             // Stack 3 deliberately provides no interpretation-storage grant or write path.
             interpretation_storage_enabled: false,
+            capture_supported: false,
         })
     }
 
@@ -227,9 +228,9 @@ fn validate_scope(scope: &ObservationScope, excluded_apps: &[String]) -> io::Res
                 "Invalid display ID",
             ))
         }
-        ObservationScope::Display { .. } if !excluded_apps.is_empty() => Err(io::Error::new(
+        ObservationScope::Display { .. } => Err(io::Error::new(
             io::ErrorKind::Unsupported,
-            "Display capture cannot enforce app exclusions",
+            "Display capture is unavailable; select one X11 window",
         )),
         _ => Ok(()),
     }
@@ -254,17 +255,24 @@ mod tests {
     fn restart_off_and_stale_epoch_rejects_old_work() {
         let mut first = ObservationPolicy::with_epoch(100);
         assert_eq!(first.status().unwrap().phase, ObservationPhase::Off);
-        let lease_attempt = first.lease(&window());
-        assert!(lease_attempt.is_err());
+        let mut fake_capture_calls = 0;
+        if first.lease(&window()).is_ok() {
+            fake_capture_calls += 1;
+        }
+        assert_eq!(fake_capture_calls, 0);
         let armed = first.change(100, grant()).unwrap();
         assert_eq!(armed.phase, ObservationPhase::Armed);
         assert!(!armed.interpretation_storage_enabled);
+        assert!(!armed.capture_supported);
         let lease = first.lease(&window()).unwrap();
         assert!(first.change(100, grant()).is_err());
         first.change(armed.epoch, ObservationAction::Pause).unwrap();
         assert!(first.validate(&lease).is_err());
         let paused = first.status().unwrap();
-        assert!(first.lease(&window()).is_err());
+        if first.lease(&window()).is_ok() {
+            fake_capture_calls += 1;
+        }
+        assert_eq!(fake_capture_calls, 0);
         first
             .change(paused.epoch, ObservationAction::Resume)
             .unwrap();
@@ -281,12 +289,18 @@ mod tests {
             )
             .unwrap();
         assert!(first.validate(&lease).is_err());
-        assert!(first.lease(&window()).is_err());
+        if first.lease(&window()).is_ok() {
+            fake_capture_calls += 1;
+        }
+        assert_eq!(fake_capture_calls, 0);
         assert_eq!(changed.excluded_apps, ["other.app"]);
         first
             .change(changed.epoch, ObservationAction::Revoke)
             .unwrap();
-        assert!(first.lease(&window()).is_err());
+        if first.lease(&window()).is_ok() {
+            fake_capture_calls += 1;
+        }
+        assert_eq!(fake_capture_calls, 0);
         assert!(first.validate(&lease).is_err());
 
         let mut restarted = ObservationPolicy::with_epoch(900);

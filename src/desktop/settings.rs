@@ -7,11 +7,18 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::rc::Rc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
 use std::time::Duration;
 
 use super::{AssistantWindow, hotkey};
 use crate::config::{AgentConfig, AgentPaths, SettingsDraft};
-use crate::protocol::{Request, Response, SpeechRuntimeStatus};
+use crate::protocol::{
+    ObservationAction, ObservationPhase, ObservationScope, ObservationStatus, Request, Response,
+    SpeechRuntimeStatus,
+};
 use crate::voice::VoiceConfig;
 use crate::voice_capture::ReleaseLatch;
 
@@ -83,6 +90,84 @@ fn refresh_observed_status(window: slint::Weak<AssistantWindow>, endpoint: Strin
                 }.into());
             });
         });
+}
+
+fn show_observation_status(ui: &AssistantWindow, status: &ObservationStatus) {
+    let phase = observation_phase_label(status.phase);
+    ui.set_observation_phase(phase.into());
+    ui.set_observation_epoch(status.epoch.to_string().into());
+    let current = crate::commands::observation_status_text(status);
+    let error = ui.get_observation_error();
+    ui.set_observation_status(if error.is_empty() {
+        current.into()
+    } else {
+        format!("{error}\n{current}").into()
+    });
+}
+
+fn observation_phase_label(phase: ObservationPhase) -> &'static str {
+    match phase {
+        ObservationPhase::Off => "off",
+        ObservationPhase::Armed => "armed",
+        ObservationPhase::Capturing => "capturing",
+        ObservationPhase::SendingImage => "sending image",
+        ObservationPhase::Paused => "paused",
+        ObservationPhase::Expired => "expired",
+    }
+}
+
+/// Poll permission, not screen content, so a replaced client reads daemon truth.
+fn fetch_observation_status(window: slint::Weak<AssistantWindow>, generation: Arc<AtomicU64>) {
+    let id = generation.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+    let _ = std::thread::Builder::new()
+        .name("desktop-observation-status".into())
+        .spawn(move || {
+            let result =
+                crate::ipc::request_with_approval(&Request::ObservationStatus, &mut |_, _| {
+                    Ok(false)
+                });
+            let _ = window.upgrade_in_event_loop(move |ui| {
+                if generation.load(Ordering::Relaxed) != id || ui.get_observation_busy() {
+                    return;
+                }
+                match result {
+                    Ok(Response::ObservationStatus { status }) => {
+                        show_observation_status(&ui, &status)
+                    }
+                    Ok(Response::Error { message }) => {
+                        ui.set_observation_phase("unavailable".into());
+                        ui.set_observation_epoch("".into());
+                        ui.set_observation_status(
+                            format!("Screen status unavailable: {message}").into(),
+                        );
+                    }
+                    _ => {
+                        ui.set_observation_phase("unavailable".into());
+                        ui.set_observation_epoch("".into());
+                        ui.set_observation_status(
+                            "Screen status unavailable: agent not responding".into(),
+                        );
+                    }
+                }
+            });
+        });
+}
+
+fn schedule_observation_poll(window: slint::Weak<AssistantWindow>, generation: Arc<AtomicU64>) {
+    slint::Timer::single_shot(Duration::from_secs(2), move || {
+        if let Some(ui) = window.upgrade() {
+            if !ui.get_observation_busy() {
+                fetch_observation_status(window.clone(), generation.clone());
+            }
+            schedule_observation_poll(window, generation);
+        }
+    });
+}
+
+fn parse_window_id(raw: &str) -> io::Result<u32> {
+    raw.strip_prefix("0x")
+        .map_or_else(|| raw.parse::<u32>(), |hex| u32::from_str_radix(hex, 16))
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "Enter a valid X11 window ID"))
 }
 
 #[derive(Clone)]
@@ -273,6 +358,82 @@ pub(super) fn install(
     hotkey_origin: Arc<AtomicBool>,
     hotkey_release: Arc<Mutex<Option<ReleaseLatch>>>,
 ) {
+    let observation_generation = Arc::new(AtomicU64::new(0));
+    fetch_observation_status(window.as_weak(), observation_generation.clone());
+    schedule_observation_poll(window.as_weak(), observation_generation.clone());
+    let applied_generation = observation_generation.clone();
+    let observation_window = window.as_weak();
+    window.on_observation_action(move |name| {
+        let Some(ui) = observation_window.upgrade() else { return; };
+        if ui.get_observation_busy() { return; }
+        let Ok(expected_epoch) = ui.get_observation_epoch().parse::<u64>() else {
+            let message = "Screen status is stale or unavailable. Refresh before changing permission.";
+            ui.set_observation_error(message.into());
+            ui.set_observation_status(message.into());
+            return;
+        };
+        let action = match name.as_str() {
+            "grant" => {
+                let (Ok(id), Ok(seconds)) = (
+                    parse_window_id(&ui.get_observation_window_id()),
+                    ui.get_observation_seconds().parse::<u32>(),
+                ) else {
+                    let message = "Enter a valid window ID and duration in seconds.";
+                    ui.set_observation_error(message.into());
+                    ui.set_observation_status(message.into());
+                    return;
+                };
+                ObservationAction::Grant {
+                    scope: ObservationScope::Window { id },
+                    excluded_apps: ui.get_observation_excluded_apps().split(',')
+                        .map(str::trim).filter(|app| !app.is_empty()).map(str::to_owned).collect(),
+                    seconds,
+                }
+            }
+            "pause" => ObservationAction::Pause,
+            "resume" => ObservationAction::Resume,
+            "revoke" => ObservationAction::Revoke,
+            _ => return,
+        };
+        let expected_summary = if let ObservationAction::Grant { ref scope, ref excluded_apps, seconds } = action {
+            Some(format!(
+                "Allow on-demand screen observation of {scope:?} for {seconds} seconds; excluded apps: {}",
+                if excluded_apps.is_empty() { "none".to_owned() } else { excluded_apps.join(", ") }
+            ))
+        } else { None };
+        ui.set_observation_busy(true);
+        ui.set_observation_error("".into());
+        ui.set_observation_status("Updating screen permission...".into());
+        let id = observation_generation.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+        let result_window = observation_window.clone();
+        let result_generation = observation_generation.clone();
+        let spawn = std::thread::Builder::new().name("desktop-observation-change".into()).spawn(move || {
+            let result = crate::ipc::request_with_approval(
+                &Request::ObservationChange { expected_epoch, action },
+                &mut |_, summary| Ok(expected_summary.as_deref() == Some(summary)),
+            );
+            let _ = result_window.upgrade_in_event_loop(move |ui| {
+                if result_generation.load(Ordering::Relaxed) != id { return; }
+                ui.set_observation_busy(false);
+                match result {
+                    Ok(Response::ObservationStatus { status }) => show_observation_status(&ui, &status),
+                    Ok(Response::Error { message }) => {
+                        ui.set_observation_error(format!("Screen permission unchanged: {message}.").into());
+                        fetch_observation_status(ui.as_weak(), result_generation.clone());
+                    }
+                    other => {
+                        ui.set_observation_error(format!("Screen permission unavailable: {other:?}").into());
+                        fetch_observation_status(ui.as_weak(), result_generation.clone());
+                    }
+                }
+            });
+        });
+        if let Err(error) = spawn {
+            ui.set_observation_busy(false);
+            ui.set_observation_status(format!("Could not start screen permission request: {error}").into());
+        }
+    });
+
     let applied_window = window.as_weak();
     window.on_settings_restart_finished(move |restarted, error| {
         let Some(ui) = applied_window.upgrade() else {
@@ -317,6 +478,7 @@ pub(super) fn install(
             }
         }
         ui.set_settings_status("Saved and applied. Agent restarted.".into());
+        fetch_observation_status(ui.as_weak(), applied_generation.clone());
         refresh_observed_status(
             ui.as_weak(),
             AgentPaths::new()
@@ -340,6 +502,7 @@ pub(super) fn install(
         if ui.get_settings_busy() {
             return;
         }
+        ui.set_observation_confirming(false);
         ui.set_settings_status("Loading settings...".into());
         let result = AgentPaths::new()
             .map_err(io::Error::other)
@@ -502,6 +665,25 @@ pub(super) fn install(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn screen_status_has_distinct_visible_phases() {
+        assert_eq!(observation_phase_label(ObservationPhase::Off), "off");
+        assert_eq!(observation_phase_label(ObservationPhase::Armed), "armed");
+        assert_eq!(
+            observation_phase_label(ObservationPhase::Capturing),
+            "capturing"
+        );
+        assert_eq!(
+            observation_phase_label(ObservationPhase::SendingImage),
+            "sending image"
+        );
+        assert_eq!(observation_phase_label(ObservationPhase::Paused), "paused");
+        assert_eq!(
+            observation_phase_label(ObservationPhase::Expired),
+            "expired"
+        );
+    }
 
     #[test]
     fn only_installed_binary_with_account_home_and_runtime_may_restart() {

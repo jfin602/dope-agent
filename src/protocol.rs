@@ -209,6 +209,7 @@ pub struct ObservationStatus {
     pub excluded_apps: Vec<String>,
     pub expires_in_seconds: Option<u32>,
     pub interpretation_storage_enabled: bool,
+    pub capture_supported: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

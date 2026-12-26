@@ -23,7 +23,7 @@ use agent::Agent;
 use std::env;
 use std::process::ExitCode;
 
-use crate::protocol::Request;
+use crate::protocol::{ObservationAction, ObservationScope, Request};
 use tracing::error;
 
 fn main() -> ExitCode {
@@ -70,6 +70,46 @@ fn main() -> ExitCode {
         Some("ping") => commands::ipc_action(Request::Ping),
 
         Some("uptime") => commands::ipc_action(Request::Uptime),
+
+        Some("observe") => {
+            let args: Vec<String> = env::args().skip(2).collect();
+            match args.as_slice() {
+                [action] if action == "status" => commands::ipc_action(Request::ObservationStatus),
+                [action] if action == "pause" => {
+                    commands::observation_action(ObservationAction::Pause)
+                }
+                [action] if action == "resume" => {
+                    commands::observation_action(ObservationAction::Resume)
+                }
+                [action] if action == "revoke" => {
+                    commands::observation_action(ObservationAction::Revoke)
+                }
+                [action, raw_id, raw_seconds, excluded @ ..] if action == "grant-window" => {
+                    let id = raw_id
+                        .strip_prefix("0x")
+                        .map_or_else(|| raw_id.parse::<u32>(), |hex| u32::from_str_radix(hex, 16));
+                    match (id, raw_seconds.parse::<u32>()) {
+                        (Ok(id), Ok(seconds)) => {
+                            commands::observation_action(ObservationAction::Grant {
+                                scope: ObservationScope::Window { id },
+                                excluded_apps: excluded.to_vec(),
+                                seconds,
+                            })
+                        }
+                        _ => {
+                            eprintln!("Window ID and seconds must be valid positive numbers.");
+                            ExitCode::FAILURE
+                        }
+                    }
+                }
+                _ => {
+                    eprintln!(
+                        "Usage: dope-agent observe status | grant-window <id> <seconds> [excluded-app ...] | pause | resume | revoke. Display capture is unavailable."
+                    );
+                    ExitCode::FAILURE
+                }
+            }
+        }
 
         Some("voice") => {
             let args: Vec<String> = env::args().skip(2).collect();

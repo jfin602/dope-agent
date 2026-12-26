@@ -48,6 +48,7 @@ export component AssistantWindow inherits Window {
     callback voice-release();
     callback voice-cancel();
     callback open-settings();
+    callback observation-action(string);
     callback save-settings();
     callback settings-restart-finished(bool, string);
     focus-input => { input.focus(); }
@@ -77,6 +78,15 @@ export component AssistantWindow inherits Window {
     in-out property <bool> settings-open: false;
     in-out property <bool> settings-busy: false;
     in-out property <string> settings-status: "";
+    in-out property <string> observation-phase: "unavailable";
+    in-out property <string> observation-status: "Screen status unavailable.";
+    in-out property <string> observation-error: "";
+    in-out property <string> observation-epoch: "";
+    in-out property <string> observation-window-id: "";
+    in-out property <string> observation-excluded-apps: "";
+    in-out property <string> observation-seconds: "60";
+    in-out property <bool> observation-busy: false;
+    in-out property <bool> observation-confirming: false;
     in-out property <string> settings-model: "";
     in-out property <string> settings-endpoint: "";
     in-out property <string> settings-reasoning: "default";
@@ -148,6 +158,14 @@ export component AssistantWindow inherits Window {
             color: #efefec;
             font-size: 14px;
             font-weight: 700;
+        }
+
+        Text {
+            x: 52px;
+            y: 28px;
+            text: "Screen consent: " + root.observation-phase;
+            color: #929eaf;
+            font-size: 11px;
         }
     }
 
@@ -727,7 +745,29 @@ export component AssistantWindow inherits Window {
 
                 Text { text: "Memory"; color: #efefec; font-size: 13px; font-weight: 600; height: 22px; }
                 CheckBox { text: "Save completed exchanges"; checked <=> root.settings-memory-enabled; }
-                Text { text: "Save applies settings and restarts the agent."; color: #b4b4ae; font-size: 11px; height: 28px; wrap: word-wrap; }
+                Text { text: "Screen observation"; color: #f2f4f8; font-size: 13px; font-weight: 600; height: 22px; }
+                Text { text: root.observation-status; color: #c7d0df; font-size: 11px; height: 90px; wrap: word-wrap; }
+                Text { text: "Select one X11 window ID. Display scope is unsupported. Capture is unavailable until the native adapter is added."; color: #929eaf; font-size: 11px; height: 42px; wrap: word-wrap; }
+                SettingsTextField { label: "Selected X11 window ID (decimal or 0x hex)"; value <=> root.observation-window-id; }
+                SettingsTextField { label: "Excluded app IDs (comma-separated, optional)"; value <=> root.observation-excluded-apps; }
+                SettingsTextField { label: "Grant duration, seconds (1–900)"; value <=> root.observation-seconds; }
+                HorizontalLayout {
+                    height: 32px; spacing: 5px;
+                    Button { text: "Grant window"; enabled: !root.observation-busy && root.observation-epoch != ""; clicked => { root.observation-confirming = true; } }
+                    Button { text: "Pause"; enabled: !root.observation-busy && (root.observation-phase == "armed" || root.observation-phase == "capturing" || root.observation-phase == "sending image"); clicked => { root.observation-action("pause"); } }
+                    Button { text: "Resume"; enabled: !root.observation-busy && root.observation-phase == "paused"; clicked => { root.observation-action("resume"); } }
+                    Button { text: "Revoke"; enabled: !root.observation-busy && root.observation-epoch != ""; clicked => { root.observation-action("revoke"); } }
+                }
+                if root.observation-confirming: VerticalLayout {
+                    height: 70px; spacing: 4px;
+                    Text { text: "Allow window " + root.observation-window-id + " for " + root.observation-seconds + " seconds? Excluded: " + root.observation-excluded-apps; color: #f2f4f8; font-size: 11px; height: 32px; wrap: word-wrap; }
+                    HorizontalLayout { spacing: 5px;
+                        Button { text: "Cancel"; clicked => { root.observation-confirming = false; } }
+                        Button { text: "Confirm grant"; clicked => { root.observation-confirming = false; root.observation-action("grant"); } }
+                    }
+                }
+                Text { text: "Interpretation storage: off. Screen questions are transient."; color: #929eaf; font-size: 11px; height: 26px; wrap: word-wrap; }
+                Text { text: "Save applies settings and restarts the agent."; color: #929eaf; font-size: 11px; height: 28px; wrap: word-wrap; }
             }
         }
         Text {

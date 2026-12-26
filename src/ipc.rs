@@ -291,10 +291,18 @@ fn handle_client(
                 action,
             }) => {
                 // Do not hold the policy lock while waiting for the owner's confirmation.
-                let approved = if let ObservationAction::Grant { ref scope, .. } = action {
+                let approved = if let ObservationAction::Grant {
+                    ref scope,
+                    ref excluded_apps,
+                    seconds,
+                } = action
+                {
                     approval(
                         &mut stream,
-                        &format!("Allow on-demand screen observation of {scope:?}"),
+                        &format!(
+                            "Allow on-demand screen observation of {scope:?} for {seconds} seconds; excluded apps: {}",
+                            if excluded_apps.is_empty() { "none".to_owned() } else { excluded_apps.join(", ") }
+                        ),
                     )
                     .unwrap_or(false)
                 } else {
@@ -1618,8 +1626,13 @@ mod tests {
             },
         };
         assert!(matches!(server.request(&grant), Response::Error { .. }));
-        let armed =
-            request_at_with_approval(&grant, &server.socket.path, &mut |_, _| Ok(true)).unwrap();
+        let armed = request_at_with_approval(&grant, &server.socket.path, &mut |_, summary| {
+            assert!(summary.contains("Window { id: 42 }"));
+            assert!(summary.contains("60 seconds"));
+            assert!(summary.contains("secret.app"));
+            Ok(true)
+        })
+        .unwrap();
         let Response::ObservationStatus { status: armed } = armed else {
             panic!("missing grant status")
         };
@@ -1651,6 +1664,41 @@ mod tests {
         let uid = unsafe { libc::geteuid() };
         assert!(super::same_user_peer(&stream, uid));
         assert!(!super::same_user_peer(&stream, uid.wrapping_add(1)));
+    }
+
+    #[test]
+    fn observation_status_reopens_off_and_rejects_excessive_scope_input() {
+        use crate::protocol::{ObservationAction, ObservationPhase, ObservationScope};
+        let server = RunningServer::new();
+        let Response::ObservationStatus { status } = server.request(&Request::ObservationStatus)
+        else {
+            panic!("missing status")
+        };
+        let excessive = Request::ObservationChange {
+            expected_epoch: status.epoch,
+            action: ObservationAction::Grant {
+                scope: ObservationScope::Window { id: 10 },
+                excluded_apps: vec!["app".into(); 17],
+                seconds: 60,
+            },
+        };
+        assert!(matches!(
+            request_at_with_approval(&excessive, &server.socket.path, &mut |_, _| Ok(true))
+                .unwrap(),
+            Response::Error { .. }
+        ));
+        let Response::ObservationStatus { status: after } =
+            server.request(&Request::ObservationStatus)
+        else {
+            panic!("missing status")
+        };
+        assert_eq!(after.phase, ObservationPhase::Off);
+        assert_eq!(after.epoch, status.epoch);
+        drop(server);
+        let restarted = RunningServer::new();
+        assert!(
+            matches!(restarted.request(&Request::ObservationStatus), Response::ObservationStatus { status } if status.phase == ObservationPhase::Off && status.scope.is_none())
+        );
     }
 
     #[test]
