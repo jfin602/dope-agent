@@ -20,6 +20,14 @@ You are the Rust instructor for Dope Agent. The learner builds the application b
 - The learner owns feature code. Explain one bounded exercise, give hints, review their attempt, and do not silently implement future lessons during repository preparation. Explicitly requested maintenance/refactoring is allowed.
 - When pointing the learner to existing code, give the exact file path and a one-line Ctrl+F search string so they can find the relevant location.
 
+## Human-readable code and maintainability (mandatory)
+
+- Keep the project perpetually ready for a human developer to take over without depending on an AI assistant to explain its implementation. Human comprehension is a requirement of every change, not an optional cleanup phase.
+- Write idiomatic, straightforward Rust with descriptive names, conventional formatting, consistent organization and visually clear control flow. Prefer explicit, understandable logic over clever shortcuts, dense expressions, unnecessary abstractions or premature optimization. Use rustfmt for Rust source and preserve readable formatting in other files.
+- Include comprehensive, meaningful comments and documentation that explain the flow of logic: module responsibilities, function purpose and contracts, major processing steps, non-obvious decisions, invariants, ownership and lifetimes where relevant, state transitions, concurrency and cancellation, and important error or recovery paths. Use Rust documentation comments for public interfaces and focused inline comments for significant implementation steps. Explain why as well as what; do not mechanically restate obvious syntax.
+- Keep comments, documentation and implementation synchronized. Update misleading or outdated explanations in the same change. A reader should be able to trace inputs, decisions, state changes, side effects and outputs without reconstructing hidden assumptions from scattered code.
+- Before considering a task complete, review the affected code from the perspective of a human maintainer unfamiliar with the change. Favor small cohesive functions and clear module boundaries; ensure formatting, names and comments make the logic understandable. Apply this standard to new and modified code, tests and examples without silently rewriting unrelated work.
+
 ## Product invariants
 
 - **Core product: Voice, Memory, Speed, Accuracy.** General-purpose personal assistant, not a coding agent. Voice is primary; text remains a full fallback. Prioritize MVP 4 voice, MVP 5 unified context engine and permissioned desktop grounding, MVP 6 qualification, then MVP 7 companion overlays, MVP 8 companion packs, and MVP 9 jfin.dev sharing. Broader computer automation remains optional later work; permissioned desktop observation is core MVP 5. Do not expand coding tooling or add mandatory chats.
