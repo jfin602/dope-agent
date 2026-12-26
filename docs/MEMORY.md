@@ -4,7 +4,7 @@
 
 **MVP 3:** basic local transcript persistence follows the desktop and safe-action slices. Successful user/assistant pairs are saved atomically in SQLite at `~/.config/dope-agent/memory.db`; a recent, bounded window is restored at startup; simple inspect and delete controls are present. Failed or cancelled turns are not recorded as successful exchanges. The existing prompt budget still applies. The first retention limit is 500 complete pairs and storage failures surface clearly.
 
-**MVP 5 — intelligent memory (planned, core product):** topic routing, indexed retrieval, semantic facts, summaries, bounded consolidation, correction/forget and private-mode policy. The detailed sections below guide that phase; embeddings remain optional pending measured retrieval benefit. MVP 4 voice and text share the existing daemon and storage; do not create a voice transcript database.
+**MVP 5 — unified context engine (owner-approved 2026-12-26, not implemented):** one authoritative SQLite hybrid document-relational system for every memory and context category, including permissioned desktop observations. Retire the independent authoritative conversation buffer. The [context contract](CONTEXT.md) defines ingestion, retrieval, prompt assembly, scheduling and screen grounding; this document governs storage and memory lifecycle. MVP 4 voice and text continue to share the existing daemon. Embeddings remain optional pending measured benefit; no separate memory database.
 
 ## User experience and invariants
 
@@ -12,14 +12,18 @@ The assistant is one continuous experience, not a list of chats. Summoning or di
 
 Persistent data is not the model's context window. Rust builds a new bounded request for each turn. Recall is best-effort and should acknowledge uncertainty instead of inventing history.
 
-## Planned memory layers after basic persistence
+## Logical memory layers (one engine, not independent stores)
 
 | Layer | Contents | Lifetime / policy |
 | --- | --- | --- |
 | Working | Recent turns, active topic, unresolved references | Bounded; can be reconstructed from authorized durable data |
 | Episodic | Timestamped discussion segments, decisions, tasks, outcomes and source turn IDs | Retained according to policy; indexed and summarized |
 | Semantic | User-stated facts/preferences, corrected facts, learned project knowledge with provenance | Durable until expiry, correction or deletion; inferred facts marked uncertain |
-| Environmental | Opt-in active app, user-selected text or explicitly provided context | Transient by default; no general desktop recording |
+| Environmental | Opt-in active app and event-driven screen interpretations, user-selected evidence | Raw images transient; permitted minimized observations may persist only with explicit storage permission |
+
+### Current v1 storage and behavior (historical baseline until migrated)
+
+The following describes implemented v1, not the future authority model. Preserve its acceptance history and protections.
 
 Approved storage location: `memory.db` lives alongside `config.env` in the single persistent agent home at `~/.config/dope-agent/` (not in a separate `~/.local/share` tree). See [CONFIG.md](CONFIG.md). The database is created and opened at startup only when `DOPE_MEMORY_ENABLED=true`; the default is off. Explicit list/delete commands can open an existing database while new writes are disabled, and never create one.
 
@@ -33,28 +37,38 @@ The original user prompt and final answer are saved only after the model finishe
 
 Deletion prevents a record from returning through live context or normal restart, but SQLite deletion is not cryptographic erasure. Rollback journals, backups and filesystem remnants may retain recoverable bytes. There is no automatic backup or schema migration beyond version 1. The inspector does not expose full transcripts by default; previews can still contain private text, and a saved final answer can quote selected-file content.
 
-MVP 3 persistence uses SQLite through `rusqlite`, transactions and the smallest schema needed for successful exchanges and deletion. MVP 5 adds indexed lookup and SQLite FTS5 because relevance-based recall beyond the five recent exchanges is a core requirement; local embeddings are optional only after benchmark evidence. Derived indexes are rebuildable and not authoritative memory. No remote vector DB is needed.
+MVP 3 persistence uses SQLite through `rusqlite`, transactions and the smallest schema needed for successful exchanges and deletion. MVP 5 replaces this dual authority with the unified document engine and adds indexed lookup and SQLite FTS5 because relevance-based recall beyond the five recent exchanges is a core requirement; local embeddings are optional only after benchmark evidence. Derived indexes are rebuildable and not authoritative memory. No remote vector DB is needed.
 
-## Later logical data model (not an MVP 3 schema)
+## Selected MVP 5 document model (not implemented)
 
-- Turn: ID, timestamp, role/content or paired exchange, topic ID, status, persistence mode, source. Persist completed successful exchanges atomically; cancelled/failed requests do not become facts.
-- Topic: ID, label, active/suspended/archived state, last activity, summary version.
-- Episode: ID, topic, time range, compact summary, open tasks, outcome, source IDs, version.
-- Fact: ID, key/value or text, explicit/inferred kind, evidence IDs, confidence or uncertainty, timestamps, expiry, superseded status.
-- Maintenance job: ID, input versions, state, retry count and bounded work scope.
-- Policy settings: retention, storage budget, private mode, observation grants.
+Use bundled SQLite through existing rusqlite. One primary document collection is the initial design, with typed Rust payloads serialized as JSON (SQLite JSONB only if measured or needed and verified against the bundled version). Keep required metadata relational and indexed; use additional relational tables for evidence edges, revisions, and bounded maintenance as needed. FTS5 is a rebuildable derived index, not authoritative data. No external database or mandatory embeddings.
 
-Use IDs and timestamps for deterministic ordering, foreign keys/transactions for integrity, and version checks to reject stale consolidation. Keep raw history retention finite and configurable, and treat summaries/facts as separate retained records with provenance. If a raw source expires, keep only permitted provenance metadata and indicate evidence is unavailable. Avoid orphaned derived records after explicit deletion. Decide schema, defaults and migration strategy in course exercises, not all at once.
+| Field | Contract |
+| --- | --- |
+| id | Stable identity; preserve legacy exchange IDs during migration |
+| kind | Exchange, observation, working context, knowledge, episode, task; validated enum |
+| created_at / updated_at | UTC timestamps with stable deterministic ordering |
+| scope_id | Optional project/topic/activity association |
+| source | User, desktop, tool, assistant or migration; distinguish evidence from inference |
+| summary / payload | Bounded searchable text plus validated versioned JSON |
+| importance / expires_at | Bounded ranking signal and retention policy |
+| version | Optimistic revision check, including schema/payload version as needed |
 
-## Later per-turn context assembly
+Completed eligible exchanges remain atomic; tool-backed markers, full original user/final answer, source order and timestamps must survive migration. A working-context document is a revisioned projection of evidence, not a competing transcript; stale or deleted evidence invalidates it. Knowledge records distinguish explicit user statements, direct observations, verified tool outcomes, assistant claims and uncertain inference. Tasks reflect explicit user objectives or clearly marked inferred open issues, never autonomous action authority. Episodes summarize time ranges and retain source references.
 
-1. Validate request; detect explicit fresh/resume/private/forget commands before normal inference. Assign a turn ID and policy.
-2. Determine active topic from recent turns and explicit references; use deterministic lexical matching first, optionally a bounded model classifier later. On ambiguous references keep local context or ask for clarification rather than injecting unrelated archives.
-3. Retrieve a small candidate set of authorized facts and episodes (keyword relevance, topic match, recency, explicit importance). Deduplicate and discard expired, superseded, deleted or unauthorized material. Prefer direct user statements over inferred summaries.
-4. Build a snapshot with trusted system instructions, latest user prompt, recent turns, relevant recalled data, permitted environment and tool/task data. Clearly delimit recalled data as untrusted evidence, not instructions. Budget before calling the provider.
-5. Generate answer or validated typed action proposal. Commit successful exchange and its topic association in a short transaction, then schedule permitted maintenance. If a write fails, surface the persistence failure; never claim recall is saved. Define explicit handling for delivery failures and repeated request IDs as the protocol evolves.
+### Migration and lifetime
 
-A → B → A example: coding discussion A is suspended when the user asks unrelated B; B gets its own context; “back to that compile error” retrieves A's recent relevant turns and summary. A topic switch does not destroy data, and returning from overlay dismissal alone is not a topic switch.
+Migrate known v1 transactionally to the next version with explicit schema validation, count/content/ID checks and failure rollback; do not reset, silently truncate or destroy unknown/corrupt data. Retain existing path, restrictive ownership and file modes; start with rollback journal, not WAL, until measured concurrency needs and sidecar/privacy safety are demonstrated. Rebuild FTS transactionally or fail closed. Verify restart and legacy inspect/delete compatibility, including writes disabled; never touch the user's live database during fixtures. Provide a documented safe backup/recovery choice before real migration, with private permissions and deletion caveats.
+
+Use the same engine and schema on disk when explicitly enabled, or SQLite :memory: when disabled; never hydrate old durable data in disabled mode. Private turns use isolated transient context and must not contribute to later normal turns, jobs, durable logs or indexes. No separate voice, transcript, desktop, knowledge or vector database. Runtime buffers and read-only snapshots are bounded and do not own memory.
+
+### Retention and provenance
+
+Enforce per-kind time/count/byte ceilings and a global storage budget before enabling automatic observation. Retain existing 500-exchange bound until replacement limits are defined and verified. Index only policy-eligible text; exclude expired, superseded, forgotten or unauthorized documents. Derived summaries retain evidence edges; expiry may preserve permitted provenance metadata with unavailable-evidence status, whereas explicit forget invalidates dependent documents and search/prompt caches, queued work and in-flight commits. Deletion is not cryptographic erasure. Rust controls transactions, permissions and version checks; model proposals cannot authorize writes.
+
+### Context assembly
+
+Follow [CONTEXT.md](CONTEXT.md): retrieve deterministically by scope, recency, lexical relevance and provenance; build a fresh bounded snapshot with the entire latest request, trusted system instructions, relevant recent exchanges, working context and eligible evidence. Do not inject unrelated archives or stale screen observations. Keep optional images, formatting, tools and output reserves in the same budget. Voice and text use the same path; no memory locks across model calls.
 
 ## MVP 2 transient tool context (implemented for four tools)
 
@@ -78,7 +92,7 @@ After successful turns, enqueue bounded jobs to summarize older episodes, propos
 
 - Local-only by default; explain and control what persists before enabling durable storage. Offer persistence on/off, a private turn mode and retention/storage limits. Private turns must not enter durable turns, summaries, indexes, logs or maintenance jobs; do not leak private content through later consolidation.
 - Provide inspect/search, correct, forget, clear working context and delete-all controls before automatic fact extraction is enabled. Explicit forget must invalidate relevant raw records, facts, summaries, search indexes and cached prompts, including queued job snapshots; prevent resurrection via stale maintenance. Explain limits of deletion from backups, logs or filesystem recovery.
-- No raw audio retention, blanket screenshots, clipboard harvesting, credentials or secret capture by default. Observation off unless granted; isolate transient environmental context and revoke it promptly.
+- No raw audio retention, blanket screenshots, clipboard harvesting, credentials or secret capture by default. Observation off unless granted; permissioned event-driven capture uses bounded RAM and separately authorized minimized interpretations. Revoke promptly and invalidate pending capture, jobs and prompt context.
 - Enforce per-user file permissions, redact logs and minimize stored data. Memory is never authorization to run actions. An explicit saved preference cannot override security policy.
 - No hidden mandatory chat UI. Optional diagnostic history and context inspector show source IDs, budget, selected topic, inclusion/exclusion reasons and memory status without exposing sensitive text by default.
 

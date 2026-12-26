@@ -95,7 +95,28 @@ Slint / CLI -- typed Ask and optional selected paths --> daemon
 
 **Bundled Balanced migration (C2–C5 source/native implementation):** the daemon starts a background lifecycle for explicitly selected managed Moonshine and Pocket workers after binding IPC. It checks pinned assets and runtime identity before reporting typed loading, ready, unavailable with reason, or disabled status. Each worker is an owned child with an inherited private Unix socketpair, exact PID and epoch; the daemon polls for exits, retries at bounded intervals, and kills/reaps only its children on cancellation, failure or shutdown. Text Ask and status do not wait for model load. The desktop retains capture/playback and exact-turn settlement; external Voice Lab remains an explicit separate selection. C3's native timeout qualification was partial before this work; the original P7 spoken-turn failure and installed package remain unqualified. C6 supplies the offline installer and settings migration. See [the design and clean-install gate](tasks/mvp4/bundled-balanced-voice.md).
 
-**MVP 5 intelligent memory:** migrate the existing private SQLite store without losing data; indexed evidence retrieval and bounded context assembly in the daemon, with provenance and correction/deletion invalidation. **MVP 6** measures end-to-end usefulness; **MVP 7** adds permissioned active-app context and useful bounded actions.
+**MVP 5 unified context engine (approved, not implemented):** migrate the existing private SQLite store without losing IDs or records. Replace the independent `AgentContext` history with a single context-engine authority; retain prompt-building and budget logic as stateless snapshot assembly. Text, voice, permitted desktop observations and eligible user-authorized evidence enter the same document lifecycle. Use a bounded SQLite in-memory instance when persistence is disabled. The daemon owns capture policy, provenance, retrieval, consolidation and one reasoning-model scheduler with interactive priority. See [CONTEXT.md](CONTEXT.md), [MEMORY.md](MEMORY.md) and [MVP 5 prompts](tasks/mvp5/README.md). **MVP 6** qualifies end-to-end usefulness including screen-grounded voice; **MVP 7** is the companion overlay, not another agent or memory system.
+
+## Context-engine data flow (MVP 5 target)
+
+```text
+text / finalized voice / permitted desktop evidence
+                  |
+        validate + apply policy
+                  |
+    one daemon-owned ContextEngine
+    SQLite documents + provenance + FTS5
+                  |
+         immutable bounded snapshot
+                  |
+     single ordered reasoning provider
+                  |
+    validated result / completed exchange
+                  |
+         ContextEngine transaction
+```
+
+A context snapshot is not a second mutable history. A model request has temporary messages and optional bounded visual inputs. Background inference is scheduled by the daemon; capture events are coalesced and stale results cannot commit. No DB transaction or mutex spans model I/O, audio, approval waits or capture. Existing synchronous Rust and worker ownership remain the starting point; add no new runtime without demonstrated need. The existing speech coordinator remains independent of memory authority. Permission and observation freshness are evaluated at capture, commit and prompt use.
 
 ## Future companion presentation architecture (MVP 7–9; planned)
 
@@ -121,6 +142,6 @@ Keep Slint as the desktop toolkit, but separately qualify transparent animation,
 
 ## Later extensions
 
-Voice and streaming are MVP 4 requirements; topic/episode routing, summaries, semantic facts, indexes and bounded idle consolidation are MVP 5 requirements. MVP 7–9 add companions, local packs and optional community sharing; environmental awareness and extended computer automation, other desktops and speculative coordination frameworks remain optional follow-on work. Introduce modules, traits, dependencies and an async runtime only when a feature demonstrates a need. Avoid holding a database transaction or memory mutex across model calls when persistence is added. Keep interactive work responsive and background work bounded.
+Voice and streaming are MVP 4 requirements; unified document memory, topic/episode routing, indexed recall, bounded consolidation and opt-in screen grounding are MVP 5 requirements. MVP 7–9 add companions, local packs and optional community sharing; extended computer automation, other desktops and speculative coordination frameworks remain optional follow-on work. Introduce modules, traits, dependencies and an async runtime only when a feature demonstrates a need. Avoid holding a database transaction or memory mutex across model calls when persistence is added. Keep interactive work responsive and background work bounded.
 
 Run as the current user. Keep sensitive data local by default; do not record raw audio, screenshots, clipboard data, secrets or arbitrary files automatically. The persistent agent home and transient runtime socket are separate. Use restrictive file permissions and privacy-safe logs as those features are implemented. Verify source checks, live model behavior, desktop behavior and eventual packaging separately.

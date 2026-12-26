@@ -120,7 +120,7 @@ A future `~/.config/dope-agent/companions/` directory remains under the **locked
 | **MVP 8 — packs** | Safe versioned manifest, multiple bundled choices, offline preview/import/switch/remove and creator kit, malicious/oversized/path-escape cases rejected, no influence on model/tool/privacy state. |
 | **MVP 9 — community** | jfin.dev opt-in gallery/download/upload, attribution/rights, validation/integrity, moderation/reporting, remove/uninstall and tested offline fallback. |
 
-MVP 4 local voice, MVP 5 intelligent memory and MVP 6 assistant qualification **remain the immediate product priorities**; their checks cannot be passed by an animation mockup.
+MVP 4 local voice, MVP 5 unified context engine and permissioned desktop grounding and MVP 6 assistant qualification **remain the immediate product priorities**; their checks cannot be passed by an animation mockup.
 
 ## Open implementation decisions
 

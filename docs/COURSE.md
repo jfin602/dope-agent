@@ -58,6 +58,26 @@ MVP 2 rows record source work completed under the user's explicit Task 2 authori
 | **MVP 4.11 — Runtime lifecycle and resource management** | threads, cleanup, timing; src/voice/ | Reuse warm local services without taking ownership of unrelated processes. | Idle/active resource metrics; shutdown releases owned resources. |
 | **MVP 4.12 — Voice qualification** | instrumentation and regression tests | Run ordered real-device and local-model acceptance with isolated data. | Record warm/cold timing, accuracy, cancellation, privacy and failures. |
 
+## MVP 5 — unified context engine lessons (approved, future)
+
+Keep the current hands-on checkpoint at MVP 4.1 and preserve historical accepted lessons. These exercises begin only when authorized; each has a runnable acceptance check. See [the task stack](tasks/mvp5/README.md).
+
+| Lesson | Rust concept | Observable check |
+| --- | --- | --- |
+| 5.1 Document model and v1 migration | Enums, Serde, transactions | Preserve IDs, payloads and timestamps; rollback on failure |
+| 5.2 One context authority | Ownership, encapsulation | Same text/voice path, memory on/off parity; no separate history |
+| 5.3 Structured indexes and FTS5 | SQL, parameters, index consistency | Exact and lexical recall; deletion updates index |
+| 5.4 Ranked retrieval and snapshots | Iterators, sorting, token budgets | Relevant old evidence fits; latest request intact |
+| 5.5 Living activity context | State, time, versioning | A → B → A recall; observations remain distinct from inferred intent |
+| 5.6 Permissioned capture | Native X11 APIs, bounded buffers | Disabled captures nothing; revoke invalidates pending data |
+| 5.7 Multimodal provider | Typed request content, encoding | Real local Gemma identifies supplied synthetic screen evidence |
+| 5.8 Event-driven observation | Threads, channels, cancellation | Coalesced changes, interactive priority, stale results rejected |
+| 5.9 Episodic consolidation | Provenance, transactions, revisions | Derived claims retain evidence; corrected/forgotten facts not resurrected |
+| 5.10 Privacy and retention controls | Authorization, integrity | Inspect/search, correct, forget, pause/private and storage bounds |
+| 5.11 Qualification | Fixtures, measurement | Recall, screen grounding, voice latency, restart and resource gates |
+
+Minimum privacy, source eligibility, revocation and deletion safeguards must precede capture and automatic derived writes; 5.10 completes the full controls, not their first enforcement.
+
 ## Future companion lessons (after MVP 6; not implemented)
 
 These are future learner exercises, **not authorization** to code or claims of completion. Keep archived Phase 7/8 numbers below as historical curriculum, not current milestone IDs. The next hands-on task remains MVP 4.1. See [COMPANIONS.md](COMPANIONS.md).
@@ -166,8 +186,8 @@ The following tables preserve the previous detailed curriculum and its historica
 | 9.3 Fresh-install acceptance | Service, hotkey, overlay, voice, memory and action acceptance | All roadmap gates tested on Linux Mint/X11 |
 | 9.4 Release and review | README, configuration/retention/data removal docs, dependency review; cargo tooling | Repeatable installation and removal, verified checks, learner explains design |
 
-Additional deferred topics: wake-word detection, optional environmental/computer awareness, richer opt-in desktop integrations, other desktops/Wayland and speculative async infrastructure. Streaming is required in MVP 4; semantic retrieval is core MVP 5 work. Revisit remaining optional topics after measured need.
+Additional deferred topics: wake-word detection, broader computer automation, richer opt-in desktop integrations, other desktops/Wayland and speculative async infrastructure. Streaming is required in MVP 4; semantic retrieval is core MVP 5 work. Revisit remaining optional topics after measured need.
 
 ## Forward milestones and implementation prompts
 
-MVP 5 teaches safe SQLite migration, FTS5, ranking, bounded evidence injection, temporal queries, automatic topic routing, provenance, corrections, privacy/retention, consolidation and authorized document indexing, followed by retrieval benchmarking. MVP 6 measures the four core principles using a reproducible general-assistant benchmark; MVP 7 covers the animated pet, MVP 8 safe local companion packs and authoring kits, and MVP 9 optional sharing through jfin.dev. Environmental/computer awareness and broader bounded actions move to optional later work. Historical coursework and MVP 1–3 acceptance records remain intact. [MVP 4 prompt stack](tasks/mvp4/README.md) groups the 12 lessons into seven ordered implementation tasks. P1–P6 source was implemented under the later owner orchestrator and is recorded in qualification receipts; no learner-written lesson pass is implied. Start at 4.1 if learning manually.
+MVP 5 teaches the unified SQLite context engine, safe migration, FTS5, ranking, bounded evidence injection, activity routing, permissioned desktop capture, multimodal requests, prioritized observation, provenance, corrections, privacy/retention and consolidation. See [CONTEXT.md](CONTEXT.md) and [the MVP 5 prompt stack](tasks/mvp5/README.md). MVP 6 measures the four core principles using a reproducible general-assistant benchmark; MVP 7 covers the animated pet, MVP 8 safe local companion packs and authoring kits, and MVP 9 optional sharing through jfin.dev. Broader bounded computer actions remain optional later work; desktop grounding is core MVP 5. Historical coursework and MVP 1–3 acceptance records remain intact. [MVP 4 prompt stack](tasks/mvp4/README.md) groups the 12 lessons into seven ordered implementation tasks. P1–P6 source was implemented under the later owner orchestrator and is recorded in qualification receipts; no learner-written lesson pass is implied. Start at 4.1 if learning manually.

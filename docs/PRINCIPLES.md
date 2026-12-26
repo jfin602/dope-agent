@@ -8,15 +8,15 @@ Voice is the primary interaction mode: summon, speak, hear an answer, interrupt,
 
 ## Memory
 
-One continuous assistant, no mandatory chat/session selection. Persistence is not recall: index and retrieve relevant evidence across time, distinguish unrelated topics, record provenance, handle corrections and deletion, and keep the active model context bounded. Do not confuse model-generated claims with facts. User controls storage and permissions.
+One continuous assistant, no mandatory chat/session selection. Persistence is not recall: index and retrieve relevant evidence across time, distinguish unrelated topics, record provenance, handle corrections and deletion, and keep the active model context bounded. Do not confuse model-generated claims with facts. User controls storage and permissions. The sole memory/context authority is one SQLite hybrid document-relational engine; text, voice, opted-in desktop observations, knowledge and episodes use its common lifecycle. Continuous grounding means bounded event-driven awareness, not perpetual inference or unconsented recording. See [CONTEXT.md](CONTEXT.md).
 
 ## Speed
 
-Measure hotkey-to-listening, release-to-final-transcript, first token, first eligible phrase/audio, end-to-end latency, stop latency and idle/active resource use. Favor warm local runtimes, compact relevant context, streaming, bounded queues and no redundant model calls. Never fake responsiveness with fabricated results or false idle status.
+Measure hotkey-to-listening, release-to-final-transcript, first token, first eligible phrase/audio, end-to-end latency, stop latency and idle/active resource use. Favor warm local runtimes, compact relevant context, streaming, bounded queues and no redundant model calls. Interactive voice/text work takes priority over observation and consolidation; measure their incremental latency and resource cost. Never fake responsiveness with fabricated results or false idle status.
 
 ## Accuracy
 
-Recognize speech correctly, ground recall and answers in verified evidence, report actual tool outcomes, acknowledge uncertainty and ask when necessary. Corrections supersede older information. Do not sacrifice correctness or action safety for latency.
+Recognize speech correctly, ground recall and answers in verified evidence, report actual tool outcomes, acknowledge uncertainty and ask when necessary. Corrections supersede older information. Distinguish direct user claims, visible evidence, tool outcomes and model inference; attach provenance and freshness and do not invent screen state. Do not sacrifice correctness or action safety for latency.
 
 ## Supporting experience principle: customizable presence
 

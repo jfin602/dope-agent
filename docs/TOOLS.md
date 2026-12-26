@@ -86,6 +86,8 @@ Source: `src/inference/provider.rs` parses bounded structured calls; `src/infere
 
 Inference now holds a separate turn lock while releasing the history mutex during HTTP. The 4096-byte IPC cap and conservative byte-based context estimator remain constraints; count schemas/calls/results rather than assuming the text-only budget applies.
 
+**MVP 5 target:** the unified [context engine](CONTEXT.md) replaces independently maintained history and durable transcript authority. Temporary tool messages and action approvals remain transient and outside authoritative memory. Preserve previous tool-backed answer restrictions and source authorization in retrieval; a stored observation, screen text or inferred fact never supplies a grant or approval. Only policy-eligible, provenance-bearing evidence may be indexed; never persist raw tool payloads automatically.
+
 ## Course and acceptance
 
 | Lesson | Focus |
