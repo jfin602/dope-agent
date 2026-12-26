@@ -14,7 +14,6 @@ use std::{error::Error, io};
 
 use crate::config::AgentConfig;
 use crate::context::agent_context::{AgentContext, ChatMessage};
-use crate::memory::MemoryStore;
 use crate::protocol::{Response, TurnState};
 use crate::tools::read::ReadGrant;
 
@@ -41,8 +40,21 @@ pub(crate) fn models(config: &AgentConfig) -> Vec<String> {
 }
 
 pub(crate) fn memory_list(config: &AgentConfig, before_id: Option<i64>) -> io::Result<Response> {
-    let store = MemoryStore::open_existing_at(&config.memory_path)?;
-    let (entries, next_before_id) = store.list_page(before_id)?;
+    let engine = config
+        .engine
+        .lock()
+        .map_err(|_| io::Error::other("Context engine lock poisoned"))?;
+    let (documents, next_before_id) = engine.list_page(before_id)?;
+    let entries = documents
+        .into_iter()
+        .map(|document| crate::protocol::MemoryEntry {
+            id: document.id,
+            created_at: preview(&document.created_at, 32),
+            user_preview: preview(&document.request, 48),
+            answer_preview: preview(&document.answer, 48),
+            tool_backed: document.tool_backed,
+        })
+        .collect();
     Ok(Response::MemoryPage {
         entries,
         next_before_id,
@@ -53,16 +65,25 @@ pub(crate) fn memory_delete(config: &AgentConfig, id: i64) -> io::Result<Respons
     let _turn_guard = TURN_LOCK
         .lock()
         .map_err(|_| io::Error::other("Agent turn lock poisoned"))?;
-    let mut store = MemoryStore::open_existing_at(&config.memory_path)?;
-    let survivors = store.delete_exchange(id)?;
-    if config.memory_enabled {
-        let mut history = config
-            .conversation
-            .lock()
-            .map_err(|_| io::Error::other("AgentContext lock poisoned after deletion"))?;
-        *history = AgentContext::from_stored(survivors);
-    }
+    config
+        .engine
+        .lock()
+        .map_err(|_| io::Error::other("Context engine lock poisoned"))?
+        .forget(id)?;
     Ok(Response::MemoryDeleted { id })
+}
+
+fn preview(text: &str, max_bytes: usize) -> String {
+    let mut result = String::new();
+    for ch in text.chars() {
+        let ch = if ch.is_control() { ' ' } else { ch };
+        if result.len() + ch.len_utf8() > max_bytes {
+            result.push('…');
+            break;
+        }
+        result.push(ch);
+    }
+    result
 }
 
 #[cfg(test)]
@@ -200,13 +221,13 @@ fn ask_selected_inner(
     let tool_turn = !local_capabilities
         && (grant.is_some() || write_path.is_some() || inspect_enabled || open_enabled);
     let messages = {
-        let history = config
-            .conversation
+        let exchanges = config
+            .engine
             .lock()
-            .map_err(|_| io::Error::other("AgentContext lock poisoned"))?;
-        if turn_id.is_some() {
-            history.build_voice_prompt(&selected_prompt, &config.budget, !tool_turn)?
-        } else if tool_turn {
+            .map_err(|_| io::Error::other("Context engine lock poisoned"))?
+            .recent_exchanges()?;
+        let history = AgentContext::from_stored(exchanges);
+        if tool_turn {
             history.build_tool_prompt(&selected_prompt, &config.budget)?
         } else {
             history.build_prompt(&selected_prompt, &config.budget)?
@@ -256,25 +277,13 @@ fn ask_selected_inner(
         )
         .into());
     }
-    if persistable && config.memory_enabled {
-        let store = config
-            .memory
-            .as_ref()
-            .ok_or_else(|| io::Error::other("Memory is enabled but its store is unavailable"))?;
-        store
+    if persistable {
+        config
+            .engine
             .lock()
-            .map_err(|_| io::Error::other("Memory store lock poisoned"))?
-            .save_exchange(prompt, &answer, tool_turn)
-            .map_err(|error| io::Error::other(format!("Memory persistence failed: {error}")))?;
-    }
-    let mut history = config
-        .conversation
-        .lock()
-        .map_err(|_| io::Error::other("AgentContext lock poisoned"))?;
-    if tool_turn {
-        history.append_tool_exchange(prompt, &answer);
-    } else {
-        history.append_exchange(prompt, &answer);
+            .map_err(|_| io::Error::other("Context engine lock poisoned"))?
+            .commit_exchange(prompt, &answer, tool_turn)
+            .map_err(|error| io::Error::other(format!("Context commit failed: {error}")))?;
     }
     Ok(answer)
 }
@@ -906,19 +915,19 @@ mod tests {
             stream_reasoning_effort: None,
             budget: ContextBudget::new(65536, 512, 512),
             memory_enabled: false,
-            memory: None,
-            memory_path: std::env::temp_dir().join("unused-memory.db"),
-            conversation: std::sync::Arc::new(Mutex::new(AgentContext::new())),
+            engine: std::sync::Arc::new(Mutex::new(
+                crate::context::engine::ContextEngine::transient().unwrap(),
+            )),
+            context_started: true,
         }
     }
 
     fn enabled_config(listener: &TcpListener, path: &Path) -> AgentConfig {
         let mut config = test_config(listener);
         config.memory_enabled = true;
-        config.memory_path = path.to_path_buf();
-        config.memory = Some(std::sync::Arc::new(Mutex::new(
-            crate::memory::MemoryStore::open_at(path).unwrap(),
-        )));
+        config.engine = std::sync::Arc::new(Mutex::new(
+            crate::context::engine::ContextEngine::open_at(path).unwrap(),
+        ));
         config
     }
 
@@ -1065,10 +1074,14 @@ mod tests {
         dir
     }
 
+    fn snapshot_context(config: &AgentConfig) -> AgentContext {
+        AgentContext::from_stored(config.engine.lock().unwrap().recent_exchanges().unwrap())
+    }
+
     fn stored_rows(path: &Path) -> Vec<(String, String, i64)> {
         let connection = rusqlite::Connection::open(path).unwrap();
         let mut query = connection
-            .prepare("SELECT user_message, final_answer, tool_backed FROM exchanges ORDER BY id")
+            .prepare("SELECT json_extract(payload, '$.request'), json_extract(payload, '$.answer'), tool_backed FROM documents ORDER BY id")
             .unwrap();
         query
             .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
@@ -1127,10 +1140,7 @@ mod tests {
                     io::ErrorKind::InvalidData
                 );
                 assert!(stored_rows(&path).is_empty());
-                let next_prompt = config
-                    .conversation
-                    .lock()
-                    .unwrap()
+                let next_prompt = snapshot_context(&config)
                     .build_prompt("Next turn", &config.budget)
                     .unwrap();
                 let fresh_prompt = AgentContext::new()
@@ -1146,33 +1156,28 @@ mod tests {
     }
 
     #[test]
-    fn deleting_a_saved_pair_rebuilds_live_context_and_preserves_surviving_flags() {
+    fn forgetting_new_document_is_atomic_and_updates_next_snapshot() {
         let dir = private_tempdir();
         let path = dir.path().join("memory.db");
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let config = enabled_config(&listener, &path);
         {
-            let mut store = config.memory.as_ref().unwrap().lock().unwrap();
-            store
-                .save_exchange("first tool", "OLD_MARKER", true)
+            let mut engine = config.engine.lock().unwrap();
+            engine
+                .commit_exchange("first tool", "OLD_MARKER", true)
                 .unwrap();
-            store
-                .save_exchange("delete this", "DELETE_ME", false)
+            engine
+                .commit_exchange("delete this", "DELETE_ME", false)
                 .unwrap();
-            store
-                .save_exchange("survivor", "known answer", false)
+            engine
+                .commit_exchange("survivor", "known answer", false)
                 .unwrap();
-            *config.conversation.lock().unwrap() =
-                AgentContext::from_stored(store.recent_exchanges().unwrap());
         }
         let db = rusqlite::Connection::open(&path).unwrap();
-        db.execute_batch("CREATE TRIGGER block_delete BEFORE DELETE ON exchanges BEGIN SELECT RAISE(ABORT, 'blocked'); END;").unwrap();
+        db.execute_batch("CREATE TRIGGER block_delete BEFORE DELETE ON documents BEGIN SELECT RAISE(ABORT, 'blocked'); END;").unwrap();
         assert!(memory_delete(&config, 2).is_err());
         let unchanged = serde_json::to_string(
-            &config
-                .conversation
-                .lock()
-                .unwrap()
+            &snapshot_context(&config)
                 .build_prompt("next", &config.budget)
                 .unwrap(),
         )
@@ -1183,53 +1188,59 @@ mod tests {
             memory_delete(&config, 2).unwrap(),
             Response::MemoryDeleted { id: 2 }
         );
-        let page = memory_list(&config, None).unwrap();
-        let Response::MemoryPage { entries, .. } = page else {
+        let Response::MemoryPage { entries, .. } = memory_list(&config, None).unwrap() else {
             panic!("expected memory page")
         };
         assert_eq!(
             entries.iter().map(|entry| entry.id).collect::<Vec<_>>(),
             [3, 1]
         );
-        let context = config.conversation.lock().unwrap();
+        let context = snapshot_context(&config);
         let normal =
             serde_json::to_string(&context.build_prompt("next", &config.budget).unwrap()).unwrap();
-        assert!(normal.contains("OLD_MARKER"));
-        assert!(normal.contains("survivor"));
-        assert!(!normal.contains("DELETE_ME"));
         let tool = serde_json::to_string(
             &context
                 .build_tool_prompt("next action", &config.budget)
                 .unwrap(),
         )
         .unwrap();
+        assert!(normal.contains("OLD_MARKER"));
+        assert!(normal.contains("survivor"));
+        assert!(!normal.contains("DELETE_ME"));
         assert!(!tool.contains("OLD_MARKER"));
         assert!(tool.contains("survivor"));
-        drop(context);
         assert_eq!(
             memory_delete(&config, 2).unwrap_err().kind(),
             io::ErrorKind::NotFound
         );
         assert_eq!(stored_rows(&path).len(), 2);
+        drop(db);
+        let reopened = crate::context::engine::ContextEngine::open_at(&path).unwrap();
+        assert_eq!(reopened.recent_exchanges().unwrap().len(), 2);
     }
 
     #[test]
-    fn disabled_persistence_can_manage_existing_store_without_writing_new_history() {
+    fn disabled_engine_never_reads_existing_disk_store() {
         let dir = private_tempdir();
         let path = dir.path().join("memory.db");
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let mut config = test_config(&listener);
-        config.memory_path = path.clone();
-        let mut store = MemoryStore::open_at(&path).unwrap();
-        store
-            .save_exchange("old saved", "old answer", false)
+        let mut disk = crate::context::engine::ContextEngine::open_at(&path).unwrap();
+        disk.commit_exchange("old saved", "old answer", false)
             .unwrap();
-        drop(store);
+        drop(disk);
+        let before = fs::read(&path).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let config = test_config(&listener);
         config
-            .conversation
+            .engine
             .lock()
             .unwrap()
-            .append_exchange("unsaved current", "working answer");
+            .commit_exchange("current", "working answer", false)
+            .unwrap();
+        let context = snapshot_context(&config);
+        let text =
+            serde_json::to_string(&context.build_prompt("next", &config.budget).unwrap()).unwrap();
+        assert!(text.contains("current"));
+        assert!(!text.contains("old saved"));
         assert!(
             matches!(memory_list(&config, None).unwrap(), Response::MemoryPage { entries, .. } if entries.len() == 1)
         );
@@ -1237,18 +1248,55 @@ mod tests {
             memory_delete(&config, 1).unwrap(),
             Response::MemoryDeleted { id: 1 }
         );
-        assert!(stored_rows(&path).is_empty());
-        let history = serde_json::to_string(
-            &config
-                .conversation
-                .lock()
-                .unwrap()
-                .build_prompt("next", &config.budget)
-                .unwrap(),
+        assert!(memory_list(&config, None).is_ok());
+        assert_eq!(fs::read(&path).unwrap(), before);
+    }
+
+    #[test]
+    fn text_and_streamed_turns_share_restarted_context() {
+        let dir = private_tempdir();
+        let path = dir.path().join("memory.db");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let config = enabled_config(&listener, &path);
+        let server = thread::spawn(move || {
+            let (mut first, _) = listener.accept().unwrap();
+            let request = mock_request(&mut first);
+            assert!(!request.to_string().contains("first answer"));
+            mock_response(
+                &mut first,
+                "200 OK",
+                &text_reply("first answer").to_string(),
+            );
+
+            let (mut second, _) = listener.accept().unwrap();
+            let request = mock_request(&mut second);
+            assert_eq!(request["stream"], true);
+            assert!(request.to_string().contains("first question"));
+            assert!(request.to_string().contains("first answer"));
+            let event = serde_json::json!({"choices":[{"index":0,"delta":{"content":"second answer"},"finish_reason":"stop"}]});
+            let body = format!("data: {event}\n\ndata: [DONE]\n\n");
+            write!(second, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        });
+        assert_eq!(ask(&config, "first question").unwrap(), "first answer");
+        let second = ask_selected_stream(
+            &config,
+            94_001,
+            "second question",
+            None,
+            None,
+            &mut |_| panic!("No action"),
+            &mut |_| Ok(()),
         )
         .unwrap();
-        assert!(history.contains("unsaved current"));
-        assert!(!history.contains("old saved"));
+        assert_eq!(second, "second answer");
+        server.join().unwrap();
+        assert_eq!(stored_rows(&path).len(), 2);
+        drop(config);
+        let restarted = crate::context::engine::ContextEngine::open_at(&path).unwrap();
+        let records = restarted.recent_exchanges().unwrap();
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0].request, "first question");
+        assert_eq!(records[1].answer, "second answer");
     }
 
     #[test]
@@ -1296,10 +1344,7 @@ mod tests {
         );
         server.join().unwrap();
         assert!(!path.exists());
-        let current = config
-            .conversation
-            .lock()
-            .unwrap()
+        let current = snapshot_context(&config)
             .build_prompt("next", &config.budget)
             .unwrap();
         assert!(
@@ -1390,7 +1435,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let mut denied_config = test_config(&listener);
         denied_config.memory_enabled = true;
-        denied_config.memory = config.memory.clone();
+        denied_config.engine = config.engine.clone();
         let server = thread::spawn(move || {
             for round in 0..2 {
                 let (mut stream, _) = listener.accept().unwrap();
@@ -1410,11 +1455,18 @@ mod tests {
         assert!(response.contains("User denied"));
         server.join().unwrap();
         assert!(stored_rows(&path).is_empty());
+        assert!(
+            snapshot_context(&denied_config)
+                .build_prompt("next", &denied_config.budget)
+                .unwrap()
+                .len()
+                == 2
+        );
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let mut aborted_config = test_config(&listener);
         aborted_config.memory_enabled = true;
-        aborted_config.memory = config.memory.clone();
+        aborted_config.engine = config.engine.clone();
         let server = thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
             let _ = mock_request(&mut stream);
@@ -1446,7 +1498,7 @@ mod tests {
         let config = enabled_config(&listener, &path);
         rusqlite::Connection::open(&path)
             .unwrap()
-            .execute_batch("CREATE TRIGGER reject_new BEFORE INSERT ON exchanges BEGIN SELECT RAISE(ABORT, 'test transaction failure'); END;")
+            .execute_batch("CREATE TRIGGER reject_new BEFORE INSERT ON documents BEGIN SELECT RAISE(ABORT, 'test transaction failure'); END;")
             .unwrap();
         let server = thread::spawn(move || {
             for round in 0..2 {
@@ -1463,20 +1515,17 @@ mod tests {
         let prompt = "Write the selected note";
         let mut approvals = 0;
         let error = ask_selected(&config, prompt, None, Some(&output), &mut |_| {
-            assert!(config.memory.as_ref().unwrap().try_lock().is_ok());
+            assert!(config.engine.try_lock().is_ok());
             approvals += 1;
             Ok(true)
         })
         .err()
         .unwrap();
-        assert!(error.to_string().contains("Memory persistence failed"));
+        assert!(error.to_string().contains("Context commit failed"));
         assert_eq!(approvals, 1);
         assert_eq!(fs::read_to_string(&output).unwrap(), "approved bytes");
         assert!(stored_rows(&path).is_empty());
-        let history = config
-            .conversation
-            .lock()
-            .unwrap()
+        let history = snapshot_context(&config)
             .build_prompt("next", &config.budget)
             .unwrap();
         assert!(!serde_json::to_string(&history).unwrap().contains(prompt));
@@ -1517,7 +1566,7 @@ mod tests {
         let first_config = std::sync::Arc::clone(&config);
         let first = thread::spawn(move || ask(&first_config, "first serialized question").unwrap());
         first_seen_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        assert!(config.memory.as_ref().unwrap().try_lock().is_ok());
+        assert!(config.engine.try_lock().is_ok());
         let second_config = std::sync::Arc::clone(&config);
         let second =
             thread::spawn(move || ask(&second_config, "second serialized question").unwrap());
@@ -1726,9 +1775,10 @@ mod tests {
             stream_reasoning_effort: None,
             budget: ContextBudget::new(65536, 512, 512),
             memory_enabled: false,
-            memory: None,
-            memory_path: std::env::temp_dir().join("unused-memory.db"),
-            conversation: std::sync::Arc::new(Mutex::new(AgentContext::new())),
+            engine: std::sync::Arc::new(Mutex::new(
+                crate::context::engine::ContextEngine::transient().unwrap(),
+            )),
+            context_started: true,
         };
 
         let context = AgentContext::new();
@@ -1913,9 +1963,10 @@ mod tests {
             stream_reasoning_effort: None,
             budget: ContextBudget::new(1, 0, 0),
             memory_enabled: false,
-            memory: None,
-            memory_path: std::env::temp_dir().join("unused-memory.db"),
-            conversation: std::sync::Arc::new(Mutex::new(AgentContext::new())),
+            engine: std::sync::Arc::new(Mutex::new(
+                crate::context::engine::ContextEngine::transient().unwrap(),
+            )),
+            context_started: true,
         };
 
         let error = ask(&config, "Latest").err().unwrap();

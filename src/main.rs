@@ -6,7 +6,6 @@ mod desktop;
 mod inference;
 mod ipc;
 mod logging;
-mod memory;
 mod moonshine;
 mod moonshine_worker;
 mod pocket;

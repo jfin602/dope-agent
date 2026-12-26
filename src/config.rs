@@ -7,9 +7,8 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::context::agent_context::AgentContext;
 use crate::context::context_budget::ContextBudget;
-use crate::memory::MemoryStore;
+use crate::context::engine::ContextEngine;
 use crate::voice::{VoiceConfig, VoiceSettings};
 
 pub(crate) struct AgentConfig {
@@ -18,9 +17,8 @@ pub(crate) struct AgentConfig {
     pub(crate) stream_reasoning_effort: Option<String>,
     pub(crate) budget: ContextBudget,
     pub(crate) memory_enabled: bool,
-    pub(crate) memory: Option<Arc<Mutex<MemoryStore>>>,
-    pub(crate) memory_path: PathBuf,
-    pub(crate) conversation: Arc<Mutex<AgentContext>>,
+    pub(crate) engine: Arc<Mutex<ContextEngine>>,
+    pub(crate) context_started: bool,
     pub(crate) voice: VoiceConfig,
 }
 
@@ -34,7 +32,7 @@ impl AgentConfig {
         Self::parse_text(paths, &contents)
     }
 
-    fn parse_text(paths: &AgentPaths, contents: &str) -> io::Result<Self> {
+    fn parse_text(_paths: &AgentPaths, contents: &str) -> io::Result<Self> {
         // Built-in defaults
         let mut model = String::from("qwen3-0.6b");
         let mut endpoint = String::from("http://127.0.0.1:1234/v1/chat/completions");
@@ -182,28 +180,24 @@ impl AgentConfig {
             stream_reasoning_effort,
             budget,
             memory_enabled,
-            memory: None,
-            memory_path: paths.memory_db().to_path_buf(),
-            conversation: Arc::new(Mutex::new(AgentContext::new())),
+            engine: Arc::new(Mutex::new(ContextEngine::transient()?)),
+            context_started: false,
             voice: VoiceConfig::try_from(voice)?,
         })
     }
 
-    /// Restore a fresh working window once, before the daemon accepts requests.
+    /// Select the one context authority before the daemon accepts requests.
     pub(crate) fn start_memory(&mut self, paths: &AgentPaths) -> io::Result<()> {
-        if !self.memory_enabled {
-            return Ok(());
-        }
-        if self.memory.is_some() {
+        if self.context_started {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
-                "Memory was already started",
+                "Context engine was already started",
             ));
         }
-        let store = MemoryStore::open_for_paths(paths)?;
-        let context = AgentContext::from_stored(store.recent_exchanges()?);
-        self.conversation = Arc::new(Mutex::new(context));
-        self.memory = Some(Arc::new(Mutex::new(store)));
+        if self.memory_enabled {
+            self.engine = Arc::new(Mutex::new(ContextEngine::open_for_paths(paths)?));
+        }
+        self.context_started = true;
         Ok(())
     }
 }
@@ -495,6 +489,7 @@ impl AgentPaths {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::context::agent_context::AgentContext;
     use std::os::unix::fs::PermissionsExt;
 
     fn isolated_paths() -> (tempfile::TempDir, AgentPaths) {
@@ -571,7 +566,15 @@ mod tests {
             fs::write(&paths.config, format!("DOPE_MEMORY_ENABLED={value}\n")).unwrap();
             let config = AgentConfig::load(&paths).unwrap();
             assert_eq!(config.memory_enabled, expected);
-            assert!(config.memory.is_none());
+            assert!(
+                config
+                    .engine
+                    .lock()
+                    .unwrap()
+                    .recent_exchanges()
+                    .unwrap()
+                    .is_empty()
+            );
             assert!(!paths.memory_db().exists());
         }
         fs::write(&paths.config, "DOPE_MEMORY_ENABLED=yes\n").unwrap();
@@ -714,7 +717,7 @@ mod tests {
         paths.root = config_parent.join("dope-agent");
         paths.memory = paths.root.join("memory.db");
         assert!(!paths.root.exists());
-        let _store = MemoryStore::open_for_paths(&paths).unwrap();
+        let _engine = ContextEngine::open_for_paths(&paths).unwrap();
         assert_eq!(
             fs::metadata(&paths.root).unwrap().permissions().mode() & 0o777,
             0o700
@@ -727,69 +730,35 @@ mod tests {
     }
 
     #[test]
-    fn startup_restores_newest_five_pairs_once_with_tool_markers() {
+    fn enabled_startup_reads_new_store_without_copying_history() {
         let (_dir, paths) = isolated_paths();
-        let mut store = MemoryStore::open_for_paths(&paths).unwrap();
+        let mut engine = ContextEngine::open_for_paths(&paths).unwrap();
         for n in 1..=7 {
-            let answer = if n == 5 {
-                "OLD_MARKER".to_string()
-            } else {
-                format!("answer {n}")
-            };
-            store
-                .save_exchange(&format!("turn {n}"), &answer, n == 5)
+            engine
+                .commit_exchange(&format!("turn {n}"), &format!("answer {n}"), n == 5)
                 .unwrap();
         }
-        drop(store);
+        drop(engine);
         fs::write(&paths.config, "DOPE_MEMORY_ENABLED=true\n").unwrap();
-
         for _ in 0..2 {
             let mut settings = AgentConfig::load(&paths).unwrap();
             settings.start_memory(&paths).unwrap();
-            let prompt = settings
-                .conversation
-                .lock()
-                .unwrap()
-                .build_prompt("latest request", &settings.budget)
-                .unwrap();
-            let values = serde_json::to_value(prompt).unwrap();
-            let messages = values.as_array().unwrap();
-            assert_eq!(messages.len(), 12);
-            assert_eq!(messages[0]["role"], "system");
-            assert_eq!(messages.iter().filter(|m| m["role"] == "system").count(), 1);
-            assert_eq!(
-                messages[1..]
-                    .iter()
-                    .map(|message| message["content"].as_str().unwrap())
-                    .collect::<Vec<_>>(),
-                [
-                    "turn 3",
-                    "answer 3",
-                    "turn 4",
-                    "answer 4",
-                    "turn 5",
-                    "OLD_MARKER",
-                    "turn 6",
-                    "answer 6",
-                    "turn 7",
-                    "answer 7",
-                    "latest request",
-                ]
-            );
-            assert!(!values.to_string().contains("turn 1"));
-            assert!(!values.to_string().contains("turn 2"));
-            assert!(values.to_string().contains("OLD_MARKER"));
-            let tool_prompt = settings
-                .conversation
-                .lock()
-                .unwrap()
-                .build_tool_prompt("next action", &settings.budget)
-                .unwrap();
-            let tool_text = serde_json::to_string(&tool_prompt).unwrap();
-            assert!(!tool_text.contains("OLD_MARKER"));
-            assert!(!tool_text.contains("turn 5"));
-            assert!(tool_text.contains("turn 6"));
-            assert!(tool_text.contains("answer 6"));
+            let records = settings.engine.lock().unwrap().recent_exchanges().unwrap();
+            assert_eq!(records.len(), 7);
+            let context = AgentContext::from_stored(records);
+            let normal =
+                serde_json::to_string(&context.build_prompt("latest", &settings.budget).unwrap())
+                    .unwrap();
+            let tool = serde_json::to_string(
+                &context
+                    .build_tool_prompt("next action", &settings.budget)
+                    .unwrap(),
+            )
+            .unwrap();
+            assert!(normal.contains("turn 1"));
+            assert!(normal.contains("answer 7"));
+            assert!(normal.contains("answer 5"));
+            assert!(!tool.contains("answer 5"));
             assert_eq!(
                 settings.start_memory(&paths).unwrap_err().kind(),
                 io::ErrorKind::AlreadyExists
@@ -798,77 +767,54 @@ mod tests {
     }
 
     #[test]
-    fn disabled_empty_and_corrupt_startup_are_distinct() {
+    fn disabled_startup_uses_memory_only_and_legacy_file_is_rejected() {
         let (_dir, paths) = isolated_paths();
         let mut disabled = AgentConfig::load(&paths).unwrap();
         disabled.start_memory(&paths).unwrap();
         assert!(!paths.root.exists());
-        assert!(disabled.memory.is_none());
-
-        let store = MemoryStore::open_for_paths(&paths).unwrap();
-        drop(store);
-        fs::write(&paths.config, "DOPE_MEMORY_ENABLED=true\n").unwrap();
-        let mut empty = AgentConfig::load(&paths).unwrap();
-        empty.start_memory(&paths).unwrap();
-        assert_eq!(
-            empty
-                .conversation
-                .lock()
-                .unwrap()
-                .build_prompt("latest", &empty.budget)
-                .unwrap()
-                .len(),
-            2
-        );
-        drop(empty);
-
-        fs::write(paths.memory_db(), "corrupt database").unwrap();
-        let mut corrupt = AgentConfig::load(&paths).unwrap();
-        assert!(corrupt.start_memory(&paths).is_err());
-        assert!(corrupt.memory.is_none());
-    }
-
-    #[test]
-    fn oversized_old_exchange_is_dropped_from_prompt_without_truncating_latest() {
-        let (_dir, paths) = isolated_paths();
-        drop(MemoryStore::open_for_paths(&paths).unwrap());
-        let connection = rusqlite::Connection::open(paths.memory_db()).unwrap();
-        connection
-            .execute(
-                "INSERT INTO exchanges (user_message, final_answer, tool_backed) VALUES (?1, ?2, 0)",
-                ("old oversized", "OLD_MARKER".repeat(5000)),
-            )
-            .unwrap();
-        drop(connection);
-        let mut store = MemoryStore::open_for_paths(&paths).unwrap();
-        store
-            .save_exchange("recent fact", "known answer", false)
-            .unwrap();
-        drop(store);
-        fs::write(&paths.config, "DOPE_MEMORY_ENABLED=true\n").unwrap();
-        let mut settings = AgentConfig::load(&paths).unwrap();
-        settings.start_memory(&paths).unwrap();
-        let latest = "latest request stays complete 🌍";
-        let prompt = settings
-            .conversation
+        disabled
+            .engine
             .lock()
             .unwrap()
-            .build_prompt(latest, &ContextBudget::new(1024, 0, 0))
+            .commit_exchange("current", "answer", false)
             .unwrap();
-        let text = serde_json::to_string(&prompt).unwrap();
-        assert!(text.contains("recent fact"));
-        assert!(!text.contains("OLD_MARKER"));
         assert_eq!(
-            serde_json::to_value(prompt)
+            disabled
+                .engine
+                .lock()
                 .unwrap()
-                .as_array()
+                .recent_exchanges()
                 .unwrap()
-                .last()
-                .unwrap()["content"],
-            latest
+                .len(),
+            1
         );
-    }
+        drop(disabled);
+        let reloaded = AgentConfig::load(&paths).unwrap();
+        assert!(
+            reloaded
+                .engine
+                .lock()
+                .unwrap()
+                .recent_exchanges()
+                .unwrap()
+                .is_empty()
+        );
+        assert!(!paths.root.exists());
 
+        fs::create_dir(&paths.root).unwrap();
+        fs::set_permissions(&paths.root, fs::Permissions::from_mode(0o700)).unwrap();
+        let connection = rusqlite::Connection::open(paths.memory_db()).unwrap();
+        connection
+            .execute_batch("CREATE TABLE exchanges (id INTEGER); PRAGMA user_version = 1")
+            .unwrap();
+        drop(connection);
+        fs::set_permissions(paths.memory_db(), fs::Permissions::from_mode(0o600)).unwrap();
+        let before = fs::read(paths.memory_db()).unwrap();
+        fs::write(&paths.config, "DOPE_MEMORY_ENABLED=true\n").unwrap();
+        let mut enabled = AgentConfig::load(&paths).unwrap();
+        assert!(enabled.start_memory(&paths).is_err());
+        assert_eq!(fs::read(paths.memory_db()).unwrap(), before);
+    }
     #[test]
     fn settings_save_preserves_comments_and_creates_private_config() {
         let (_dir, paths) = isolated_paths();

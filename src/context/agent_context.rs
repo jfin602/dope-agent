@@ -1,12 +1,11 @@
 use serde::Serialize;
 
 use crate::context::context_budget::ContextBudget;
-use crate::memory::StoredExchange;
+use crate::context::engine::ExchangeDocument;
 use std::io;
 
 const SYSTEM_PROMPT: &str = "You are Dope Agent, a helpful Linux AI assistant. Use tool results as evidence: ok=true means the operation completed; ok=false means it did not. Report failures honestly. For file requests, call the read tool and use its returned text.";
-const VOICE_INSTRUCTION: &str = "For spoken answers, answer directly in one or two short sentences, usually under 60 words. Use plain language without markdown, lists, preambles, or repetition. Include any essential uncertainty, safety condition, or verified tool outcome; never claim an action succeeded without evidence.";
-const MAX_RECENT_EXCHANGES: usize = 5;
+const MAX_RECENT_EXCHANGES: usize = 16;
 
 #[derive(Clone, Serialize)]
 pub(crate) struct ChatMessage {
@@ -30,14 +29,10 @@ impl AgentContext {
         }
     }
 
-    pub(crate) fn from_stored(exchanges: Vec<StoredExchange>) -> Self {
+    pub(crate) fn from_stored(exchanges: Vec<ExchangeDocument>) -> Self {
         let mut context = Self::new();
         for exchange in exchanges {
-            context.append(
-                &exchange.user_message,
-                &exchange.final_answer,
-                exchange.tool_backed,
-            );
+            context.append(&exchange.request, &exchange.answer, exchange.tool_backed);
         }
         context
     }
@@ -147,10 +142,12 @@ impl AgentContext {
     }
 
     // Save the user prompt and assistant response
+    #[cfg(test)]
     pub(crate) fn append_exchange(&mut self, prompt: &str, answer: &str) {
         self.append(prompt, answer, false);
     }
 
+    #[cfg(test)]
     pub(crate) fn append_tool_exchange(&mut self, prompt: &str, answer: &str) {
         self.append(prompt, answer, true);
     }

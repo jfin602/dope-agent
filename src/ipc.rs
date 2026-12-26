@@ -836,7 +836,7 @@ mod tests {
     };
     use crate::config::AgentConfig;
     use crate::context::context_budget::ContextBudget;
-    use crate::memory::MemoryStore;
+    use crate::context::engine::ContextEngine;
     use crate::protocol::{Request, Response, SpeechKind, StreamEvent};
     use std::cell::Cell;
     use std::fs;
@@ -1083,11 +1083,8 @@ mod tests {
             stream_reasoning_effort: None,
             budget: ContextBudget::new(8192, 512, 512),
             memory_enabled: false,
-            memory: None,
-            memory_path: std::env::temp_dir().join("unused-memory.db"),
-            conversation: std::sync::Arc::new(std::sync::Mutex::new(
-                crate::context::agent_context::AgentContext::new(),
-            )),
+            engine: std::sync::Arc::new(std::sync::Mutex::new(ContextEngine::transient().unwrap())),
+            context_started: true,
         })
     }
 
@@ -1465,13 +1462,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
         let path = dir.path().join("memory.db");
-        let mut store = MemoryStore::open_at(&path).unwrap();
+        let mut store = ContextEngine::open_at(&path).unwrap();
         store
-            .save_exchange("saved prompt", "saved final", false)
+            .commit_exchange("saved prompt", "saved final", false)
             .unwrap();
-        drop(store);
         let mut config = test_config();
-        Arc::get_mut(&mut config).unwrap().memory_path = path.clone();
+        Arc::get_mut(&mut config).unwrap().engine =
+            std::sync::Arc::new(std::sync::Mutex::new(store));
         let server = RunningServer::with_config(config);
         assert!(matches!(
             server.request(&Request::MemoryList { before_id: None }),
@@ -1510,14 +1507,12 @@ mod tests {
         fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
         assert!(matches!(
             server.request(&Request::MemoryList { before_id: None }),
-            Response::Error { message } if message.contains("mode 0600")
+            Response::Error { message } if message.contains("private regular file")
         ));
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        drop(server);
         fs::write(&path, "invalid SQLite bytes").unwrap();
-        assert!(matches!(
-            server.request(&Request::MemoryList { before_id: None }),
-            Response::Error { message } if message.contains("Memory list failed")
-        ));
+        assert!(ContextEngine::open_existing_at(&path).is_err());
     }
 
     #[test]

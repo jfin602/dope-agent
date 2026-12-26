@@ -74,10 +74,7 @@ mod recovery_tests {
                 } else {
                     assert!(provider::is_output_limit(result.unwrap_err().as_ref()));
                     assert!(stored_rows(&path).is_empty());
-                    let context = config
-                        .conversation
-                        .lock()
-                        .unwrap()
+                    let context = snapshot_context(&config)
                         .build_prompt("next", &config.budget)
                         .unwrap();
                     let fresh = AgentContext::new()

@@ -6,7 +6,7 @@
 use std::fs::{self, OpenOptions};
 use std::io;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, OpenFlags, params};
 use serde::{Deserialize, Serialize};
@@ -36,6 +36,7 @@ const MAX_RECENT: i64 = 16;
 /// V1 IDs are never imported. AUTOINCREMENT also prevents reuse after deletion.
 pub(crate) struct ContextEngine {
     connection: Connection,
+    path: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -61,7 +62,10 @@ impl ContextEngine {
         let mut connection = Connection::open_in_memory().map_err(db_error)?;
         check_capabilities(&connection)?;
         create_schema(&mut connection)?;
-        Ok(Self { connection })
+        Ok(Self {
+            connection,
+            path: None,
+        })
     }
 
     /// Open a private on-disk engine; never interprets an older file as context.
@@ -91,6 +95,7 @@ impl ContextEngine {
     }
 
     /// Inspection never creates a home or initializes an empty database.
+    #[cfg(test)]
     pub(crate) fn open_existing_at(path: &Path) -> io::Result<Self> {
         Self::open_inner(path, false)
     }
@@ -154,7 +159,22 @@ impl ContextEngine {
         } else {
             create_schema(&mut connection)?;
         }
-        Ok(Self { connection })
+        Ok(Self {
+            connection,
+            path: Some(path.to_path_buf()),
+        })
+    }
+
+    fn ensure_private(&self) -> io::Result<()> {
+        if let Some(path) = &self.path {
+            check_dir(
+                path.parent()
+                    .ok_or_else(|| invalid("Database parent is missing"))?,
+                true,
+            )?;
+            check_private_file(&fs::symlink_metadata(path)?)?;
+        }
+        Ok(())
     }
 
     /// Atomically insert one verified answer and enforce bounded retention.
@@ -164,6 +184,7 @@ impl ContextEngine {
         answer: &str,
         tool_backed: bool,
     ) -> io::Result<i64> {
+        self.ensure_private()?;
         let payload = ExchangePayload::new(request, answer)?;
         let encoded = serde_json::to_string(&payload).map_err(io::Error::other)?;
         if encoded.len() > MAX_PAYLOAD_BYTES {
@@ -185,6 +206,7 @@ impl ContextEngine {
 
     /// A bounded copy is safe to use after dropping the engine mutex.
     pub(crate) fn recent_exchanges(&self) -> io::Result<Vec<ExchangeDocument>> {
+        self.ensure_private()?;
         let mut statement = self.connection.prepare(
             "SELECT id, created_at, tool_backed, payload FROM documents WHERE kind = 'exchange' AND scope = 'normal' AND lifecycle = 'active' ORDER BY id DESC LIMIT ?1"
         ).map_err(db_error)?;
@@ -211,6 +233,7 @@ impl ContextEngine {
         &self,
         before_id: Option<i64>,
     ) -> io::Result<(Vec<ExchangeDocument>, Option<i64>)> {
+        self.ensure_private()?;
         if before_id.is_some_and(|id| id <= 0) {
             return Err(input("Document cursor must be positive"));
         }
@@ -239,6 +262,7 @@ impl ContextEngine {
 
     /// Forgetting has no separate projection to invalidate: the next snapshot reads this table.
     pub(crate) fn forget(&mut self, id: i64) -> io::Result<()> {
+        self.ensure_private()?;
         if id <= 0 {
             return Err(input("Document ID must be positive"));
         }
