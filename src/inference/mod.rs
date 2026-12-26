@@ -14,7 +14,7 @@ use std::{error::Error, io};
 
 use crate::config::AgentConfig;
 use crate::context::agent_context::{AgentContext, ChatMessage};
-use crate::context::engine::ContextEngine;
+use crate::context::engine::{ContextEngine, MemoryDocument};
 use crate::protocol::{Response, TurnState};
 use crate::tools::read::ReadGrant;
 
@@ -32,19 +32,71 @@ pub(crate) fn memory_list(config: &AgentConfig, before_id: Option<i64>) -> io::R
         .lock()
         .map_err(|_| io::Error::other("Context engine lock poisoned"))?;
     let (documents, next_before_id) = engine.list_page(before_id)?;
-    let entries = documents
+    let entries = documents.into_iter().map(memory_entry).collect();
+    Ok(Response::MemoryPage {
+        entries,
+        next_before_id,
+    })
+}
+
+fn memory_entry(document: MemoryDocument) -> crate::protocol::MemoryEntry {
+    crate::protocol::MemoryEntry {
+        id: document.id,
+        created_at: preview(&document.created_at, 32),
+        user_preview: preview(&document.text, 48),
+        answer_preview: preview(&document.answer, 48),
+        tool_backed: document.tool_backed,
+        source: document.source.into(),
+        source_id: document.source_id,
+        revision: document.revision,
+        lifecycle: document.lifecycle,
+    }
+}
+
+pub(crate) fn memory_search(config: &AgentConfig, query: &str) -> io::Result<Response> {
+    let engine = config
+        .engine
+        .lock()
+        .map_err(|_| io::Error::other("Context engine lock poisoned"))?;
+    let entries = engine
+        .search_recall(query, true)?
         .into_iter()
-        .map(|document| crate::protocol::MemoryEntry {
-            id: document.id,
-            created_at: preview(&document.created_at, 32),
-            user_preview: preview(&document.request, 48),
-            answer_preview: preview(&document.answer, 48),
-            tool_backed: document.tool_backed,
+        .map(|item| crate::protocol::MemoryEntry {
+            id: item.id,
+            created_at: preview(&item.created_at, 32),
+            user_preview: preview(&item.request, 48),
+            answer_preview: String::new(),
+            tool_backed: item.tool_backed,
+            source: item.source.into(),
+            source_id: item.source_id,
+            revision: item.revision,
+            lifecycle: "active".into(),
         })
         .collect();
     Ok(Response::MemoryPage {
         entries,
-        next_before_id,
+        next_before_id: None,
+    })
+}
+
+pub(crate) fn memory_correct(
+    config: &AgentConfig,
+    source_id: i64,
+    expected_revision: i64,
+    claim: &str,
+) -> io::Result<Response> {
+    let _turn_guard = TURN_LOCK
+        .lock()
+        .map_err(|_| io::Error::other("Agent turn lock poisoned"))?;
+    let id = config
+        .engine
+        .lock()
+        .map_err(|_| io::Error::other("Context engine lock poisoned"))?
+        .correct(source_id, expected_revision, claim)?;
+    Ok(Response::MemoryCorrected {
+        source_id,
+        id,
+        revision: expected_revision + 1,
     })
 }
 
@@ -65,6 +117,12 @@ fn preview(text: &str, max_bytes: usize) -> String {
     for ch in text.chars() {
         let ch = if ch.is_control() { ' ' } else { ch };
         if result.len() + ch.len_utf8() > max_bytes {
+            if max_bytes < '…'.len_utf8() {
+                break;
+            }
+            while result.len() + '…'.len_utf8() > max_bytes {
+                result.pop();
+            }
             result.push('…');
             break;
         }
@@ -918,6 +976,15 @@ fn ensure_active(cancelled: Option<&AtomicBool>) -> io::Result<()> {
 mod tests {
     include!("recovery_tests.rs");
     use super::*;
+
+    #[test]
+    fn memory_preview_stays_within_utf8_byte_limit() {
+        for limit in 0..=48 {
+            let visible = preview("🌍\nこんにちは very long note", limit);
+            assert!(visible.len() <= limit);
+        }
+        assert_eq!(preview("abcdefghij", 6), "abc…");
+    }
     use crate::context::agent_context::AgentContext;
     use crate::context::context_budget::ContextBudget;
     use std::fs;

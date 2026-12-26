@@ -9,7 +9,7 @@ pub fn ipc_action(request: Request) -> ExitCode {
     };
     match crate::ipc::request_with_approval(&request, &mut |_, summary| {
         if let Some(id) = delete_id {
-            if summary != format!("Forget context exchange #{id}") || !io::stdin().is_terminal() {
+            if summary != format!("Forget context document #{id}") || !io::stdin().is_terminal() {
                 eprintln!("Forgetting context requires an interactive terminal confirmation.");
                 return Ok(false);
             }
@@ -44,18 +44,24 @@ pub fn ipc_action(request: Request) -> ExitCode {
             next_before_id,
         }) => {
             if entries.is_empty() {
-                println!("No context exchanges on this page.");
+                println!("No context documents on this page.");
             }
             for entry in entries {
                 println!(
-                    "#{}  {}{}\n  You: {}\n  Answer: {}",
+                    "#{}  {}  {} r{} {}{}{}\n  User: {}\n  Answer: {}",
                     entry.id,
                     entry.created_at,
+                    entry.source,
+                    entry.revision,
+                    entry.lifecycle,
                     if entry.tool_backed {
                         "  [tool-backed]"
                     } else {
                         ""
                     },
+                    entry
+                        .source_id
+                        .map_or_else(String::new, |id| format!("  corrects #{id}")),
                     entry.user_preview,
                     entry.answer_preview
                 );
@@ -67,7 +73,18 @@ pub fn ipc_action(request: Request) -> ExitCode {
         }
 
         Ok(Response::MemoryDeleted { id }) => {
-            println!("Forgot context exchange #{id}.");
+            println!(
+                "Forgot context document #{id}. SQLite deletion does not erase backups or filesystem remnants."
+            );
+            ExitCode::SUCCESS
+        }
+
+        Ok(Response::MemoryCorrected {
+            source_id,
+            id,
+            revision,
+        }) => {
+            println!("Correction #{id} (revision {revision}) supersedes #{source_id}.");
             ExitCode::SUCCESS
         }
 
@@ -112,8 +129,10 @@ pub fn help() {
             "ask      Ask the agent a question\n",
             "ask --file <path> <message>  Ask about a selected file\n",
             "ask --private <message>      Ask one isolated private turn\n",
-            "memory list [before-id]  Show active context previews\n",
-            "memory delete <id>     Forget one exchange (confirmation required)\n",
+            "memory list [before-id]  Show bounded context previews\n",
+            "memory search <query>    Search active user evidence\n",
+            "memory correct <id> <revision> <claim>  Correct a source document\n",
+            "memory delete <id>     Forget a document and dependent corrections (confirmation required)\n",
             "voice status            Show configured local speech capability\n",
             "voice probe <wav>       Probe STT/TTS without microphone or playback\n",
             "ping     Check the agent connection\n",

@@ -36,6 +36,8 @@ const MAX_ANSWER_BYTES: usize = 32 * 1024;
 const MAX_CORRECTION_BYTES: usize = 2048;
 const MAX_PAYLOAD_BYTES: usize = 40 * 1024;
 const MAX_DOCUMENTS: i64 = 500;
+const MAX_CORRECTIONS: i64 = 128;
+const MAX_TOTAL_PAYLOAD_BYTES: i64 = 16 * 1024 * 1024;
 const MAX_RECENT: i64 = 16;
 const MAX_SEARCH_QUERY_BYTES: usize = 512;
 const MAX_SEARCH_TERMS: usize = 8;
@@ -98,6 +100,19 @@ pub(crate) struct RecallEvidence {
     pub(crate) tool_backed: bool,
     pub(crate) source: &'static str,
     pub(crate) source_id: Option<i64>,
+}
+
+/// Bounded owner-inspection copy; no raw payload or hidden tool protocol.
+pub(crate) struct MemoryDocument {
+    pub(crate) id: i64,
+    pub(crate) created_at: String,
+    pub(crate) text: String,
+    pub(crate) answer: String,
+    pub(crate) tool_backed: bool,
+    pub(crate) source: &'static str,
+    pub(crate) source_id: Option<i64>,
+    pub(crate) revision: i64,
+    pub(crate) lifecycle: String,
 }
 
 impl ContextEngine {
@@ -272,6 +287,7 @@ impl ContextEngine {
         for old_id in old_ids {
             delete_subtree(&transaction, old_id)?;
         }
+        check_payload_budget(&transaction)?;
         transaction.commit().map_err(db_error)?;
         Ok(id)
     }
@@ -287,6 +303,28 @@ impl ContextEngine {
         self.ensure_private()?;
         let correction = CorrectionPayload::new(source_id, claim)?;
         let transaction = self.connection.transaction().map_err(db_error)?;
+        let now = now_utc(&transaction)?;
+        let mut expired = transaction.prepare("SELECT id FROM documents WHERE kind = 'correction' AND expires_at <= ?1 ORDER BY id")
+            .map_err(db_error)?;
+        let expired_ids = expired
+            .query_map([&now], |row| row.get::<_, i64>(0))
+            .map_err(db_error)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(db_error)?;
+        drop(expired);
+        for expired_id in expired_ids {
+            delete_subtree(&transaction, expired_id)?;
+        }
+        let correction_count: i64 = transaction
+            .query_row(
+                "SELECT count(*) FROM documents WHERE kind = 'correction'",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(db_error)?;
+        if correction_count >= MAX_CORRECTIONS {
+            return Err(input("Correction count limit reached"));
+        }
         let source = transaction.query_row(
             "SELECT kind, revision, lifecycle, expires_at FROM documents WHERE id = ?1 AND scope = 'normal'",
             [source_id],
@@ -298,7 +336,6 @@ impl ContextEngine {
         {
             return Err(input("Correction source is stale or inactive"));
         }
-        let now = now_utc(&transaction)?;
         if source.3.as_ref().is_some_and(|expiry| expiry <= &now) {
             return Err(input("Correction source has expired"));
         }
@@ -319,7 +356,7 @@ impl ContextEngine {
             .execute("DELETE FROM document_fts WHERE rowid = ?1", [source_id])
             .map_err(db_error)?;
         transaction.execute(
-            "INSERT INTO documents(kind, scope, source, revision, lifecycle, tool_backed, payload) VALUES ('correction', 'normal', 'user_correction', ?1, 'active', 0, ?2)",
+            "INSERT INTO documents(kind, scope, source, revision, lifecycle, tool_backed, payload, expires_at) VALUES ('correction', 'normal', 'user_correction', ?1, 'active', 0, ?2, strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '+730 days'))",
             params![revision, encoded]
         ).map_err(db_error)?;
         let id = transaction.last_insert_rowid();
@@ -329,6 +366,7 @@ impl ContextEngine {
                 params![id, claim],
             )
             .map_err(db_error)?;
+        check_payload_budget(&transaction)?;
         transaction.commit().map_err(db_error)?;
         Ok(id)
     }
@@ -455,13 +493,14 @@ impl ContextEngine {
     pub(crate) fn list_page(
         &self,
         before_id: Option<i64>,
-    ) -> io::Result<(Vec<ExchangeDocument>, Option<i64>)> {
+    ) -> io::Result<(Vec<MemoryDocument>, Option<i64>)> {
         self.ensure_private()?;
         if before_id.is_some_and(|id| id <= 0) {
             return Err(input("Document cursor must be positive"));
         }
+        let now = now_utc(&self.connection)?;
         let mut statement = self.connection.prepare(
-            "SELECT id, created_at, tool_backed, payload FROM documents WHERE kind = 'exchange' AND (?1 IS NULL OR id < ?1) ORDER BY id DESC LIMIT 11"
+            "SELECT id, created_at, tool_backed, payload, kind, revision, lifecycle, expires_at FROM documents WHERE kind IN ('exchange', 'correction') AND scope = 'normal' AND (?1 IS NULL OR id < ?1) ORDER BY id DESC LIMIT 11"
         ).map_err(db_error)?;
         let rows = statement
             .query_map([before_id], |row| {
@@ -470,13 +509,45 @@ impl ContextEngine {
                     row.get::<_, String>(1)?,
                     row.get::<_, i64>(2)?,
                     row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, i64>(5)?,
+                    row.get::<_, String>(6)?,
+                    row.get::<_, Option<String>>(7)?,
                 ))
             })
             .map_err(db_error)?;
         let mut documents = Vec::new();
         for row in rows {
-            let (id, created_at, tool_backed, encoded) = row.map_err(db_error)?;
-            documents.push(parse_exchange(id, created_at, tool_backed, &encoded)?);
+            let (id, created_at, tool_backed, encoded, kind, revision, lifecycle, expires_at) =
+                row.map_err(db_error)?;
+            let lifecycle = if expires_at.as_ref().is_some_and(|expiry| expiry <= &now) {
+                "expired".to_string()
+            } else {
+                lifecycle
+            };
+            let (text, answer, source_id, source) = if kind == "exchange" {
+                let exchange = parse_exchange(id, created_at.clone(), tool_backed, &encoded)?;
+                (exchange.request, exchange.answer, None, "user_turn")
+            } else {
+                let correction = parse_correction(id, &encoded)?;
+                (
+                    correction.claim,
+                    String::new(),
+                    Some(correction.source_id),
+                    "user_correction",
+                )
+            };
+            documents.push(MemoryDocument {
+                id,
+                created_at,
+                text,
+                answer,
+                tool_backed: tool_backed == 1,
+                source,
+                source_id,
+                revision,
+                lifecycle,
+            });
         }
         let next = (documents.len() > 10).then(|| documents[9].id);
         documents.truncate(10);
@@ -605,6 +676,21 @@ fn delete_subtree(connection: &Connection, id: i64) -> io::Result<()> {
         connection
             .execute("DELETE FROM documents WHERE id = ?1", [child])
             .map_err(db_error)?;
+    }
+    Ok(())
+}
+
+/// A logical payload cap bounds user content independently of SQLite page reuse.
+fn check_payload_budget(connection: &Connection) -> io::Result<()> {
+    let bytes: i64 = connection
+        .query_row(
+            "SELECT coalesce(sum(length(CAST(payload AS BLOB))), 0) FROM documents",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(db_error)?;
+    if bytes > MAX_TOTAL_PAYLOAD_BYTES {
+        return Err(input("Context payload budget exceeded"));
     }
     Ok(())
 }
@@ -1630,6 +1716,84 @@ mod tests {
                 )
                 .unwrap(),
             2
+        );
+    }
+
+    #[test]
+    fn correction_count_and_age_limits_are_enforced() {
+        let mut engine = ContextEngine::transient().unwrap();
+        let source = engine
+            .commit_exchange("initial fact", "answer", false)
+            .unwrap();
+        let mut current = source;
+        for revision in 1..=MAX_CORRECTIONS {
+            current = engine
+                .correct(current, revision, &format!("fact revision {revision}"))
+                .unwrap();
+        }
+        assert!(
+            engine
+                .correct(current, MAX_CORRECTIONS + 1, "one too many")
+                .is_err()
+        );
+        assert_eq!(engine.search_recall("many", true).unwrap().len(), 0);
+
+        // Expiry hides a correction from recall without claiming that its bytes
+        // were forgotten; the next write may reclaim the expired subtree.
+        engine
+            .connection
+            .execute(
+                "UPDATE documents SET expires_at = '2020-01-01T00:00:00.000Z' WHERE id = ?1",
+                [current],
+            )
+            .unwrap();
+        assert!(engine.search_recall("revision", true).unwrap().is_empty());
+        let fresh = engine
+            .commit_exchange("unrelated fact", "answer", false)
+            .unwrap();
+        assert!(engine.correct(fresh, 1, "new fact").is_ok());
+        let old_count: i64 = engine
+            .connection
+            .query_row(
+                "SELECT count(*) FROM documents WHERE id = ?1",
+                [current],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(old_count, 0);
+    }
+
+    #[test]
+    fn total_payload_budget_rejects_a_write_without_losing_existing_context() {
+        let mut engine = ContextEngine::transient().unwrap();
+        let request = "r".repeat(MAX_REQUEST_BYTES);
+        let answer = "a".repeat(MAX_ANSWER_BYTES);
+        let payload =
+            serde_json::to_string(&ExchangePayload::new(&request, &answer).unwrap()).unwrap();
+        let payload_count = (MAX_TOTAL_PAYLOAD_BYTES as usize / payload.len()) + 1;
+        for _ in 0..payload_count - 1 {
+            engine.connection.execute(
+                "INSERT INTO documents (kind, scope, source, revision, lifecycle, tool_backed, payload) VALUES ('exchange', 'normal', 'user_turn', 1, 'active', 0, ?1)",
+                [&payload],
+            ).unwrap();
+        }
+        let before: i64 = engine
+            .connection
+            .query_row("SELECT count(*) FROM documents", [], |row| row.get(0))
+            .unwrap();
+        assert!(engine.commit_exchange(&request, &answer, false).is_err());
+        let after: i64 = engine
+            .connection
+            .query_row("SELECT count(*) FROM documents", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(after, before);
+        assert_eq!(
+            engine
+                .connection
+                .query_row("SELECT count(*) FROM document_fts", [], |row| row
+                    .get::<_, i64>(0))
+                .unwrap(),
+            0
         );
     }
 }

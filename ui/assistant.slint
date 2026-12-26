@@ -15,6 +15,10 @@ export struct MemoryRow {
     user-preview: string,
     answer-preview: string,
     tool-backed: bool,
+    source: string,
+    source-id: string,
+    revision: string,
+    lifecycle: string,
 }
 
 export component AssistantWindow inherits Window {
@@ -37,6 +41,8 @@ export component AssistantWindow inherits Window {
     callback focus-input();
     callback load-memory();
     callback more-memory();
+    callback search-memory();
+    callback correct-memory();
     callback delete-memory();
     callback voice-press();
     callback voice-release();
@@ -95,6 +101,9 @@ export component AssistantWindow inherits Window {
     in-out property <bool> memory-confirming: false;
     in-out property <string> memory-status: "";
     in-out property <string> memory-selected-id: "";
+    in-out property <string> memory-selected-revision: "";
+    in-out property <string> memory-query: "";
+    in-out property <string> memory-claim: "";
     in-out property <string> memory-next-before: "";
     in-out property <bool> voice-available: false;
     in-out property <string> voice-state: "idle";
@@ -405,7 +414,7 @@ export component AssistantWindow inherits Window {
             Button { text: "Refresh"; enabled: !root.memory-busy; clicked => { root.load-memory(); } }
             Button { text: "Older"; enabled: !root.memory-busy && root.memory-next-before != ""; clicked => { root.more-memory(); } }
             Button {
-                text: "Delete";
+                text: "Forget";
                 enabled: !root.memory-busy && root.memory-selected-id != "" && root.inference-state != "processing" && root.inference-state != "approval";
                 clicked => { root.memory-confirming = true; }
             }
@@ -413,22 +422,37 @@ export component AssistantWindow inherits Window {
 
         if root.memory-confirming: HorizontalLayout {
             x: 8px;
-            y: 42px;
+            y: 114px;
             width: parent.width - 16px;
             height: 30px;
             spacing: 5px;
-            Text { text: "Delete #" + root.memory-selected-id + "?"; color: #efefec; font-size: 12px; vertical-alignment: center; }
+            Text { text: "Forget #" + root.memory-selected-id + "?"; color: #f2f4f8; font-size: 12px; vertical-alignment: center; }
             Button { text: "Cancel"; clicked => { root.memory-confirming = false; } }
             Button {
-                text: "Confirm delete";
+                text: "Confirm forget";
                 enabled: !root.memory-busy && root.inference-state != "processing" && root.inference-state != "approval";
                 clicked => { root.memory-confirming = false; root.delete-memory(); }
             }
         }
 
+        HorizontalLayout {
+            x: 8px; y: 42px; width: parent.width - 16px; height: 30px; spacing: 5px;
+            LineEdit { text <=> root.memory-query; placeholder-text: "Search active context"; }
+            Button { text: "Search"; enabled: !root.memory-busy; clicked => { root.search-memory(); } }
+        }
+        HorizontalLayout {
+            x: 8px; y: 78px; width: parent.width - 16px; height: 30px; spacing: 5px;
+            LineEdit { text <=> root.memory-claim; placeholder-text: "Replacement claim"; }
+            Button {
+                text: "Correct #" + root.memory-selected-id;
+                enabled: !root.memory-busy && root.memory-selected-id != "" && root.memory-claim != "" && root.inference-state != "processing" && root.inference-state != "approval";
+                clicked => { root.correct-memory(); }
+            }
+        }
+
         Text {
             x: 10px;
-            y: root.memory-confirming ? 76px : 44px;
+            y: root.memory-confirming ? 148px : 114px;
             width: parent.width - 20px;
             height: 18px;
                 text: root.memory-busy ? "Loading context..." : root.memory-status;
@@ -439,7 +463,7 @@ export component AssistantWindow inherits Window {
 
         ScrollView {
             x: 8px;
-            y: root.memory-confirming ? 96px : 64px;
+            y: root.memory-confirming ? 168px : 134px;
             width: parent.width - 16px;
             height: parent.height - self.y - 8px;
 
@@ -452,8 +476,8 @@ export component AssistantWindow inherits Window {
                     border-radius: 5px;
                     Text {
                         x: 7px; y: 3px; width: parent.width - 14px; height: 16px;
-                        text: "#" + row.id + "  " + row.created-at + (row.tool-backed ? "  tool" : "");
-                        color: #efefec; font-size: 11px; overflow: elide;
+                        text: "#" + row.id + " r" + row.revision + (row.source-id != "" ? " ← #" + row.source-id : "") + " " + row.source + " " + row.lifecycle + (row.tool-backed ? "  tool" : "");
+                        color: #f2f4f8; font-size: 11px; overflow: elide;
                     }
                     Text {
                         x: 7px; y: 20px; width: parent.width - 14px; height: 16px;
@@ -466,7 +490,7 @@ export component AssistantWindow inherits Window {
                         color: #b4b4ae; font-size: 11px; overflow: elide;
                     }
                     TouchArea {
-                        clicked => { root.memory-selected-id = row.id; root.memory-confirming = false; }
+                        clicked => { root.memory-selected-id = row.id; root.memory-selected-revision = row.revision; root.memory-confirming = false; }
                     }
                 }
             }

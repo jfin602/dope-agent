@@ -497,13 +497,40 @@ fn handle_client(
                 }
             }
 
+            Ok(Request::MemorySearch { query }) => {
+                match crate::inference::memory_search(&config, &query) {
+                    Ok(response) => response,
+                    Err(error) => Response::Error {
+                        message: format!("Memory search failed: {error}"),
+                    },
+                }
+            }
+
+            Ok(Request::MemoryCorrect {
+                source_id,
+                expected_revision,
+                claim,
+            }) => {
+                match crate::inference::memory_correct(
+                    &config,
+                    source_id,
+                    expected_revision,
+                    &claim,
+                ) {
+                    Ok(response) => response,
+                    Err(error) => Response::Error {
+                        message: format!("Memory correction failed: {error}"),
+                    },
+                }
+            }
+
             Ok(Request::MemoryDelete { id }) => {
                 if id <= 0 {
                     Response::Error {
                         message: "Memory ID must be positive".into(),
                     }
                 } else {
-                    match approval(&mut stream, &format!("Forget context exchange #{id}")) {
+                    match approval(&mut stream, &format!("Forget context document #{id}")) {
                         Ok(true) => match crate::inference::memory_delete(&config, id) {
                             Ok(response) => response,
                             Err(error) => Response::Error {
@@ -763,6 +790,7 @@ fn request_at_with_approval(
         | Request::AskWithFile { .. }
         | Request::AskWithSelection { .. }
         | Request::PrivateAsk { .. }
+        | Request::MemoryCorrect { .. }
         | Request::MemoryDelete { .. } => Duration::from_secs(180),
         _ => Duration::from_secs(5),
     };
@@ -1551,7 +1579,7 @@ mod tests {
             &Request::MemoryDelete { id: 1 },
             &server.socket.path,
             &mut |_, summary| {
-                assert_eq!(summary, "Forget context exchange #1");
+                assert_eq!(summary, "Forget context document #1");
                 Ok(true)
             },
         )
@@ -1574,6 +1602,116 @@ mod tests {
         drop(server);
         fs::write(&path, "invalid SQLite bytes").unwrap();
         assert!(ContextEngine::open_existing_at(&path).is_err());
+    }
+
+    #[test]
+    fn memory_ipc_correction_search_and_forget_preserve_provenance() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let path = dir.path().join("memory.db");
+        let mut store = ContextEngine::open_at(&path).unwrap();
+        let source = store
+            .commit_exchange("the lighthouse is amber", "old answer", false)
+            .unwrap();
+        let mut config = test_config();
+        Arc::get_mut(&mut config).unwrap().engine =
+            std::sync::Arc::new(std::sync::Mutex::new(store));
+        let server = RunningServer::with_config(config);
+        assert!(matches!(
+            server.request(&Request::MemoryCorrect {
+                source_id: source,
+                expected_revision: 2,
+                claim: "the lighthouse is blue".into(),
+            }),
+            Response::Error { .. }
+        ));
+        let corrected = server.request(&Request::MemoryCorrect {
+            source_id: source,
+            expected_revision: 1,
+            claim: "the lighthouse is blue".into(),
+        });
+        let Response::MemoryCorrected { id, revision, .. } = corrected else {
+            panic!("correction did not succeed: {corrected:?}");
+        };
+        assert_eq!(revision, 2);
+        assert!(matches!(
+            server.request(&Request::MemorySearch { query: "amber".into() }),
+            Response::MemoryPage { entries, .. } if entries.is_empty()
+        ));
+        let Response::MemoryPage { entries, .. } = server.request(&Request::MemorySearch {
+            query: "blue".into(),
+        }) else {
+            panic!("search failed");
+        };
+        assert_eq!(entries.len(), 1);
+        assert_eq!(
+            (
+                entries[0].id,
+                entries[0].source_id,
+                entries[0].revision,
+                entries[0].source.as_str(),
+                entries[0].lifecycle.as_str()
+            ),
+            (id, Some(source), 2, "user_correction", "active")
+        );
+        assert!(matches!(
+            server.request(&Request::MemoryDelete { id: source }),
+            Response::Error { .. }
+        ));
+        assert!(matches!(
+            server.request(&Request::MemorySearch { query: "blue".into() }),
+            Response::MemoryPage { entries, .. } if entries.len() == 1
+        ));
+        assert_eq!(
+            request_at_with_approval(
+                &Request::MemoryDelete { id: source },
+                &server.socket.path,
+                &mut |_, _| Ok(true),
+            )
+            .unwrap(),
+            Response::MemoryDeleted { id: source }
+        );
+        assert!(matches!(
+            server.request(&Request::MemorySearch { query: "blue".into() }),
+            Response::MemoryPage { entries, .. } if entries.is_empty()
+        ));
+        drop(server);
+        assert!(
+            ContextEngine::open_at(&path)
+                .unwrap()
+                .search_recall("blue", true)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn memory_inspection_page_fits_the_ipc_frame() {
+        let mut store = ContextEngine::transient().unwrap();
+        let text = "\\\"".repeat(40);
+        for _ in 0..12 {
+            store.commit_exchange(&text, &text, false).unwrap();
+        }
+        let mut config = test_config();
+        Arc::get_mut(&mut config).unwrap().engine =
+            std::sync::Arc::new(std::sync::Mutex::new(store));
+        let server = RunningServer::with_config(config);
+        let page = server.request(&Request::MemoryList { before_id: None });
+        let Response::MemoryPage {
+            entries,
+            next_before_id,
+        } = &page
+        else {
+            panic!("inspection did not return a page: {page:?}");
+        };
+        assert_eq!(entries.len(), 10);
+        assert!(next_before_id.is_some());
+        assert!(serde_json::to_vec(&page).unwrap().len() <= MAX_FRAME_BYTES);
+        assert!(
+            entries
+                .iter()
+                .all(|entry| entry.user_preview.len() <= 48 && entry.answer_preview.len() <= 48)
+        );
     }
 
     #[test]

@@ -67,6 +67,14 @@ pub enum Request {
     MemoryList {
         before_id: Option<i64>,
     },
+    MemorySearch {
+        query: String,
+    },
+    MemoryCorrect {
+        source_id: i64,
+        expected_revision: i64,
+        claim: String,
+    },
     MemoryDelete {
         id: i64,
     },
@@ -79,6 +87,10 @@ pub struct MemoryEntry {
     pub user_preview: String,
     pub answer_preview: String,
     pub tool_backed: bool,
+    pub source: String,
+    pub source_id: Option<i64>,
+    pub revision: i64,
+    pub lifecycle: String,
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -142,6 +154,11 @@ pub enum Response {
     },
     MemoryDeleted {
         id: i64,
+    },
+    MemoryCorrected {
+        source_id: i64,
+        id: i64,
+        revision: i64,
     },
     Error {
         message: String,
@@ -273,6 +290,14 @@ mod tests {
             Request::MemoryList {
                 before_id: Some(21),
             },
+            Request::MemorySearch {
+                query: "hello".into(),
+            },
+            Request::MemoryCorrect {
+                source_id: 21,
+                expected_revision: 1,
+                claim: "updated".into(),
+            },
             Request::MemoryDelete { id: 21 },
         ] {
             let json = serde_json::to_vec(&request).unwrap();
@@ -338,10 +363,19 @@ mod tests {
                     user_preview: "hello".into(),
                     answer_preview: "world".into(),
                     tool_backed: false,
+                    source: "user_turn".into(),
+                    source_id: None,
+                    revision: 1,
+                    lifecycle: "active".into(),
                 }],
                 next_before_id: None,
             },
             Response::MemoryDeleted { id: 21 },
+            Response::MemoryCorrected {
+                source_id: 21,
+                id: 22,
+                revision: 2,
+            },
             Response::Error {
                 message: "bad request".into(),
             },

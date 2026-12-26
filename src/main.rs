@@ -135,6 +135,30 @@ fn main() -> ExitCode {
                 [action] if action == "list" => {
                     commands::ipc_action(Request::MemoryList { before_id: None })
                 }
+                [action, words @ ..] if action == "search" && !words.is_empty() => {
+                    commands::ipc_action(Request::MemorySearch {
+                        query: words.join(" "),
+                    })
+                }
+                [action, raw_id, raw_revision, words @ ..]
+                    if action == "correct" && !words.is_empty() =>
+                {
+                    match (raw_id.parse::<i64>(), raw_revision.parse::<i64>()) {
+                        (Ok(source_id), Ok(expected_revision))
+                            if source_id > 0 && expected_revision > 0 =>
+                        {
+                            commands::ipc_action(Request::MemoryCorrect {
+                                source_id,
+                                expected_revision,
+                                claim: words.join(" "),
+                            })
+                        }
+                        _ => {
+                            eprintln!("Source ID and revision must be positive integers.");
+                            ExitCode::FAILURE
+                        }
+                    }
+                }
                 [action, raw_id] if action == "list" || action == "delete" => {
                     match raw_id.parse::<i64>() {
                         Ok(id) if id > 0 && action == "list" => {
@@ -150,7 +174,9 @@ fn main() -> ExitCode {
                     }
                 }
                 _ => {
-                    eprintln!("Usage: dope-agent memory list [before-id] | memory delete <id>");
+                    eprintln!(
+                        "Usage: dope-agent memory list [before-id] | search <query> | correct <id> <revision> <claim> | delete <id>"
+                    );
                     ExitCode::FAILURE
                 }
             }

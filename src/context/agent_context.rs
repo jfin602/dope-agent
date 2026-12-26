@@ -1,5 +1,6 @@
 use serde::Serialize;
 
+#[cfg(test)]
 use crate::context::context_budget::ContextBudget;
 use crate::context::engine::ExchangeDocument;
 use crate::context::engine::RecallEvidence;
@@ -179,6 +180,7 @@ impl AgentContext {
     }
 
     // Build the complete WorkingContext including the latest prompt
+    #[cfg(test)]
     pub(crate) fn build_prompt(
         &self,
         prompt: &str,
@@ -187,6 +189,7 @@ impl AgentContext {
         self.build_prompt_inner(prompt, budget, true, SYSTEM_PROMPT)
     }
 
+    #[cfg(test)]
     pub(crate) fn build_tool_prompt(
         &self,
         prompt: &str,
@@ -205,6 +208,7 @@ impl AgentContext {
         self.build_prompt_inner(prompt, budget, include_tool_exchanges, &system_prompt)
     }
 
+    #[cfg(test)]
     fn build_prompt_inner(
         &self,
         prompt: &str,

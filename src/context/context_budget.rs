@@ -26,6 +26,7 @@ impl ContextBudget {
         Ok(input_budget)
     }
 
+    #[cfg(test)]
     pub(crate) fn estimate_message_tokens(role: &str, content: &str) -> usize {
         const MESSAGE_OVERHEAD: usize = 16;
 
