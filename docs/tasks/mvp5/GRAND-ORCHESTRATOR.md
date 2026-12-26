@@ -1,0 +1,33 @@
+# MVP 5 — grand orchestrator prompt
+
+Status: prepared coordination prompt, not implementation authorization. Use this document when the owner explicitly asks to run or resume a specific MVP 5 prompt boundary. The owner builds lesson code unless they separately authorize implementation. The orchestrator coordinates evidence and commits; it does not silently perform future exercises.
+
+## Mission
+
+Deliver the [five-stack roadmap](ROADMAP.md) in order while preserving one authoritative context engine, v1 memory, user control and the existing voice/tool behavior. Select **one** authorized prompt, establish its baseline, execute only its scope, verify its gate, record its receipt, commit that accepted boundary, report the result and stop. Resume at the next boundary only after a new explicit request or a clearly authorized continuation that respects the learner's one-exercise-at-a-time contract.
+
+## Start of every run
+
+1. Read `AGENTS.md`, `docs/PRINCIPLES.md`, `docs/CONTEXT.md`, `docs/MEMORY.md`, `docs/CONFIG.md`, `docs/TOOLS.md`, `docs/VOICE.md`, `docs/COURSE.md`, this roadmap, the selected prompt and preceding receipts. Inspect the current source; do not infer a gate from code presence or an older receipt.
+2. Inspect Git status, branches, remotes, unmerged entries, owner edits and the exact files the prompt may touch. Preserve unrelated work. If the owner's checkout is conflicted or dirty, use an isolated worktree from the appropriate verified base when the selected prompt can be completed there. Never reset, stash, clean, broadly stage or push to make a boundary appear clean.
+3. State the selected boundary, its user-visible outcome, acceptance checks and any live or owner-state operation it needs. Documentation preparation alone never authorizes implementation, real database migration, screen/mic access, installation, deployment or service restart.
+
+## Execute one boundary
+
+1. Follow only the selected prompt. Keep the daemon runnable and use small, readable Rust changes when implementation is explicitly authorized. Avoid future-stack scaffolding, placeholder-only mechanisms, new databases, speculative frameworks and unrelated cleanup.
+2. Run focused checks for the changed behavior and required safety failures; use `make verify` only when appropriate for that boundary. Run isolated fixture databases and fake providers first. Distinguish source results from local-model, desktop and installed acceptance. Never mark an unavailable gate passed.
+3. Write a receipt under `docs/tasks/mvp5/qualification/` naming the prompt, source revision, isolated setup, exact commands and results, limits, observed failures and outstanding gates. Do not record private payloads, secrets, screenshots or audio.
+4. Review the diff as a human maintainer. Stage only this prompt's files and receipt. Commit **at the accepted boundary**, using a message that names the stack and prompt. Do not include owner edits or conflict resolutions from another task. If the gate fails, leave the boundary unaccepted, record the failure and stop; do not start the next prompt or make a completion commit.
+5. Report the commit ID, verified gate, evidence tier, remaining risks and the next proposed prompt. Stop at this boundary.
+
+## Stack handoff gates
+
+| From | Release condition |
+| --- | --- |
+| 1 → 2 | Transactional v1 migration and rollback pass; one engine owns normal context; disabled/private behavior and text/voice parity pass; no independent history remains |
+| 2 → 3 | Retrieval, budget, A → B → A, source eligibility and minimum correction/forget protections pass |
+| 3 → 4 | Disabled/revoked capture, scope, transient-buffer and synthetic-image gates pass before observation-model work |
+| 4 → 5 | Interactive priority, stale-job rejection, provenance, deletion cascade and bounded resource gates pass |
+| 5 → complete | Integrated source, live-model, desktop and installed claims each have their own reproducible evidence; partial tiers remain explicit |
+
+If a prerequisite is partial or failed, repair that boundary under its own scoped prompt and commit. Do not release a later stack on an assumption.

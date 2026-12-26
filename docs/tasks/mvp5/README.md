@@ -1,18 +1,17 @@
-# MVP 5 — unified context engine implementation stack
+# MVP 5 — context and memory prompt stacks
 
-Status: owner-approved architecture, implementation prompts prepared 2026-12-26; no task executed. Read [AGENTS.md](../../../AGENTS.md) and [CONTEXT.md](../../CONTEXT.md). The learner checkpoint remains MVP 4.1; original P7 and managed speech qualification remain separate. Do not equate a documentation approval with implementation authorization.
+Status: architecture approved; the five-stack delivery plan and Stack 1 prompts are prepared. No MVP 5 implementation or qualification gate is claimed. The owner reports MVP 4 complete; reconcile older course and qualification wording against its receipts separately, without retroactively marking learner exercises passed.
 
-Run in order, one task at a time. Eight implementation tasks group the eleven course lessons; each produces a bounded source slice, tests and evidence. Stop on failed safety/migration gates; native/live gates may be blocked by unavailable devices/providers and must be recorded, not claimed passed.
+Start with the [five-stack roadmap](ROADMAP.md). Use the [grand orchestrator](GRAND-ORCHESTRATOR.md) to select, check, and close **one prompt boundary at a time**. [Stack 1 — data and authority](stacks/01-data-and-authority/README.md) is the only expanded stack so far. Preparing these prompts does not authorize their implementation.
 
-| Task | Deliverable |
+The original eight task drafts below remain as design reference. They are not an alternative execution order; later stacks will split their mixed scopes before implementation.
+
+| Existing draft | New stack coverage |
 | --- | --- |
-| 01 | [Document schema and v1 migration](01-document-schema-and-migration.md) |
-| 02 | [Single authoritative context engine](02-single-authority.md) |
-| 03 | [FTS5, ranking and bounded prompt snapshots](03-index-and-retrieval.md) |
-| 04 | [Living context and permissioned X11 capture](04-working-context-and-capture.md) |
-| 05 | [Multimodal Gemma request path](05-multimodal-provider.md) |
-| 06 | [Event-driven observation and interactive priority](06-background-scheduler.md) |
-| 07 | [Consolidation, provenance and complete controls](07-consolidation-and-controls.md) |
-| 08 | [Integrated context and desktop qualification](08-qualification.md) |
+| [01 — schema and migration](01-document-schema-and-migration.md), [02 — single authority](02-single-authority.md) | Stack 1 |
+| [03 — retrieval](03-index-and-retrieval.md), activity portion of [04 — working context and capture](04-working-context-and-capture.md), control portion of [07 — consolidation and controls](07-consolidation-and-controls.md) | Stack 2 |
+| Permission and capture portion of [04](04-working-context-and-capture.md), [05 — multimodal provider](05-multimodal-provider.md) | Stack 3 |
+| [06 — scheduler](06-background-scheduler.md), derived-memory portion of [07](07-consolidation-and-controls.md) | Stack 4 |
+| [08 — integrated qualification](08-qualification.md) | Stack 5 |
 
-One shared SQLite **engine/schema** for each brain and no independent transcript buffer, vector store or required embeddings. Owner refinement 2026-12-27 introduces *intentional physically separate SQLite DBs* for the general assistant and each registered project, with strict cross-brain isolation; see [PROJECTS.md](../../PROJECTS.md). This does not authorize implementing the [Project Mentor Mode task stack](../mentor-mode/README.md) as a side effect of MVP 5. Keep persistent storage opt-in, screen awareness off by default and separately permissioned from persistence, private state isolated, screenshots/audio transient, and one configured reasoning model with interactive priority. Do not hold DB locks across inference. Preserve the existing safe tool loop, cancellation, text fallback, and existing v1 data. MVP 6 and companions remain later.
+The product contracts remain [CONTEXT.md](../../CONTEXT.md), [MEMORY.md](../../MEMORY.md), [CONFIG.md](../../CONFIG.md), [TOOLS.md](../../TOOLS.md), [VOICE.md](../../VOICE.md), and [PRINCIPLES.md](../../PRINCIPLES.md). One SQLite engine owns normal memory and contextual state. Persistence stays opt-in at `~/.config/dope-agent/memory.db`; disabled mode uses SQLite `:memory:`. Private turns are isolated. Desktop observation remains off by default and separately permissioned. No prompt may silently introduce a second authority, raw media storage, autonomous actions, or a second reasoning-model instance.
