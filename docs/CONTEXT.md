@@ -1,6 +1,6 @@
 # Unified context engine — selected architecture
 
-Status: owner-approved 2026-12-26. Stack 1 exchange authority and private turns are source-qualified. Stack 2 P1 adds a versioned, rebuildable FTS5 index of user request text. Ranked retrieval, desktop observation, scheduler, live-model and installed acceptance remain open. [MEMORY.md](MEMORY.md) governs storage and lifecycle, [CONFIG.md](CONFIG.md) configuration, [TOOLS.md](TOOLS.md) actions, [VOICE.md](VOICE.md) speech, and [ROADMAP.md](ROADMAP.md) delivery.
+Status: owner-approved 2026-12-26. Stack 1 exchange authority and private turns are source-qualified. Stack 2 P1–P2 add a versioned FTS5 index and bounded ranked retrieval of eligible user request text. Prompt integration, desktop observation, scheduler, live-model and installed acceptance remain open. [MEMORY.md](MEMORY.md) governs storage and lifecycle, [CONFIG.md](CONFIG.md) configuration, [TOOLS.md](TOOLS.md) actions, [VOICE.md](VOICE.md) speech, and [ROADMAP.md](ROADMAP.md) delivery.
 
 ## Authority and boundaries
 

@@ -36,6 +36,11 @@ const MAX_ANSWER_BYTES: usize = 32 * 1024;
 const MAX_PAYLOAD_BYTES: usize = 40 * 1024;
 const MAX_DOCUMENTS: i64 = 500;
 const MAX_RECENT: i64 = 16;
+const MAX_SEARCH_QUERY_BYTES: usize = 512;
+const MAX_SEARCH_TERMS: usize = 8;
+const MAX_SEARCH_TERM_BYTES: usize = 64;
+const MAX_SEARCH_CANDIDATES: i64 = 64;
+const MAX_SEARCH_RESULTS: usize = 8;
 
 /// V1 IDs are never imported. AUTOINCREMENT also prevents reuse after deletion.
 pub(crate) struct ContextEngine {
@@ -57,6 +62,16 @@ pub(crate) struct ExchangeDocument {
     pub(crate) created_at: String,
     pub(crate) request: String,
     pub(crate) answer: String,
+    pub(crate) tool_backed: bool,
+}
+
+/// A copied user-authored statement, not an instruction or permission grant.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RecallEvidence {
+    pub(crate) id: i64,
+    pub(crate) revision: i64,
+    pub(crate) created_at: String,
+    pub(crate) request: String,
     pub(crate) tool_backed: bool,
 }
 
@@ -235,11 +250,12 @@ impl ContextEngine {
     /// A bounded copy is safe to use after dropping the engine mutex.
     pub(crate) fn recent_exchanges(&self) -> io::Result<Vec<ExchangeDocument>> {
         self.ensure_private()?;
+        let now = now_utc(&self.connection)?;
         let mut statement = self.connection.prepare(
-            "SELECT id, created_at, tool_backed, payload FROM documents WHERE kind = 'exchange' AND scope = 'normal' AND lifecycle = 'active' ORDER BY id DESC LIMIT ?1"
+            "SELECT id, created_at, tool_backed, payload FROM documents WHERE kind = 'exchange' AND scope = 'normal' AND source = 'user_turn' AND revision = 1 AND lifecycle = 'active' AND (expires_at IS NULL OR (strftime('%Y-%m-%dT%H:%M:%fZ', expires_at) = expires_at AND expires_at > ?1)) ORDER BY id DESC LIMIT ?2"
         ).map_err(db_error)?;
         let rows = statement
-            .query_map([MAX_RECENT], |row| {
+            .query_map(params![now, MAX_RECENT], |row| {
                 Ok((
                     row.get::<_, i64>(0)?,
                     row.get::<_, String>(1)?,
@@ -255,6 +271,111 @@ impl ContextEngine {
         }
         documents.reverse();
         Ok(documents)
+    }
+
+    /// Search eligible normal-scope user requests. The store is bounded at 500
+    /// documents, and both the FTS expression and copied result are capped.
+    pub(crate) fn search_recall(
+        &self,
+        query: &str,
+        include_tool_backed: bool,
+    ) -> io::Result<Vec<RecallEvidence>> {
+        self.ensure_private()?;
+        let Some(expression) = search_expression(query)? else {
+            return Ok(Vec::new());
+        };
+        let now = now_utc(&self.connection)?;
+        // SQL eligibility precedes the candidate cap. All current candidates
+        // have the same normal scope, direct-user source and neutral importance;
+        // FTS lexical rank, then newer ID, are the remaining sort keys.
+        let mut statement = self.connection.prepare(
+            "SELECT d.id, d.revision, d.created_at, d.tool_backed, d.payload \
+             FROM document_fts JOIN documents AS d ON d.id = document_fts.rowid \
+             WHERE document_fts MATCH ?1 AND d.kind = 'exchange' AND d.scope = 'normal' \
+             AND d.source = 'user_turn' AND d.revision = 1 AND d.lifecycle = 'active' \
+             AND (?3 = 1 OR d.tool_backed = 0) \
+             AND (d.expires_at IS NULL OR (strftime('%Y-%m-%dT%H:%M:%fZ', d.expires_at) = d.expires_at AND d.expires_at > ?2)) \
+             ORDER BY bm25(document_fts), d.id DESC LIMIT ?4",
+        ).map_err(db_error)?;
+        let rows = statement
+            .query_map(
+                params![
+                    expression,
+                    now,
+                    i64::from(include_tool_backed),
+                    MAX_SEARCH_CANDIDATES
+                ],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, i64>(3)?,
+                        row.get::<_, String>(4)?,
+                    ))
+                },
+            )
+            .map_err(db_error)?;
+        let mut evidence = Vec::new();
+        for row in rows {
+            let (id, revision, created_at, tool_backed, payload) = row.map_err(db_error)?;
+            if revision != 1 {
+                return Err(invalid("Unsupported context document revision"));
+            }
+            let document = parse_exchange(id, created_at, tool_backed, &payload)?;
+            evidence.push(RecallEvidence {
+                id,
+                revision,
+                created_at: document.created_at,
+                request: document.request,
+                tool_backed: document.tool_backed,
+            });
+            if evidence.len() == MAX_SEARCH_RESULTS {
+                break;
+            }
+        }
+        Ok(evidence)
+    }
+
+    /// Recheck a candidate immediately before a snapshot uses it. A correction,
+    /// expiry or forget between search and assembly makes the old copy invalid.
+    pub(crate) fn eligible_recall(
+        &self,
+        id: i64,
+        revision: i64,
+        include_tool_backed: bool,
+    ) -> io::Result<Option<RecallEvidence>> {
+        self.ensure_private()?;
+        if id <= 0 || revision <= 0 {
+            return Ok(None);
+        }
+        let now = now_utc(&self.connection)?;
+        let mut statement = self.connection.prepare(
+            "SELECT id, revision, created_at, tool_backed, payload FROM documents \
+             WHERE id = ?1 AND revision = ?2 AND revision = 1 AND kind = 'exchange' AND scope = 'normal' \
+             AND source = 'user_turn' AND lifecycle = 'active' \
+             AND (?4 = 1 OR tool_backed = 0) \
+             AND (expires_at IS NULL OR (strftime('%Y-%m-%dT%H:%M:%fZ', expires_at) = expires_at AND expires_at > ?3))",
+        ).map_err(db_error)?;
+        let mut rows = statement
+            .query(params![id, revision, now, i64::from(include_tool_backed)])
+            .map_err(db_error)?;
+        let Some(row) = rows.next().map_err(db_error)? else {
+            return Ok(None);
+        };
+        let document = parse_exchange(
+            row.get(0).map_err(db_error)?,
+            row.get(2).map_err(db_error)?,
+            row.get(3).map_err(db_error)?,
+            &row.get::<_, String>(4).map_err(db_error)?,
+        )?;
+        Ok(Some(RecallEvidence {
+            id: document.id,
+            revision: row.get(1).map_err(db_error)?,
+            created_at: document.created_at,
+            request: document.request,
+            tool_backed: document.tool_backed,
+        }))
     }
 
     pub(crate) fn list_page(
@@ -358,6 +479,36 @@ fn parse_exchange(
     })
 }
 
+/// Only alphanumeric tokens enter MATCH; quoted terms cannot supply FTS syntax.
+fn search_expression(query: &str) -> io::Result<Option<String>> {
+    if query.len() > MAX_SEARCH_QUERY_BYTES {
+        return Err(input("Recall query exceeds 512 bytes"));
+    }
+    let mut terms = Vec::<String>::new();
+    for token in query.split(|character: char| !character.is_alphanumeric()) {
+        if token.is_empty() || token.len() > MAX_SEARCH_TERM_BYTES {
+            continue;
+        }
+        let normalized = token.to_lowercase();
+        if !terms.contains(&normalized) {
+            terms.push(normalized);
+        }
+        if terms.len() == MAX_SEARCH_TERMS {
+            break;
+        }
+    }
+    if terms.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(
+        terms
+            .iter()
+            .map(|term| format!("\"{term}\""))
+            .collect::<Vec<_>>()
+            .join(" OR "),
+    ))
+}
+
 fn create_schema(connection: &mut Connection) -> io::Result<()> {
     let transaction = connection.transaction().map_err(db_error)?;
     let count: i64 = transaction
@@ -423,6 +574,14 @@ fn database_version(connection: &Connection) -> io::Result<i64> {
         .map_err(db_error)
 }
 
+fn now_utc(connection: &Connection) -> io::Result<String> {
+    connection
+        .query_row("SELECT strftime('%Y-%m-%dT%H:%M:%fZ', 'now')", [], |row| {
+            row.get(0)
+        })
+        .map_err(db_error)
+}
+
 /// Validate primary records before trusting them as a source for an index rebuild.
 fn validate_documents(connection: &Connection, has_expiry: bool) -> io::Result<()> {
     let expiry = if has_expiry { ", expires_at" } else { "" };
@@ -479,6 +638,18 @@ fn validate_documents(connection: &Connection, has_expiry: bool) -> io::Result<(
         {
             return Err(invalid("Unsupported context document metadata"));
         }
+        if let Some(expiry) = &expires_at {
+            let canonical: Option<String> = connection
+                .query_row(
+                    "SELECT strftime('%Y-%m-%dT%H:%M:%fZ', ?1)",
+                    [expiry],
+                    |row| row.get(0),
+                )
+                .map_err(db_error)?;
+            if canonical.as_deref() != Some(expiry) {
+                return Err(invalid("Invalid context expiry"));
+            }
+        }
         // Version 5 accepted any updated_at text; migration must preserve it,
         // including an empty value, rather than silently narrowing that contract.
         let _ = updated_at;
@@ -508,7 +679,7 @@ fn upgrade_v5_steps(
 }
 
 fn backfill_fts(connection: &Connection) -> io::Result<()> {
-    let mut statement = connection.prepare("SELECT id, created_at, tool_backed, payload FROM documents WHERE kind = 'exchange' AND lifecycle = 'active' AND (expires_at IS NULL OR expires_at > strftime('%Y-%m-%dT%H:%M:%fZ', 'now')) ORDER BY id").map_err(db_error)?;
+    let mut statement = connection.prepare("SELECT id, created_at, tool_backed, payload FROM documents WHERE kind = 'exchange' AND lifecycle = 'active' AND (expires_at IS NULL OR (strftime('%Y-%m-%dT%H:%M:%fZ', expires_at) = expires_at AND expires_at > strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))) ORDER BY id").map_err(db_error)?;
     let rows = statement
         .query_map([], |row| {
             Ok((
@@ -575,7 +746,7 @@ fn validate_v6_index(connection: &Connection) -> io::Result<()> {
         .map_err(db_error)?
         .collect::<Result<Vec<_>, _>>()
         .map_err(db_error)?;
-    let mut statement = connection.prepare("SELECT id, created_at, tool_backed, payload FROM documents WHERE lifecycle = 'active' AND (expires_at IS NULL OR expires_at > strftime('%Y-%m-%dT%H:%M:%fZ', 'now')) ORDER BY id").map_err(db_error)?;
+    let mut statement = connection.prepare("SELECT id, created_at, tool_backed, payload FROM documents WHERE lifecycle = 'active' AND (expires_at IS NULL OR (strftime('%Y-%m-%dT%H:%M:%fZ', expires_at) = expires_at AND expires_at > strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))) ORDER BY id").map_err(db_error)?;
     let records = statement
         .query_map([], |row| {
             Ok((
@@ -853,6 +1024,178 @@ mod tests {
         assert!(ContextEngine::open_at(&path).is_err());
         let connection = Connection::open(&path).unwrap();
         assert_eq!(primary_rows(&connection), before);
+    }
+
+    #[test]
+    fn bounded_literal_recall_finds_old_user_text_and_has_stable_order() {
+        let mut engine = ContextEngine::transient().unwrap();
+        let old = engine
+            .commit_exchange("My Café telescope is blue", "answer", false)
+            .unwrap();
+        for _ in 0..20 {
+            engine
+                .commit_exchange("Unrelated recent weather", "answer", false)
+                .unwrap();
+        }
+        let tied = engine
+            .commit_exchange("The telescope is blue", "assistant only secretclaim", true)
+            .unwrap();
+        engine
+            .connection
+            .execute(
+                "UPDATE documents SET created_at = '2026-01-01T00:00:00.000Z' WHERE id IN (?1, ?2)",
+                params![old, tied],
+            )
+            .unwrap();
+        let start = std::time::Instant::now();
+        let found = engine.search_recall("café telescope", true).unwrap();
+        eprintln!(
+            "isolated recall {:?} for {} retained documents",
+            start.elapsed(),
+            22
+        );
+        assert!(found.iter().any(|item| item.id == old));
+        assert!(
+            found
+                .iter()
+                .all(|item| !item.request.contains("secretclaim"))
+        );
+        assert_eq!(found, engine.search_recall("café telescope", true).unwrap());
+        assert!(
+            engine
+                .search_recall("telescope", false)
+                .unwrap()
+                .iter()
+                .all(|item| item.id != tied)
+        );
+        assert!(engine.eligible_recall(tied, 1, false).unwrap().is_none());
+        assert!(found.len() <= MAX_SEARCH_RESULTS);
+        assert_eq!(engine.search_recall("CAFÉ", true).unwrap()[0].id, old);
+        assert_eq!(
+            engine.search_recall("!!! *() OR \"", true).unwrap(),
+            Vec::new()
+        );
+        assert!(
+            engine
+                .search_recall("\"café\" OR (telescope*)", true)
+                .unwrap()
+                .iter()
+                .any(|item| item.id == old)
+        );
+        assert!(
+            engine
+                .search_recall(&"x".repeat(MAX_SEARCH_QUERY_BYTES + 1), true)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn recall_filters_expired_superseded_deleted_and_stale_candidates() {
+        let mut engine = ContextEngine::transient().unwrap();
+        let eligible = engine
+            .commit_exchange("amber topic", "answer", false)
+            .unwrap();
+        let expired = engine
+            .commit_exchange("amber expired", "answer", false)
+            .unwrap();
+        let superseded = engine
+            .commit_exchange("amber superseded", "answer", false)
+            .unwrap();
+        let malformed = engine
+            .commit_exchange("amber malformed", "answer", false)
+            .unwrap();
+        let forgotten = engine
+            .commit_exchange("amber forgotten", "answer", false)
+            .unwrap();
+        engine
+            .connection
+            .execute(
+                "UPDATE documents SET expires_at = '2020-01-01T00:00:00.000Z' WHERE id = ?1",
+                [expired],
+            )
+            .unwrap();
+        engine
+            .connection
+            .execute(
+                "UPDATE documents SET lifecycle = 'superseded' WHERE id = ?1",
+                [superseded],
+            )
+            .unwrap();
+        engine
+            .connection
+            .execute(
+                "UPDATE documents SET expires_at = '9999-99-99T99:99:99.999Z' WHERE id = ?1",
+                [malformed],
+            )
+            .unwrap();
+        engine.forget(forgotten).unwrap();
+        let ids: Vec<_> = engine
+            .search_recall("amber", true)
+            .unwrap()
+            .iter()
+            .map(|item| item.id)
+            .collect();
+        assert_eq!(ids, [eligible]);
+        let candidate = engine.eligible_recall(eligible, 1, true).unwrap().unwrap();
+        assert_eq!(candidate.request, "amber topic");
+        engine
+            .connection
+            .execute(
+                "UPDATE documents SET revision = 2 WHERE id = ?1",
+                [eligible],
+            )
+            .unwrap();
+        assert!(engine.eligible_recall(eligible, 1, true).unwrap().is_none());
+        assert!(engine.eligible_recall(expired, 1, true).unwrap().is_none());
+        assert!(
+            engine
+                .eligible_recall(superseded, 1, true)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            engine
+                .eligible_recall(malformed, 1, true)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            engine
+                .eligible_recall(forgotten, 1, true)
+                .unwrap()
+                .is_none()
+        );
+        assert!(engine.recent_exchanges().unwrap().is_empty());
+    }
+
+    #[test]
+    fn recall_result_and_query_work_are_capped() {
+        let mut engine = ContextEngine::transient().unwrap();
+        for _ in 0..MAX_DOCUMENTS {
+            engine
+                .commit_exchange("repeated target", "answer", false)
+                .unwrap();
+        }
+        let start = std::time::Instant::now();
+        let first = engine.search_recall("target", true).unwrap();
+        eprintln!(
+            "isolated recall {:?} for {MAX_DOCUMENTS} retained documents",
+            start.elapsed()
+        );
+        assert_eq!(first.len(), MAX_SEARCH_RESULTS);
+        assert_eq!(first, engine.search_recall("target", true).unwrap());
+        assert!(
+            search_expression("a b c d e f g h i")
+                .unwrap()
+                .unwrap()
+                .matches(" OR ")
+                .count()
+                < MAX_SEARCH_TERMS
+        );
+        assert_eq!(
+            search_expression(&"z".repeat(MAX_SEARCH_TERM_BYTES + 1)).unwrap(),
+            None
+        );
     }
 
     #[test]
