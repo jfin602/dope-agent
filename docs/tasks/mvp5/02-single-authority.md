@@ -1,6 +1,6 @@
 # Single authoritative context engine
 
-Status: planned; run only with explicit implementation authorization.
+Status: superseded historical draft. Use the Stack 1 prompts and accepted `contract.md`; do not run this draft.
 
 Read [root AGENTS.md](../../../AGENTS.md), [context contract](../../CONTEXT.md), [memory contract](../../MEMORY.md), [architecture](../../ARCHITECTURE.md), [config](../../CONFIG.md), [tools](../../TOOLS.md), [voice](../../VOICE.md) and [stack](README.md). Inspect current source and preceding receipts. Keep unrelated changes, learner checkpoint, existing privacy/approval controls and historical qualification records intact.
 

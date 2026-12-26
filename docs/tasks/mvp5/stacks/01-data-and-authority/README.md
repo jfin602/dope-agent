@@ -1,15 +1,15 @@
 # Stack 1 — data and authority
 
-Status: four prompts prepared; none executed. This stack turns the v1 transcript plus separately mutable five-exchange history into one daemon-owned SQLite context engine. The user-visible result is that recent voice and text conversations keep working through one authority, with safe restart recall and an explicit private turn. Indexed long-term retrieval belongs to Stack 2.
+Status: S1-P1 documentation accepted; S1-P2 through P4 remain prepared and unexecuted. This stack replaces the disposable v1 transcript and five-exchange buffer with one fresh daemon-owned SQLite context engine. The user-visible result is shared text/voice context, safe new-store restart recall and an explicit private turn. An old real database is left untouched until a separate operator action. Indexed long-term retrieval belongs to Stack 2.
 
 Run through the [grand orchestrator](../../GRAND-ORCHESTRATOR.md). Each prompt is a separate boundary; review its evidence and commit before the next. The owner retains lesson-code ownership unless they explicitly authorize direct implementation.
 
 | Prompt | Deliverable | Boundary gate |
 | --- | --- | --- |
-| [S1-P1 — baseline and lifecycle contract](01-baseline-and-lifecycle.md) | Reviewable source trace, v1-to-document map and decision on session-only turns | No blocking ambiguity about authority, IDs, failure and private lifetime |
-| [S1-P2 — document schema and migration](02-schema-and-migration.md) | Versioned document schema and transactional v1 migration | Exact fixture preservation, rollback, private path checks and reopen |
-| [S1-P3 — one engine cutover](03-one-engine-cutover.md) | Same engine for persistent and in-memory normal turns; no independent `AgentContext` history | Text/voice prompt parity, atomic settlement, no disk on disabled mode |
-| [S1-P4 — private turns and parity](04-private-turns-and-parity.md) | Explicit isolated private Ask and full control/restart regression | Private absence, delete immediacy, tool/cancellation parity, no second authority |
+| [S1-P1 — baseline and lifecycle contract](01-baseline-and-lifecycle.md) | Reviewable source trace and fresh-store lifecycle decisions | No blocking ambiguity about authority, identity, legacy rejection and private lifetime |
+| [S1-P2 — fresh document schema](02-fresh-schema.md) | Versioned document schema and safe legacy-file rejection | New-store creation/reopen, rollback and private path checks |
+| [S1-P3 — one engine cutover](03-one-engine-cutover.md) | Same engine for persistent and in-memory normal turns; no independent `AgentContext` history | Text/voice integration, atomic settlement, no disk on disabled mode |
+| [S1-P4 — private turns and controls](04-private-turns-and-controls.md) | Explicit isolated private Ask and new-store control/restart regression | Private absence, forget immediacy, tool/cancellation safety, no second authority |
 
 ## Source starting points
 
@@ -23,4 +23,4 @@ Read current source and [CONTEXT.md](../../../../CONTEXT.md), [MEMORY.md](../../
 
 ## Stack release
 
-Only release Stack 2 when P1–P4 receipts and scoped commits show: v1 IDs/timestamps/full text/tool markers preserved; failed migration leaves v1 intact; enabled and disabled modes use the same validated schema; no independent mutable history remains; cancelled/failed turns are not durable successful pairs; private turns cannot enter normal memory, retrieval or logs; existing list/delete, tool-backed exclusions and request ordering still work. Keep native/live-model and installed acceptance distinct from these source gates.
+Only release Stack 2 when P1–P4 receipts and scoped commits show: fresh schema validates and rejects an old file unchanged; failed creation/commit rolls back; enabled and disabled modes use the same schema; no independent mutable history remains; cancelled/failed turns are not durable successful pairs; private turns cannot enter normal memory, retrieval or logs; new inspect/forget, tool-backed exclusions and request ordering work. Keep native/live-model and installed acceptance distinct from these source gates.

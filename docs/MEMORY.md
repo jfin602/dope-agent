@@ -4,7 +4,7 @@
 
 **MVP 3:** basic local transcript persistence follows the desktop and safe-action slices. Successful user/assistant pairs are saved atomically in SQLite at `~/.config/dope-agent/memory.db`; a recent, bounded window is restored at startup; simple inspect and delete controls are present. Failed or cancelled turns are not recorded as successful exchanges. The existing prompt budget still applies. The first retention limit is 500 complete pairs and storage failures surface clearly.
 
-**MVP 5 — unified context engine (owner-approved 2026-12-26, refined 2026-12-27, not implemented):** one shared SQLite hybrid document-relational engine/schema for every memory and context category, including permissioned desktop observations, with *separate physical database files and working contexts* for general assistant and every registered project. Retire the independent authoritative conversation buffer. The [context contract](CONTEXT.md) defines ingestion, retrieval, prompt assembly, scheduling and screen grounding; this document governs storage and memory lifecycle. MVP 4 voice and text continue to share the existing daemon. Embeddings remain optional pending measured benefit; no separate memory database.
+**MVP 5 — unified context engine (owner-approved 2026-12-26, not implemented):** one authoritative SQLite hybrid document-relational system for every memory and context category, including permissioned desktop observations. The owner later designated v1 transcript data and the five-exchange buffer as disposable placeholders. Build a fresh schema and retire the independent conversation buffer; reject an existing legacy file without changing it until a separate operator action. The [context contract](CONTEXT.md) defines ingestion, retrieval, prompt assembly, scheduling and screen grounding; this document governs storage and memory lifecycle. MVP 4 voice and text continue to share the existing daemon. Embeddings remain optional pending measured benefit; no separate memory database.
 
 ## User experience and invariants
 
@@ -21,7 +21,7 @@ Persistent data is not the model's context window. Rust builds a new bounded req
 | Semantic | User-stated facts/preferences, corrected facts, learned project knowledge with provenance | Durable until expiry, correction or deletion; inferred facts marked uncertain |
 | Environmental | Opt-in active app and event-driven screen interpretations, user-selected evidence | Raw images transient; permitted minimized observations may persist only with explicit storage permission |
 
-### Current v1 storage and behavior (historical baseline until migrated)
+### Current v1 storage and behavior (historical baseline until replaced)
 
 The following describes implemented v1, not the future authority model. Preserve its acceptance history and protections.
 
@@ -37,7 +37,7 @@ The original user prompt and final answer are saved only after the model finishe
 
 Deletion prevents a record from returning through live context or normal restart, but SQLite deletion is not cryptographic erasure. Rollback journals, backups and filesystem remnants may retain recoverable bytes. There is no automatic backup or schema migration beyond version 1. The inspector does not expose full transcripts by default; previews can still contain private text, and a saved final answer can quote selected-file content.
 
-MVP 3 persistence uses SQLite through `rusqlite`, transactions and the smallest schema needed for successful exchanges and deletion. MVP 5 replaces this dual authority with the unified document engine and adds indexed lookup and SQLite FTS5 because relevance-based recall beyond the five recent exchanges is a core requirement; local embeddings are optional only after benchmark evidence. Derived indexes are rebuildable and not authoritative memory. No remote vector DB is needed.
+MVP 3 persistence uses SQLite through `rusqlite`, transactions and the smallest schema needed for successful exchanges and deletion. MVP 5 replaces this dual authority with a fresh unified document engine and adds indexed lookup and SQLite FTS5 because relevance-based recall is a core requirement. V1 data and its retention rule are not imported as product requirements; the source's historical checks and receipts still describe v1. Local embeddings are optional only after benchmark evidence. Derived indexes are rebuildable and not authoritative memory. No remote vector DB is needed.
 
 ## Selected project-brain isolation contract (2026-12-27; not implemented)
 
@@ -51,26 +51,26 @@ Use bundled SQLite through existing rusqlite. One primary document collection is
 
 | Field | Contract |
 | --- | --- |
-| id | Stable identity; preserve legacy exchange IDs during migration |
+| id | Stable identity within the new store; no legacy ID mapping |
 | kind | Exchange, observation, working context, knowledge, episode, task; validated enum |
 | created_at / updated_at | UTC timestamps with stable deterministic ordering |
 | scope_id | Optional project/topic/activity association |
-| source | User, desktop, tool, assistant or migration; distinguish evidence from inference |
+| source | User, desktop, tool or assistant; distinguish evidence from inference |
 | summary / payload | Bounded searchable text plus validated versioned JSON |
 | importance / expires_at | Bounded ranking signal and retention policy |
 | version | Optimistic revision check, including schema/payload version as needed |
 
-Completed eligible exchanges remain atomic; tool-backed markers, full original user/final answer, source order and timestamps must survive migration. A working-context document is a revisioned projection of evidence, not a competing transcript; stale or deleted evidence invalidates it. Knowledge records distinguish explicit user statements, direct observations, verified tool outcomes, assistant claims and uncertain inference. Tasks reflect explicit user objectives or clearly marked inferred open issues, never autonomous action authority. Episodes summarize time ranges and retain source references.
+Completed eligible new exchanges remain atomic and retain their original request, verified final answer and tool-use classification. A working-context document is a revisioned projection of evidence, not a competing transcript; stale or deleted evidence invalidates it. Knowledge records distinguish explicit user statements, direct observations, verified tool outcomes, assistant claims and uncertain inference. Tasks reflect explicit user objectives or clearly marked inferred open issues, never autonomous action authority. Episodes summarize time ranges and retain source references.
 
-### Migration and lifetime
+### Fresh-store creation and lifetime
 
-Migrate known v1 transactionally to the next version with explicit schema validation, count/content/ID checks and failure rollback; do not reset, silently truncate or destroy unknown/corrupt data. Retain existing path, restrictive ownership and file modes; start with rollback journal, not WAL, until measured concurrency needs and sidecar/privacy safety are demonstrated. Rebuild FTS transactionally or fail closed. Verify restart and legacy inspect/delete compatibility, including writes disabled; never touch the user's live database during fixtures. Provide a documented safe backup/recovery choice before real migration, with private permissions and deletion caveats.
+Create a different versioned schema with explicit validation and transaction rollback. Reject v1, unknown, unversioned nonempty, corrupt and unsafe files without modifying them; do not reset, truncate or silently substitute a new store. A real legacy file requires a separately authorized operator retirement action and verified private backup before the locked path can host the fresh store. Retain restrictive ownership and file modes; start with rollback journal, not WAL, until measured concurrency needs and sidecar/privacy safety are demonstrated. Rebuild FTS transactionally or fail closed. Verify new-store restart and inspect/forget behavior; never touch the user's live database during fixtures. Backups can retain deleted data and need an explicit owner-managed lifetime.
 
 Use the same engine and schema in the general brain on disk when explicitly enabled, or SQLite :memory: when general persistence is disabled; never hydrate old general durable data in disabled mode. Independently opted-in project brains use their own private on-disk store when selected. Private turns use isolated transient context and must not contribute to later normal turns, jobs, durable logs or indexes. No separate voice, transcript, desktop, knowledge or vector database **within any brain**; project-brain databases are intentional independent instances of the same engine. Runtime buffers and read-only snapshots are bounded and do not own memory.
 
 ### Retention and provenance
 
-Enforce per-kind time/count/byte ceilings and a global storage budget before enabling automatic observation. Retain existing 500-exchange bound until replacement limits are defined and verified. Index only policy-eligible text; exclude expired, superseded, forgotten or unauthorized documents. Derived summaries retain evidence edges; expiry may preserve permitted provenance metadata with unavailable-evidence status, whereas explicit forget invalidates dependent documents and search/prompt caches, queued work and in-flight commits. Deletion is not cryptographic erasure. Rust controls transactions, permissions and version checks; model proposals cannot authorize writes.
+Enforce initial bounded payload and exchange limits in Stack 1, then per-kind time/count/byte ceilings and a global storage budget before enabling automatic observation. The v1 500-exchange bound is not a new-store requirement. Index only policy-eligible text; exclude expired, superseded, forgotten or unauthorized documents. Derived summaries retain evidence edges; expiry may preserve permitted provenance metadata with unavailable-evidence status, whereas explicit forget invalidates dependent documents and search/prompt caches, queued work and in-flight commits. Deletion is not cryptographic erasure. Rust controls transactions, permissions and version checks; model proposals cannot authorize writes.
 
 ### Context assembly
 
@@ -108,4 +108,4 @@ Use a fake provider that records input messages and returns deterministic respon
 
 ## Voice and long-term recall acceptance
 
-Finalized valid voice input is one ordinary Ask; only successfully completed eligible exchanges enter durable memory under existing opt-in policy. Partial transcripts, cancelled turns, reasoning, raw audio and queued playback are not durable exchanges. Interrupting playback alone does not delete an already completed answer; do not assume unplayed content was heard. MVP 5 must explicitly distinguish user-stated facts, observed tool evidence and assistant claims, rank with source IDs/timestamps, invalidate corrections/deletions and prevent stale jobs from resurrecting forgotten records. Revisit the 500-pair retention limit using bounded, user-configurable policy and migration evidence rather than removing it without limits. See [PRINCIPLES.md](PRINCIPLES.md) and [VOICE.md](VOICE.md).
+Finalized valid voice input is one ordinary Ask; only successfully completed eligible exchanges enter durable memory under existing opt-in policy. Partial transcripts, cancelled turns, reasoning, raw audio and queued playback are not durable exchanges. Interrupting playback alone does not delete an already completed answer; do not assume unplayed content was heard. MVP 5 must explicitly distinguish user-stated facts, observed tool evidence and assistant claims, rank with source IDs/timestamps, invalidate corrections/deletions and prevent stale jobs from resurrecting forgotten records. Define and test new bounded retention limits without treating the v1 500-pair rule as a requirement. See [PRINCIPLES.md](PRINCIPLES.md) and [VOICE.md](VOICE.md).
