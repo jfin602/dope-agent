@@ -16,7 +16,7 @@ The user explicitly authorized Codex to complete MVP 2 implementation. The code 
 
 **Historical learner checkpoint: MVP 4.1 — Voice configuration and runtime connectivity.** The owner reports MVP 4 complete and separately authorized MVP 5 Stack 2 implementation. The earlier MVP 4 P1–P6 source implementation was separately authorized and is recorded in [MVP 4 qualification](tasks/mvp4/qualification/orchestration-progress.md); this does not retroactively mark learner exercises passed. The user separately authorized Codex to complete MVP 3: private versioned schema, opt-in atomic storage, bounded startup restore, and user-controlled inspection/deletion at `~/.config/dope-agent/memory.db`. Isolated source-built daemon restart, mock-provider prompt capture, a live LM Studio Ask/save, and a Mint/X11 popup inspect/cancel/delete smoke check support the basic MVP 3 gate. The installed daemon/desktop, live-model recall after restart, and actual installed shortcut remain unqualified. There is no mandatory chat selector.
 
-**MVP 5 Stacks 1–2 source boundary:** the owner separately authorized each whole-stack run after clarifying that v1 saved entries are disposable. [Qualification receipts](tasks/mvp5/qualification/) record the fresh schema, single normal authority, private turns, eligible retrieval, owner controls and read-only activity projection. This is implementation evidence, not a learner exercise pass or a live/installed acceptance claim. The historical learner checkpoint remains unchanged.
+**MVP 5 Stacks 1–2 source boundary:** the owner separately authorized each whole-stack run after clarifying that v1 saved entries are disposable. [Qualification receipts](tasks/mvp5/qualification/) record the fresh schema, single normal authority, private turns, eligible retrieval, owner controls and read-only activity projection. This is implementation evidence, not a learner exercise pass or a live/installed acceptance claim. Stack 3 prompts are prepared but not executed; the historical learner checkpoint remains unchanged.
 
 The owner selected [bundled Balanced voice](tasks/mvp4/bundled-balanced-voice.md) as an additional MVP 4 distribution follow-up. This documentation decision does not implement a lesson, accept P7, or advance the learner checkpoint. Keep release packaging, daemon-owned speech lifecycle, settings migration and installed clean-profile qualification as separate future exercises or separately authorized maintenance tasks.
 
@@ -66,7 +66,7 @@ MVP 2 rows record source work completed under the user's explicit Task 2 authori
 
 ## MVP 5 — unified context engine lessons (historical course map)
 
-Preserve historical accepted lesson checkpoints without treating them as a stop on a separately authorized MVP 5 stack run. Each exercise has a runnable acceptance check. The [Stack 2 orchestrator](tasks/mvp5/stacks/02-useful-recall/ORCHESTRATOR.md) grants one continuous P1–P6 run when invoked. See [the task stack](tasks/mvp5/README.md).
+Preserve historical accepted lesson checkpoints without treating them as a stop on a separately authorized MVP 5 stack run. Each exercise has a runnable acceptance check. Stack 2's six source boundaries are complete; the [Stack 3 orchestrator](tasks/mvp5/stacks/03-permissioned-screen-grounding/ORCHESTRATOR.md) grants one continuous P1–P5 source run when invoked. See [the task stack](tasks/mvp5/README.md).
 
 | Lesson | Rust concept | Observable check |
 | --- | --- | --- |
@@ -88,7 +88,7 @@ The Stack 2 implementation order puts minimum correction and owner forget contro
 
 ## Future companion lessons (after MVP 6; not implemented)
 
-These are future learner exercises, **not authorization** to code or claims of completion. Keep archived Phase 7/8 numbers below as historical curriculum, not current milestone IDs. The current separately invoked implementation path is MVP 5 Stack 2. See [COMPANIONS.md](COMPANIONS.md).
+These are future learner exercises, **not authorization** to code or claims of completion. Keep archived Phase 7/8 numbers below as historical curriculum, not current milestone IDs. The next separately invoked implementation path is MVP 5 Stack 3. See [COMPANIONS.md](COMPANIONS.md).
 
 | Lesson | Rust concept and user-visible feature | Acceptance |
 | --- | --- | --- |

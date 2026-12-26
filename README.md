@@ -92,7 +92,7 @@ This formats source, checks and lints all targets, and runs tests. Use `cargo fm
 - [Filesystem and configuration contract](docs/CONFIG.md): locked single agent-home layout, env-file design and implementation milestones.
 - [Memory and context](docs/MEMORY.md): current fresh exchange store, historical v1 behavior and later document design.
 - [Context engine](docs/CONTEXT.md): sole memory authority, retrieval, screen grounding and scheduling.
-- [MVP 5 implementation prompts](docs/tasks/mvp5/README.md): staged, separately authorized fresh-store and context work.
+- [MVP 5 implementation prompts](docs/tasks/mvp5/README.md): Stacks 1–2 source-qualified; Stack 3 permissioned screen grounding prompts prepared for a separately invoked run.
 - [Tool contracts and agent loop](docs/TOOLS.md): four-tool protocol, authorization and limits.
 - [Rust course](docs/COURSE.md): feature-first exercises, historical checkpoint and post-MVP backlog.
 - [Instructor contract](AGENTS.md): how AI assistance supports the learner without doing the exercises for them.

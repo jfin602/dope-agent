@@ -4,6 +4,8 @@ Status: prepared coordination prompt, not implementation authorization. Use this
 
 **Stack 2 authorization:** the owner requested a [Stack 2 whole-stack orchestrator](stacks/02-useful-recall/ORCHESTRATOR.md). When that prompt is invoked, its explicit authorization covers all six Stack 2 implementation boundaries and permits progression after each passing gate and scoped commit. Its narrower stack instructions govern that run. This general prompt's one-boundary stop applies when no authorized whole-stack orchestrator is selected; preparing the Stack 2 prompt is not the same as executing it.
 
+**Stack 3 authorization:** the prepared [Stack 3 whole-stack orchestrator](stacks/03-permissioned-screen-grounding/ORCHESTRATOR.md) covers five implementation boundaries when invoked and likewise continues after each passing source gate and scoped commit. Its permission and evidence rules govern that run. Writing it does not grant live screen/microphone access or execute the prompts. The one-boundary stop below still applies when no whole-stack orchestrator is invoked.
+
 ## Mission
 
 Deliver the [five-stack roadmap](ROADMAP.md) in order while establishing one authoritative context engine and preserving user control and the existing voice/tool safety behavior. The v1 transcript and five-exchange buffer are disposable placeholders; an existing real database is never changed without a separate operator action. Select **one** authorized prompt, establish its baseline, execute only its scope, verify its gate, record its receipt, commit that accepted boundary, report the result and stop. Resume at the next boundary only after a new explicit request or a clearly authorized continuation that respects the learner's one-exercise-at-a-time contract.
@@ -28,7 +30,7 @@ Deliver the [five-stack roadmap](ROADMAP.md) in order while establishing one aut
 | --- | --- |
 | 1 → 2 | Fresh-schema creation, rollback and legacy-file rejection pass; one engine owns normal context; disabled/private behavior and text/voice integration pass; no independent history remains |
 | 2 → 3 | Retrieval, budget, A → B → A, source eligibility and minimum correction/forget protections pass |
-| 3 → 4 | Disabled/revoked capture, scope, transient-buffer and synthetic-image gates pass before observation-model work |
+| 3 → 4 | Source fixtures pass for disabled/revoked capture, scope, transient buffers, image request/budget and on-demand text/voice integration; real-provider synthetic-image proof remains required before any live-screen claim or live observation-model work |
 | 4 → 5 | Interactive priority, stale-job rejection, provenance, deletion cascade and bounded resource gates pass |
 | 5 → complete | Integrated source, live-model, desktop and installed claims each have their own reproducible evidence; partial tiers remain explicit |
 
