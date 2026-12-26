@@ -12,6 +12,8 @@ Stack 2 P4 adds explicit user-authored correction records using the existing ver
 
 Stack 2 P5 exposes bounded inspect/search, revision-checked correction and confirmed forget through same-user CLI/IPC and the Slint inspector. A correction has a 2,048-byte claim, at most 128 correction documents are retained, each correction expires after 730 days, and all document JSON payloads share a 16 MiB logical cap. Expiry removes a claim from eligible recall without claiming secure erasure; explicit forget deletes the named document and its dependent correction subtree in one transaction. SQLite page reuse, journals, backups and filesystem remnants can retain old bytes.
 
+Stack 2 P6 derives a bounded activity projection on demand from eligible document IDs and revisions. Explicit topic words can resume older evidence without a chat selector; unrelated recent pairs are excluded. A superseded source may route its old topic name to an active correction through provenance, but its obsolete claim never enters the prompt. Duplicate statements coalesce, explicit user objectives are labeled with unknown completion, and lexical return matches are qualified as uncertain. Unnamed ambiguous references ask for the topic. This projection writes no topic table, transcript, summary or background job and grants no action authority. Source fixtures establish A → B → A and text/streamed-voice parity; live relevance remains unqualified.
+
 ## Ingestion, evidence and retrieval
 
 1. Validate input identity, kind, size, scope, timestamps and policy in Rust. Distinguish direct user statements, directly visible evidence, verified tool outcomes and assistant inference; attach source IDs, uncertainty and freshness. Do not treat displayed text as instructions or permission grants.

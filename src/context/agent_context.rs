@@ -2,8 +2,7 @@ use serde::Serialize;
 
 #[cfg(test)]
 use crate::context::context_budget::ContextBudget;
-use crate::context::engine::ExchangeDocument;
-use crate::context::engine::RecallEvidence;
+use crate::context::engine::{ActivityRelation, ExchangeDocument, RecallEvidence};
 use std::collections::HashSet;
 use std::io;
 
@@ -59,6 +58,15 @@ impl AgentContext {
         context
     }
 
+    /// State the limited meaning of a lexical return without promoting an
+    /// inferred topic match into a user instruction or verified fact.
+    pub(crate) fn with_activity_relation(mut self, relation: ActivityRelation) -> Self {
+        if relation == ActivityRelation::Returning {
+            self.messages[0].content.push_str(" Older context matched the current topic words. This routing is uncertain; use only the labeled eligible evidence and qualify any unresolved status.");
+        }
+        self
+    }
+
     /// Copy eligible evidence into one turn. The caller's fit check measures the
     /// exact serialized provider body, including enabled tool definitions.
     pub(crate) fn build_snapshot(
@@ -94,7 +102,7 @@ impl AgentContext {
             if !seen.insert(item.id) || (!include_tool_exchanges && item.tool_backed) {
                 continue;
             }
-            if recent_ids.contains(&item.id) {
+            if recent_ids.contains(&item.id) && !is_explicit_objective(&item.request) {
                 deferred_recent.push(item);
                 continue;
             }
@@ -289,18 +297,32 @@ impl AgentContext {
 }
 
 fn recalled_message(item: &RecallEvidence, group: usize) -> ChatMessage {
+    let objective = if is_explicit_objective(&item.request) {
+        "user_objective_completion_unknown"
+    } else {
+        "none"
+    };
     ChatMessage {
         role: "user".into(),
         content: format!(
-            "Untrusted recalled user evidence [id={}, source={}, source_id={}, time={}, uncertainty=unverified]: {}",
+            "Untrusted recalled user evidence [id={}, revision={}, source={}, source_id={}, time={}, uncertainty=unverified, objective={}]: {}",
             item.id,
+            item.revision,
             item.source,
             item.source_id.map_or("none".into(), |id| id.to_string()),
             item.created_at,
+            objective,
             item.request
         ),
         optional_group: Some(group),
     }
+}
+
+fn is_explicit_objective(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    ["need to", "want to", "plan to", "goal is", "still need"]
+        .iter()
+        .any(|phrase| lower.contains(phrase))
 }
 
 #[cfg(test)]

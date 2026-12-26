@@ -1,8 +1,9 @@
 //! The versioned SQLite authority for completed context documents.
 //!
-//! Stack 1 initially records validated exchanges. Later document kinds can use
-//! the same connection and identity space without adding another history store.
+//! It owns validated exchanges and user corrections. Read-only activity
+//! projections reuse those documents without adding another history store.
 
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
@@ -42,7 +43,6 @@ const MAX_RECENT: i64 = 16;
 const MAX_SEARCH_QUERY_BYTES: usize = 512;
 const MAX_SEARCH_TERMS: usize = 8;
 const MAX_SEARCH_TERM_BYTES: usize = 64;
-const MAX_SEARCH_CANDIDATES: i64 = 64;
 const MAX_SEARCH_RESULTS: usize = 8;
 /// Provenance remains valid through superseded ancestors, but any expired or
 /// forgotten ancestor makes a descendant correction unavailable to recall.
@@ -113,6 +113,44 @@ pub(crate) struct MemoryDocument {
     pub(crate) source_id: Option<i64>,
     pub(crate) revision: i64,
     pub(crate) lifecycle: String,
+}
+
+/// One request-scoped view of a named activity. Its copied documents retain
+/// eligible source IDs/revisions and are never stored as another authority.
+pub(crate) struct ActivityProjection {
+    pub(crate) exchanges: Vec<ExchangeDocument>,
+    pub(crate) evidence: Vec<RecallEvidence>,
+    pub(crate) relation: ActivityRelation,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ActivityRelation {
+    New,
+    Continuing,
+    Returning,
+    Ambiguous,
+}
+
+struct ActivityNode {
+    id: i64,
+    revision: i64,
+    lifecycle: String,
+    text: String,
+    source_id: Option<i64>,
+}
+
+/// The fields needed to verify one selected document and its ancestor chain.
+struct RecallRow {
+    id: i64,
+    revision: i64,
+    created_at: String,
+    tool_backed: i64,
+    payload: String,
+    kind: String,
+    scope: String,
+    source: String,
+    lifecycle: String,
+    unexpired: bool,
 }
 
 impl ContextEngine {
@@ -371,6 +409,141 @@ impl ContextEngine {
         Ok(id)
     }
 
+    /// Resolve an explicit user topic against the current document authority.
+    /// Superseded text may route a topic name to its correction, but only the
+    /// active eligible descendant can enter the returned prompt projection.
+    pub(crate) fn project_activity(
+        &self,
+        prompt: &str,
+        include_tool_backed: bool,
+    ) -> io::Result<ActivityProjection> {
+        self.ensure_private()?;
+        let (terms, ambiguous) = activity_terms(prompt);
+        if ambiguous || terms.is_empty() {
+            return Ok(ActivityProjection {
+                exchanges: Vec::new(),
+                evidence: Vec::new(),
+                relation: if ambiguous {
+                    ActivityRelation::Ambiguous
+                } else {
+                    ActivityRelation::New
+                },
+            });
+        }
+
+        // This bounded scan supplies provenance routing when a correction no
+        // longer contains its source's topic word. It does not expose old text.
+        let mut statement = self.connection.prepare(
+            "SELECT id, revision, lifecycle, kind, json_extract(payload, '$.request'), json_extract(payload, '$.claim'), json_extract(payload, '$.source_id') FROM documents WHERE scope = 'normal' AND kind IN ('exchange', 'correction') ORDER BY id DESC LIMIT 629"
+        ).map_err(db_error)?;
+        let rows = statement
+            .query_map([], |row| {
+                let kind: String = row.get(3)?;
+                Ok(ActivityNode {
+                    id: row.get(0)?,
+                    revision: row.get(1)?,
+                    lifecycle: row.get(2)?,
+                    text: if kind == "exchange" {
+                        row.get(4)?
+                    } else {
+                        row.get(5)?
+                    },
+                    source_id: row.get(6)?,
+                })
+            })
+            .map_err(db_error)?;
+        let nodes = rows.collect::<Result<Vec<_>, _>>().map_err(db_error)?;
+        if nodes.len() > (MAX_DOCUMENTS + MAX_CORRECTIONS) as usize {
+            return Err(invalid("Context document count exceeds activity bound"));
+        }
+        let by_id: HashMap<i64, &ActivityNode> = nodes.iter().map(|node| (node.id, node)).collect();
+        let children: HashMap<i64, i64> = nodes
+            .iter()
+            .filter_map(|node| node.source_id.map(|parent| (parent, node.id)))
+            .collect();
+
+        // Indexed active results retain the P2 relevance order. The scan adds
+        // only provenance routes that FTS intentionally removed at correction.
+        let active = self.search_recall(&terms.join(" "), include_tool_backed)?;
+        let mut candidates = Vec::<(usize, usize, i64, i64)>::new();
+        for (rank, item) in active.iter().enumerate() {
+            let score = activity_overlap(&item.request, &terms);
+            if score > 0 {
+                candidates.push((score, rank, item.id, item.revision));
+            }
+        }
+        for node in &nodes {
+            if node.lifecycle != "superseded" || activity_overlap(&node.text, &terms) == 0 {
+                continue;
+            }
+            let mut descendant = node.id;
+            // Correction chains are capped at 128 documents; a cycle or
+            // missing edge is treated as unavailable rather than inferred.
+            for _ in 0..MAX_CORRECTIONS {
+                let Some(child) = children.get(&descendant) else {
+                    break;
+                };
+                descendant = *child;
+            }
+            if let Some(current) = by_id.get(&descendant)
+                && current.lifecycle == "active"
+            {
+                candidates.push((
+                    activity_overlap(&node.text, &terms),
+                    active.len(),
+                    current.id,
+                    current.revision,
+                ));
+            }
+        }
+        candidates.sort_by(|left, right| {
+            right
+                .0
+                .cmp(&left.0)
+                .then(left.1.cmp(&right.1))
+                .then(right.2.cmp(&left.2))
+        });
+        let mut seen_ids = HashSet::new();
+        let mut seen_text = HashSet::new();
+        let mut evidence = Vec::new();
+        for (_, _, id, revision) in candidates {
+            if !seen_ids.insert(id) {
+                continue;
+            }
+            let Some(current) = self.eligible_recall(id, revision, include_tool_backed)? else {
+                continue;
+            };
+            if !seen_text.insert(current.request.to_lowercase()) {
+                continue;
+            }
+            evidence.push(current);
+            if evidence.len() == MAX_SEARCH_RESULTS {
+                break;
+            }
+        }
+        let selected: HashSet<i64> = evidence.iter().map(|item| item.id).collect();
+        let recent = self.recent_exchanges()?;
+        let latest_id = recent.last().map(|exchange| exchange.id);
+        let exchanges = recent
+            .into_iter()
+            .filter(|exchange| {
+                selected.contains(&exchange.id) && (include_tool_backed || !exchange.tool_backed)
+            })
+            .collect();
+        let relation = if evidence.is_empty() {
+            ActivityRelation::New
+        } else if latest_id.is_some_and(|id| selected.contains(&id)) {
+            ActivityRelation::Continuing
+        } else {
+            ActivityRelation::Returning
+        };
+        Ok(ActivityProjection {
+            exchanges,
+            evidence,
+            relation,
+        })
+    }
+
     /// A bounded copy is safe to use after dropping the engine mutex.
     pub(crate) fn recent_exchanges(&self) -> io::Result<Vec<ExchangeDocument>> {
         self.ensure_private()?;
@@ -397,8 +570,8 @@ impl ContextEngine {
         Ok(documents)
     }
 
-    /// Search eligible normal-scope user requests. The store is bounded at 500
-    /// documents, and both the FTS expression and copied result are capped.
+    /// Search eligible normal-scope user text. The FTS expression and result
+    /// are capped, and the store bounds the number of possible matches.
     pub(crate) fn search_recall(
         &self,
         query: &str,
@@ -408,51 +581,36 @@ impl ContextEngine {
         let Some(expression) = search_expression(query)? else {
             return Ok(Vec::new());
         };
-        let now = now_utc(&self.connection)?;
-        // Eligibility, including correction ancestry, precedes rank and cap.
-        let sql = format!(
-            "{LINEAGE_SQL} SELECT d.id, d.revision, d.created_at, d.tool_backed, d.payload, d.kind \
-             FROM document_fts JOIN documents AS d ON d.id = document_fts.rowid JOIN lineage l ON l.id = d.id \
-             WHERE document_fts MATCH ?2 AND d.lifecycle = 'active' AND (?3 = 1 OR d.tool_backed = 0) \
-             ORDER BY bm25(document_fts), d.id DESC LIMIT ?4"
-        );
-        let mut statement = self.connection.prepare(&sql).map_err(db_error)?;
+        // Check every indexed match before ranking and taking the top eight;
+        // expired high-scoring rows cannot hide an eligible lower-scoring row.
+        let mut statement = self.connection.prepare(
+            "SELECT d.id, d.revision, bm25(document_fts) FROM document_fts JOIN documents d ON d.id = document_fts.rowid WHERE document_fts MATCH ?1 AND d.lifecycle = 'active' AND (?2 = 1 OR d.tool_backed = 0)"
+        ).map_err(db_error)?;
         let rows = statement
-            .query_map(
-                params![
-                    now,
-                    expression,
-                    i64::from(include_tool_backed),
-                    MAX_SEARCH_CANDIDATES
-                ],
-                |row| {
-                    Ok((
-                        row.get::<_, i64>(0)?,
-                        row.get::<_, i64>(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, i64>(3)?,
-                        row.get::<_, String>(4)?,
-                        row.get::<_, String>(5)?,
-                    ))
-                },
-            )
+            .query_map(params![expression, i64::from(include_tool_backed)], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, f64>(2)?,
+                ))
+            })
             .map_err(db_error)?;
-        let mut evidence = Vec::new();
-        for row in rows {
-            let (id, revision, created_at, tool_backed, payload, kind) = row.map_err(db_error)?;
-            evidence.push(parse_recall(
-                id,
-                revision,
-                created_at,
-                tool_backed,
-                &payload,
-                &kind,
-            )?);
-            if evidence.len() == MAX_SEARCH_RESULTS {
-                break;
+        let candidates = rows.collect::<Result<Vec<_>, _>>().map_err(db_error)?;
+        if candidates.len() > (MAX_DOCUMENTS + MAX_CORRECTIONS) as usize {
+            return Err(invalid("Indexed recall exceeds document bound"));
+        }
+        let mut eligible = Vec::new();
+        for (id, revision, rank) in candidates {
+            if let Some(item) = self.eligible_recall(id, revision, include_tool_backed)? {
+                eligible.push((rank, item));
             }
         }
-        Ok(evidence)
+        eligible.sort_by(|left, right| left.0.total_cmp(&right.0).then(right.1.id.cmp(&left.1.id)));
+        Ok(eligible
+            .into_iter()
+            .take(MAX_SEARCH_RESULTS)
+            .map(|(_, item)| item)
+            .collect())
     }
 
     /// Recheck a candidate immediately before a snapshot uses it. A correction,
@@ -468,26 +626,54 @@ impl ContextEngine {
             return Ok(None);
         }
         let now = now_utc(&self.connection)?;
-        let sql = format!(
-            "{LINEAGE_SQL} SELECT d.id, d.revision, d.created_at, d.tool_backed, d.payload, d.kind \
-             FROM documents d JOIN lineage l ON l.id = d.id WHERE d.id = ?2 AND d.revision = ?3 \
-             AND d.lifecycle = 'active' AND (?4 = 1 OR d.tool_backed = 0)"
-        );
-        let mut statement = self.connection.prepare(&sql).map_err(db_error)?;
-        let mut rows = statement
-            .query(params![now, id, revision, i64::from(include_tool_backed)])
-            .map_err(db_error)?;
-        let Some(row) = rows.next().map_err(db_error)? else {
-            return Ok(None);
-        };
-        Ok(Some(parse_recall(
-            row.get(0).map_err(db_error)?,
-            row.get(1).map_err(db_error)?,
-            row.get(2).map_err(db_error)?,
-            row.get(3).map_err(db_error)?,
-            &row.get::<_, String>(4).map_err(db_error)?,
-            &row.get::<_, String>(5).map_err(db_error)?,
-        )?))
+        let mut current_id = id;
+        let mut child_revision = None;
+        let mut target = None;
+        // Follow only this source chain by primary key. The 128-correction cap
+        // bounds depth, and any missing, expired or stale ancestor fails closed.
+        for _ in 0..=MAX_CORRECTIONS {
+            let Some(row) = load_recall_row(&self.connection, current_id, &now)? else {
+                return Ok(None);
+            };
+            if row.scope != "normal" || !row.unexpired {
+                return Ok(None);
+            }
+            if let Some(child) = child_revision {
+                if row.revision.checked_add(1) != Some(child) || row.lifecycle != "superseded" {
+                    return Ok(None);
+                }
+            } else if row.revision != revision
+                || row.lifecycle != "active"
+                || (!include_tool_backed && row.tool_backed != 0)
+            {
+                return Ok(None);
+            }
+            let parsed = parse_recall(
+                row.id,
+                row.revision,
+                row.created_at,
+                row.tool_backed,
+                &row.payload,
+                &row.kind,
+            )?;
+            if target.is_none() {
+                target = Some(parsed);
+            }
+            if row.kind == "exchange" {
+                return if row.source == "user_turn" && row.revision == 1 {
+                    Ok(target)
+                } else {
+                    Ok(None)
+                };
+            }
+            if row.kind != "correction" || row.source != "user_correction" {
+                return Ok(None);
+            }
+            let correction = parse_correction(row.id, &row.payload)?;
+            current_id = correction.source_id;
+            child_revision = Some(row.revision);
+        }
+        Ok(None)
     }
 
     pub(crate) fn list_page(
@@ -620,6 +806,29 @@ fn parse_correction(id: i64, encoded: &str) -> io::Result<CorrectionPayload> {
     Ok(payload)
 }
 
+fn load_recall_row(connection: &Connection, id: i64, now: &str) -> io::Result<Option<RecallRow>> {
+    connection.query_row(
+        "SELECT id, revision, created_at, tool_backed, payload, kind, scope, source, lifecycle, \
+         CASE WHEN expires_at IS NULL THEN 1 \
+              WHEN strftime('%Y-%m-%dT%H:%M:%fZ', expires_at) = expires_at AND expires_at > ?2 THEN 1 \
+              ELSE 0 END \
+         FROM documents WHERE id = ?1",
+        params![id, now],
+        |row| Ok(RecallRow {
+            id: row.get(0)?,
+            revision: row.get(1)?,
+            created_at: row.get(2)?,
+            tool_backed: row.get(3)?,
+            payload: row.get(4)?,
+            kind: row.get(5)?,
+            scope: row.get(6)?,
+            source: row.get(7)?,
+            lifecycle: row.get(8)?,
+            unexpired: row.get::<_, i64>(9)? == 1,
+        })
+    ).optional().map_err(db_error)
+}
+
 fn parse_recall(
     id: i64,
     revision: i64,
@@ -748,6 +957,183 @@ fn search_expression(query: &str) -> io::Result<Option<String>> {
             .collect::<Vec<_>>()
             .join(" OR "),
     ))
+}
+
+/// Only explicit lexical references route a stored activity. Deictic requests
+/// without a named referent ask for clarification instead of guessing from a
+/// recently discussed but potentially unrelated activity.
+fn activity_terms(prompt: &str) -> (Vec<String>, bool) {
+    let mut end = prompt.len().min(MAX_SEARCH_QUERY_BYTES);
+    while !prompt.is_char_boundary(end) {
+        end -= 1;
+    }
+    let words: Vec<String> = prompt[..end]
+        .split(|character: char| !character.is_alphanumeric())
+        .filter(|token| !token.is_empty())
+        .map(str::to_lowercase)
+        .collect();
+    let distinctive = |word: &str| {
+        word.len() >= 3
+            && word.len() <= 48
+            && !matches!(
+                word,
+                "the"
+                    | "and"
+                    | "for"
+                    | "with"
+                    | "from"
+                    | "into"
+                    | "about"
+                    | "that"
+                    | "this"
+                    | "these"
+                    | "those"
+                    | "what"
+                    | "when"
+                    | "where"
+                    | "which"
+                    | "would"
+                    | "could"
+                    | "should"
+                    | "please"
+                    | "tell"
+                    | "show"
+                    | "help"
+                    | "need"
+                    | "want"
+                    | "plan"
+                    | "continue"
+                    | "return"
+                    | "back"
+                    | "again"
+                    | "earlier"
+                    | "previous"
+                    | "topic"
+                    | "project"
+                    | "activity"
+                    | "thing"
+                    | "some"
+                    | "new"
+                    | "more"
+                    | "still"
+                    | "already"
+                    | "after"
+                    | "before"
+                    | "then"
+                    | "have"
+                    | "will"
+                    | "were"
+                    | "been"
+                    | "your"
+                    | "mine"
+                    | "ours"
+                    | "today"
+                    | "yesterday"
+                    | "tomorrow"
+                    | "happened"
+                    | "same"
+                    | "other"
+                    | "just"
+                    | "only"
+                    | "also"
+                    | "there"
+                    | "here"
+                    | "does"
+                    | "doesn"
+                    | "did"
+                    | "didn"
+                    | "can"
+                    | "not"
+                    | "are"
+                    | "was"
+                    | "how"
+                    | "why"
+                    | "who"
+                    | "all"
+                    | "any"
+                    | "its"
+                    | "our"
+                    | "you"
+                    | "me"
+                    | "let"
+                    | "switch"
+                    | "focus"
+                    | "discuss"
+                    | "work"
+                    | "working"
+                    | "status"
+                    | "update"
+                    | "question"
+                    | "answer"
+            )
+    };
+    if words.iter().any(|word| word == "or")
+        && words
+            .iter()
+            .filter(|word| distinctive(word))
+            .take(2)
+            .count()
+            == 2
+    {
+        return (Vec::new(), true);
+    }
+    for (index, word) in words.iter().enumerate() {
+        let explicit = (word == "back" || word == "return")
+            && words.get(index + 1).is_some_and(|next| next == "to")
+            || matches!(word.as_str(), "about" | "regarding");
+        if explicit {
+            let start = if word == "back" || word == "return" {
+                index + 2
+            } else {
+                index + 1
+            };
+            if let Some(anchor) = words
+                .iter()
+                .skip(start)
+                .take(4)
+                .find(|term| distinctive(term))
+            {
+                return (vec![anchor.clone()], false);
+            }
+            return (Vec::new(), true);
+        }
+    }
+    let mut terms = Vec::new();
+    for word in &words {
+        if distinctive(word) && !terms.contains(word) {
+            terms.push(word.clone());
+            if terms.len() == MAX_SEARCH_TERMS {
+                break;
+            }
+        }
+    }
+    let ambiguous = (words.iter().any(|word| word == "or") && terms.len() > 1)
+        || (terms.is_empty()
+            && words.iter().any(|word| {
+                matches!(
+                    word.as_str(),
+                    "it" | "that"
+                        | "this"
+                        | "those"
+                        | "them"
+                        | "there"
+                        | "earlier"
+                        | "previous"
+                        | "continue"
+                        | "again"
+                        | "back"
+                )
+            }));
+    (terms, ambiguous)
+}
+
+fn activity_overlap(text: &str, terms: &[String]) -> usize {
+    let words: HashSet<String> = text
+        .split(|character: char| !character.is_alphanumeric())
+        .filter(|token| !token.is_empty())
+        .map(str::to_lowercase)
+        .collect();
+    terms.iter().filter(|term| words.contains(*term)).count()
 }
 
 fn create_schema(connection: &mut Connection) -> io::Result<()> {
@@ -1794,6 +2180,260 @@ mod tests {
                     .get::<_, i64>(0))
                 .unwrap(),
             0
+        );
+    }
+
+    #[test]
+    fn activity_projection_returns_to_named_topic_without_unrelated_history() {
+        let mut engine = ContextEngine::transient().unwrap();
+        let lighthouse = engine
+            .commit_exchange(
+                "I need to restore the lighthouse lens",
+                "unverified plan",
+                false,
+            )
+            .unwrap();
+        engine
+            .commit_exchange("The garden irrigation is broken", "garden answer", false)
+            .unwrap();
+        engine
+            .connection
+            .execute(
+                "UPDATE documents SET created_at = '2026-01-01T00:00:00.000Z'",
+                [],
+            )
+            .unwrap();
+        let started = std::time::Instant::now();
+        let projection = engine
+            .project_activity("Back to lighthouse, what is the plan?", true)
+            .unwrap();
+        eprintln!(
+            "P6 isolated activity projection: {} evidence in {:?}",
+            projection.evidence.len(),
+            started.elapsed()
+        );
+        assert_eq!(projection.relation, ActivityRelation::Returning);
+        assert_eq!(projection.evidence.len(), 1);
+        assert_eq!(projection.evidence[0].id, lighthouse);
+        assert_eq!(projection.exchanges.len(), 1);
+        let assembled = std::time::Instant::now();
+        let messages =
+            crate::context::agent_context::AgentContext::from_stored(projection.exchanges)
+                .with_activity_relation(projection.relation)
+                .build_snapshot(
+                    "Back to lighthouse, what is the plan?",
+                    &projection.evidence,
+                    true,
+                    |_| Ok(true),
+                )
+                .unwrap();
+        let encoded = serde_json::to_string(&messages).unwrap();
+        eprintln!(
+            "P6 isolated activity assembly: {} JSON bytes in {:?}",
+            encoded.len(),
+            assembled.elapsed()
+        );
+        assert!(!encoded.contains("garden irrigation"));
+        assert!(!encoded.contains("garden answer"));
+        assert_eq!(
+            engine
+                .project_activity("What about it?", true)
+                .unwrap()
+                .relation,
+            ActivityRelation::Ambiguous
+        );
+        assert_eq!(
+            engine
+                .project_activity("Garden or lighthouse?", true)
+                .unwrap()
+                .relation,
+            ActivityRelation::Ambiguous
+        );
+        let new_topic = engine
+            .project_activity("Tell me about a new telescope", true)
+            .unwrap();
+        assert_eq!(new_topic.relation, ActivityRelation::New);
+        assert!(new_topic.evidence.is_empty());
+    }
+
+    #[test]
+    fn activity_projection_routes_old_topic_name_only_to_current_correction() {
+        let dir = private_dir();
+        let path = dir.path().join("memory.db");
+        let mut engine = ContextEngine::open_at(&path).unwrap();
+        let source = engine
+            .commit_exchange("amber lighthouse deadline", "obsolete", false)
+            .unwrap();
+        let old_revision = engine.search_recall("lighthouse", true).unwrap().remove(0);
+        let correction = engine.correct(source, 1, "The deadline is Friday").unwrap();
+        let current = engine.project_activity("Back to lighthouse", true).unwrap();
+        assert_eq!(current.evidence.len(), 1);
+        assert_eq!(
+            (
+                current.evidence[0].id,
+                current.evidence[0].revision,
+                current.evidence[0].source_id
+            ),
+            (correction, 2, Some(source))
+        );
+        assert!(!current.evidence[0].request.contains("amber"));
+        assert!(
+            engine
+                .eligible_recall(old_revision.id, old_revision.revision, true)
+                .unwrap()
+                .is_none()
+        );
+        assert!(engine.search_recall("amber", true).unwrap().is_empty());
+        drop(engine);
+        let mut reopened = ContextEngine::open_at(&path).unwrap();
+        assert_eq!(
+            reopened
+                .project_activity("Back to lighthouse", true)
+                .unwrap()
+                .evidence[0]
+                .id,
+            correction
+        );
+        reopened
+            .connection
+            .execute(
+                "UPDATE documents SET expires_at = '2020-01-01T00:00:00.000Z' WHERE id = ?1",
+                [source],
+            )
+            .unwrap();
+        assert!(
+            reopened
+                .project_activity("Back to lighthouse", true)
+                .unwrap()
+                .evidence
+                .is_empty()
+        );
+        reopened.forget(source).unwrap();
+        assert!(
+            reopened
+                .project_activity("Back to lighthouse", true)
+                .unwrap()
+                .evidence
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn activity_projection_does_not_survive_a_transient_engine_restart() {
+        let mut first = ContextEngine::transient().unwrap();
+        first
+            .commit_exchange("lighthouse task", "answer", false)
+            .unwrap();
+        assert_eq!(
+            first
+                .project_activity("Back to lighthouse", true)
+                .unwrap()
+                .relation,
+            ActivityRelation::Continuing
+        );
+        drop(first);
+        let restarted = ContextEngine::transient().unwrap();
+        let projection = restarted
+            .project_activity("Back to lighthouse", true)
+            .unwrap();
+        assert_eq!(projection.relation, ActivityRelation::New);
+        assert!(projection.evidence.is_empty());
+    }
+
+    #[test]
+    fn activity_projection_is_bounded_at_exchange_capacity() {
+        let mut engine = ContextEngine::transient().unwrap();
+        let transaction = engine.connection.transaction().unwrap();
+        for index in 0..MAX_DOCUMENTS {
+            let request = format!("lighthouse task {index}");
+            let payload =
+                serde_json::to_string(&ExchangePayload::new(&request, "answer").unwrap()).unwrap();
+            transaction.execute("INSERT INTO documents(kind, scope, source, revision, lifecycle, tool_backed, payload) VALUES ('exchange', 'normal', 'user_turn', 1, 'active', 0, ?1)", [&payload]).unwrap();
+            let id = transaction.last_insert_rowid();
+            transaction
+                .execute(
+                    "INSERT INTO document_fts(rowid, request_text) VALUES (?1, ?2)",
+                    params![id, request],
+                )
+                .unwrap();
+        }
+        transaction.commit().unwrap();
+        let search_started = std::time::Instant::now();
+        let candidates = engine.search_recall("lighthouse", true).unwrap();
+        eprintln!(
+            "P6 500-document indexed search: {} candidates in {:?}",
+            candidates.len(),
+            search_started.elapsed()
+        );
+        let recheck_started = std::time::Instant::now();
+        for candidate in &candidates {
+            engine
+                .eligible_recall(candidate.id, candidate.revision, true)
+                .unwrap();
+        }
+        eprintln!(
+            "P6 500-document candidate recheck: {:?}",
+            recheck_started.elapsed()
+        );
+        let started = std::time::Instant::now();
+        let projection = engine.project_activity("Back to lighthouse", true).unwrap();
+        eprintln!(
+            "P6 500-document activity projection: {} evidence in {:?}",
+            projection.evidence.len(),
+            started.elapsed()
+        );
+        assert_eq!(projection.relation, ActivityRelation::Continuing);
+        assert!(projection.evidence.len() <= MAX_SEARCH_RESULTS);
+        assert_eq!(projection.evidence[0].id, MAX_DOCUMENTS);
+    }
+
+    #[test]
+    fn expired_matches_cannot_fill_the_recall_candidate_window() {
+        let mut engine = ContextEngine::transient().unwrap();
+        let wanted = engine
+            .commit_exchange("lighthouse valid", "answer", false)
+            .unwrap();
+        for index in 0..70 {
+            engine
+                .commit_exchange(&format!("lighthouse expired {index}"), "answer", false)
+                .unwrap();
+        }
+        engine
+            .connection
+            .execute(
+                "UPDATE documents SET expires_at = '2020-01-01T00:00:00.000Z' WHERE id != ?1",
+                [wanted],
+            )
+            .unwrap();
+        let found = engine.search_recall("lighthouse", true).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].id, wanted);
+    }
+
+    #[test]
+    fn activity_projection_uses_id_order_when_timestamps_tie() {
+        let mut engine = ContextEngine::transient().unwrap();
+        let older = engine
+            .commit_exchange("lighthouse task alpha", "answer", false)
+            .unwrap();
+        let newer = engine
+            .commit_exchange("lighthouse task bravo", "answer", false)
+            .unwrap();
+        engine
+            .connection
+            .execute(
+                "UPDATE documents SET created_at = '2026-01-01T00:00:00.000Z'",
+                [],
+            )
+            .unwrap();
+        let projection = engine.project_activity("Back to lighthouse", true).unwrap();
+        assert_eq!(
+            projection
+                .evidence
+                .iter()
+                .map(|item| item.id)
+                .collect::<Vec<_>>(),
+            vec![newer, older]
         );
     }
 }

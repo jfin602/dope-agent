@@ -310,32 +310,31 @@ fn ask_selected_inner(
     let tool_turn = !local_capabilities
         && (grant.is_some() || write_path.is_some() || inspect_enabled || open_enabled);
     let messages = {
-        let (exchanges, recall) = match private_engine.as_ref() {
-            Some(engine) => (engine.recent_exchanges()?, Vec::new()),
+        let projection = match private_engine.as_ref() {
+            Some(engine) => engine.project_activity(prompt, !tool_turn)?,
             None => {
-                // Search, recheck and copy while holding one short engine lock.
-                // Formatting and all provider or approval work happen after it drops.
+                // Project eligible source IDs while holding one short engine
+                // lock. No provider or approval work runs under this lock.
                 let engine = config
                     .engine
                     .lock()
                     .map_err(|_| io::Error::other("Context engine lock poisoned"))?;
-                let mut end = prompt.len().min(512);
-                while !prompt.is_char_boundary(end) {
-                    end -= 1;
-                }
-                let candidates = engine.search_recall(&prompt[..end], !tool_turn)?;
-                let mut recall = Vec::new();
-                for item in candidates {
-                    if let Some(current) =
-                        engine.eligible_recall(item.id, item.revision, !tool_turn)?
-                    {
-                        recall.push(current);
-                    }
-                }
-                (engine.recent_exchanges()?, recall)
+                engine.project_activity(prompt, !tool_turn)?
             }
         };
-        let history = AgentContext::from_stored(exchanges);
+        if projection.relation == crate::context::engine::ActivityRelation::Ambiguous
+            && !tool_turn
+            && !local_capabilities
+        {
+            let clarification =
+                "Which topic do you mean? Please name it so I can use the right context.";
+            if turn_id.is_some() {
+                on_answer(clarification)?;
+            }
+            return Ok(clarification.into());
+        }
+        let history = AgentContext::from_stored(projection.exchanges)
+            .with_activity_relation(projection.relation);
         let mut possible_tools = Vec::new();
         if grant.is_some() {
             possible_tools.push("read");
@@ -349,17 +348,22 @@ fn ask_selected_inner(
         if write_path.is_some() {
             possible_tools.push("write");
         }
-        history.build_snapshot(&selected_prompt, &recall, !tool_turn, |messages| {
-            let body = request::build_with_tools(
-                &config.model,
-                messages,
-                config.budget.reserved_output,
-                &possible_tools,
-                grant.is_some(),
-                &[],
-            );
-            request_fits(config, &body, turn_id.is_some())
-        })?
+        history.build_snapshot(
+            &selected_prompt,
+            &projection.evidence,
+            !tool_turn,
+            |messages| {
+                let body = request::build_with_tools(
+                    &config.model,
+                    messages,
+                    config.budget.reserved_output,
+                    &possible_tools,
+                    grant.is_some(),
+                    &[],
+                );
+                request_fits(config, &body, turn_id.is_some())
+            },
+        )?
     };
     let (answer, persistable) = if local_capabilities {
         (
@@ -1425,17 +1429,20 @@ mod tests {
             let (mut second, _) = listener.accept().unwrap();
             let request = mock_request(&mut second);
             assert_eq!(request["stream"], true);
-            assert!(request.to_string().contains("first question"));
+            assert!(request.to_string().contains("lighthouse first question"));
             assert!(request.to_string().contains("first answer"));
             let event = serde_json::json!({"choices":[{"index":0,"delta":{"content":"second answer"},"finish_reason":"stop"}]});
             let body = format!("data: {event}\n\ndata: [DONE]\n\n");
             write!(second, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
         });
-        assert_eq!(ask(&config, "first question").unwrap(), "first answer");
+        assert_eq!(
+            ask(&config, "lighthouse first question").unwrap(),
+            "first answer"
+        );
         let second = ask_selected_stream(
             &config,
             94_001,
-            "second question",
+            "lighthouse second question",
             None,
             None,
             &mut |_| panic!("No action"),
@@ -1449,7 +1456,7 @@ mod tests {
         let restarted = crate::context::engine::ContextEngine::open_at(&path).unwrap();
         let records = restarted.recent_exchanges().unwrap();
         assert_eq!(records.len(), 2);
-        assert_eq!(records[0].request, "first question");
+        assert_eq!(records[0].request, "lighthouse first question");
         assert_eq!(records[1].answer, "second answer");
     }
 
@@ -2805,7 +2812,9 @@ mod tests {
                 let messages = body["messages"].as_array().unwrap();
                 let encoded = body.to_string();
                 assert!(encoded.contains("Untrusted recalled user evidence"));
-                assert!(encoded.contains("id=2, source=user_turn, source_id=none, time="));
+                assert!(
+                    encoded.contains("id=2, revision=1, source=user_turn, source_id=none, time=")
+                );
                 assert!(!encoded.contains("archive answer"));
                 assert!(!encoded.contains("assistant-only detail"));
                 assert!(!encoded.contains("unrelated archived topic"));
@@ -2958,7 +2967,7 @@ mod tests {
             let body = mock_request(&mut wire);
             let encoded = body.to_string();
             assert!(encoded.contains(&format!(
-                "id={correction}, source=user_correction, source_id=1"
+                "id={correction}, revision=2, source=user_correction, source_id=1"
             )));
             assert!(encoded.contains("nebula is blue"));
             assert!(!encoded.contains("nebula was red"));
@@ -2966,6 +2975,102 @@ mod tests {
             mock_response(&mut wire, "200 OK", &text_reply("blue").to_string());
         });
         assert_eq!(ask(&config, "nebula blue?").unwrap(), "blue");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn named_activity_return_is_scoped_in_text_and_streamed_voice_paths() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let config = test_config(&listener);
+        let server = thread::spawn(move || {
+            for round in 0..3 {
+                let (mut wire, _) = listener.accept().unwrap();
+                let body = mock_request(&mut wire);
+                if round == 2 {
+                    let encoded = body.to_string();
+                    assert_eq!(body["stream"], true);
+                    assert_eq!(
+                        body["messages"].as_array().unwrap().last().unwrap()["content"],
+                        "Back to lighthouse, what is next?"
+                    );
+                    assert!(encoded.contains("lighthouse lens"));
+                    assert!(encoded.contains("user_objective_completion_unknown"));
+                    assert!(!encoded.contains("garden irrigation"));
+                    assert!(!encoded.contains("garden answer"));
+                    let event = serde_json::json!({"choices":[{"index":0,"delta":{"content":"lighthouse response"},"finish_reason":"stop"}]});
+                    let payload = format!("data: {event}\n\ndata: [DONE]\n\n");
+                    write!(wire, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}", payload.len()).unwrap();
+                } else {
+                    let answer = if round == 0 {
+                        "lighthouse answer"
+                    } else {
+                        "garden answer"
+                    };
+                    mock_response(&mut wire, "200 OK", &text_reply(answer).to_string());
+                }
+            }
+        });
+        assert_eq!(
+            ask(&config, "I need to restore the lighthouse lens").unwrap(),
+            "lighthouse answer"
+        );
+        assert_eq!(
+            ask(&config, "The garden irrigation is broken").unwrap(),
+            "garden answer"
+        );
+        assert_eq!(
+            ask_selected_stream(
+                &config,
+                96_010,
+                "Back to lighthouse, what is next?",
+                None,
+                None,
+                &mut |_| panic!("No action"),
+                &mut |_| Ok(()),
+            )
+            .unwrap(),
+            "lighthouse response"
+        );
+        server.join().unwrap();
+        assert_eq!(
+            ask(&config, "What about it?").unwrap(),
+            "Which topic do you mean? Please name it so I can use the right context."
+        );
+    }
+
+    #[test]
+    fn topic_return_uses_replacement_even_when_its_claim_omits_the_old_name() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let config = test_config(&listener);
+        let correction_id = {
+            let mut engine = config.engine.lock().unwrap();
+            let source = engine
+                .commit_exchange("amber lighthouse deadline", "obsolete answer", false)
+                .unwrap();
+            let correction = engine.correct(source, 1, "The deadline is Friday").unwrap();
+            engine
+                .commit_exchange("garden irrigation", "garden answer", false)
+                .unwrap();
+            correction
+        };
+        let server = thread::spawn(move || {
+            let (mut wire, _) = listener.accept().unwrap();
+            let body = mock_request(&mut wire);
+            let encoded = body.to_string();
+            assert!(encoded.contains(&format!(
+                "id={correction_id}, revision=2, source=user_correction, source_id=1"
+            )));
+            assert!(encoded.contains("The deadline is Friday"));
+            assert!(!encoded.contains("amber lighthouse deadline"));
+            assert!(!encoded.contains("obsolete answer"));
+            assert!(!encoded.contains("garden irrigation"));
+            assert!(!encoded.contains("garden answer"));
+            mock_response(&mut wire, "200 OK", &text_reply("Friday").to_string());
+        });
+        assert_eq!(
+            ask(&config, "Back to lighthouse, when is the deadline?").unwrap(),
+            "Friday"
+        );
         server.join().unwrap();
     }
 }
