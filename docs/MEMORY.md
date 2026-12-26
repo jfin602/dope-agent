@@ -4,7 +4,7 @@
 
 **Historical MVP 3:** basic local transcript persistence saved successful user/assistant pairs at `~/.config/dope-agent/memory.db` with a five-pair working buffer. Its original gates and receipts remain historical evidence; the owner released that schema and data as disposable placeholders for Stack 1.
 
-**MVP 5 — unified context engine (Stack 1 and Stack 2 P1–P3 source-qualified):** the fresh exchange schema, single normal authority, versioned FTS foundation, ranked eligible retrieval and bounded Ask snapshot are implemented; v1 is rejected unchanged until an explicit operator retirement. Other document kinds, correction provenance, permissioned observation and scheduling remain future boundaries. The [context contract](CONTEXT.md) defines those gates. Embeddings remain optional pending measured benefit; no separate memory database.
+**MVP 5 — unified context engine (Stack 1 and Stack 2 P1–P4 source-qualified):** the fresh exchange schema, single normal authority, versioned FTS foundation, ranked eligible retrieval, bounded Ask snapshot and explicit user-authored correction lifecycle are implemented; v1 is rejected unchanged until an explicit operator retirement. Correction records preserve their source ID and advancing revision, while superseded source text remains attributable but is absent from active recall. Owner-facing correction controls, other document kinds, permissioned observation and scheduling remain future boundaries. The [context contract](CONTEXT.md) defines those gates. Embeddings remain optional pending measured benefit; no separate memory database.
 
 ## User experience and invariants
 

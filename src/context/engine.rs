@@ -8,7 +8,7 @@ use std::io;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
-use rusqlite::{Connection, OpenFlags, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 use crate::config::AgentPaths;
@@ -33,6 +33,7 @@ const FTS_SCHEMA: &str =
     "CREATE VIRTUAL TABLE document_fts USING fts5(request_text, tokenize='unicode61')";
 const MAX_REQUEST_BYTES: usize = 4096;
 const MAX_ANSWER_BYTES: usize = 32 * 1024;
+const MAX_CORRECTION_BYTES: usize = 2048;
 const MAX_PAYLOAD_BYTES: usize = 40 * 1024;
 const MAX_DOCUMENTS: i64 = 500;
 const MAX_RECENT: i64 = 16;
@@ -41,6 +42,18 @@ const MAX_SEARCH_TERMS: usize = 8;
 const MAX_SEARCH_TERM_BYTES: usize = 64;
 const MAX_SEARCH_CANDIDATES: i64 = 64;
 const MAX_SEARCH_RESULTS: usize = 8;
+/// Provenance remains valid through superseded ancestors, but any expired or
+/// forgotten ancestor makes a descendant correction unavailable to recall.
+const LINEAGE_SQL: &str = "WITH RECURSIVE lineage(id) AS (\
+ SELECT id FROM documents WHERE kind = 'exchange' AND scope = 'normal' AND source = 'user_turn' \
+ AND revision = 1 AND lifecycle IN ('active', 'superseded') AND (expires_at IS NULL OR \
+ (strftime('%Y-%m-%dT%H:%M:%fZ', expires_at) = expires_at AND expires_at > ?1)) \
+ UNION ALL SELECT c.id FROM documents c JOIN lineage l ON c.kind = 'correction' \
+ AND json_extract(c.payload, '$.source_id') = l.id JOIN documents p ON p.id = l.id \
+ WHERE c.revision = p.revision + 1 AND p.lifecycle = 'superseded' AND c.scope = 'normal' \
+ AND c.source = 'user_correction' AND c.revision > 1 AND c.lifecycle IN ('active', 'superseded') \
+ AND (c.expires_at IS NULL OR (strftime('%Y-%m-%dT%H:%M:%fZ', c.expires_at) = c.expires_at \
+ AND c.expires_at > ?1))) ";
 
 /// V1 IDs are never imported. AUTOINCREMENT also prevents reuse after deletion.
 pub(crate) struct ContextEngine {
@@ -54,6 +67,16 @@ pub(crate) struct ExchangePayload {
     version: u8,
     request: String,
     answer: String,
+}
+
+/// One explicit owner correction. `source_id` is its provenance edge; the
+/// source document remains attributed and its lifecycle becomes superseded.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CorrectionPayload {
+    version: u8,
+    source_id: i64,
+    claim: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -73,6 +96,8 @@ pub(crate) struct RecallEvidence {
     pub(crate) created_at: String,
     pub(crate) request: String,
     pub(crate) tool_backed: bool,
+    pub(crate) source: &'static str,
+    pub(crate) source_id: Option<i64>,
 }
 
 impl ContextEngine {
@@ -235,14 +260,75 @@ impl ContextEngine {
                 params![id, request],
             )
             .map_err(db_error)?;
-        transaction.execute(
-            "DELETE FROM document_fts WHERE rowid IN (SELECT id FROM documents WHERE kind = 'exchange' ORDER BY id DESC LIMIT -1 OFFSET ?1)",
-            [MAX_DOCUMENTS],
+        let mut old = transaction.prepare(
+            "SELECT id FROM documents WHERE kind = 'exchange' ORDER BY id DESC LIMIT -1 OFFSET ?1"
         ).map_err(db_error)?;
+        let old_ids = old
+            .query_map([MAX_DOCUMENTS], |row| row.get::<_, i64>(0))
+            .map_err(db_error)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(db_error)?;
+        drop(old);
+        for old_id in old_ids {
+            delete_subtree(&transaction, old_id)?;
+        }
+        transaction.commit().map_err(db_error)?;
+        Ok(id)
+    }
+
+    /// Add a direct user correction without editing the attributed source.
+    /// The expected revision is an optimistic check against stale controls.
+    pub(crate) fn correct(
+        &mut self,
+        source_id: i64,
+        expected_revision: i64,
+        claim: &str,
+    ) -> io::Result<i64> {
+        self.ensure_private()?;
+        let correction = CorrectionPayload::new(source_id, claim)?;
+        let transaction = self.connection.transaction().map_err(db_error)?;
+        let source = transaction.query_row(
+            "SELECT kind, revision, lifecycle, expires_at FROM documents WHERE id = ?1 AND scope = 'normal'",
+            [source_id],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?, row.get::<_, String>(2)?, row.get::<_, Option<String>>(3)?))
+        ).optional().map_err(db_error)?.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Correction source not found"))?;
+        if source.1 != expected_revision
+            || source.2 != "active"
+            || !matches!(source.0.as_str(), "exchange" | "correction")
+        {
+            return Err(input("Correction source is stale or inactive"));
+        }
+        let now = now_utc(&transaction)?;
+        if source.3.as_ref().is_some_and(|expiry| expiry <= &now) {
+            return Err(input("Correction source has expired"));
+        }
+        let lineage_sql =
+            format!("{LINEAGE_SQL} SELECT EXISTS(SELECT 1 FROM lineage WHERE id = ?2)");
+        let eligible: bool = transaction
+            .query_row(&lineage_sql, params![now, source_id], |row| row.get(0))
+            .map_err(db_error)?;
+        if !eligible {
+            return Err(input("Correction source lineage is unavailable"));
+        }
+        let revision = expected_revision
+            .checked_add(1)
+            .ok_or_else(|| input("Correction revision overflow"))?;
+        let encoded = serde_json::to_string(&correction).map_err(io::Error::other)?;
+        transaction.execute("UPDATE documents SET lifecycle = 'superseded', updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?1", [source_id]).map_err(db_error)?;
+        transaction
+            .execute("DELETE FROM document_fts WHERE rowid = ?1", [source_id])
+            .map_err(db_error)?;
         transaction.execute(
-            "DELETE FROM documents WHERE id IN (SELECT id FROM documents WHERE kind = 'exchange' ORDER BY id DESC LIMIT -1 OFFSET ?1)",
-            [MAX_DOCUMENTS],
+            "INSERT INTO documents(kind, scope, source, revision, lifecycle, tool_backed, payload) VALUES ('correction', 'normal', 'user_correction', ?1, 'active', 0, ?2)",
+            params![revision, encoded]
         ).map_err(db_error)?;
+        let id = transaction.last_insert_rowid();
+        transaction
+            .execute(
+                "INSERT INTO document_fts(rowid, request_text) VALUES (?1, ?2)",
+                params![id, claim],
+            )
+            .map_err(db_error)?;
         transaction.commit().map_err(db_error)?;
         Ok(id)
     }
@@ -285,23 +371,19 @@ impl ContextEngine {
             return Ok(Vec::new());
         };
         let now = now_utc(&self.connection)?;
-        // SQL eligibility precedes the candidate cap. All current candidates
-        // have the same normal scope, direct-user source and neutral importance;
-        // FTS lexical rank, then newer ID, are the remaining sort keys.
-        let mut statement = self.connection.prepare(
-            "SELECT d.id, d.revision, d.created_at, d.tool_backed, d.payload \
-             FROM document_fts JOIN documents AS d ON d.id = document_fts.rowid \
-             WHERE document_fts MATCH ?1 AND d.kind = 'exchange' AND d.scope = 'normal' \
-             AND d.source = 'user_turn' AND d.revision = 1 AND d.lifecycle = 'active' \
-             AND (?3 = 1 OR d.tool_backed = 0) \
-             AND (d.expires_at IS NULL OR (strftime('%Y-%m-%dT%H:%M:%fZ', d.expires_at) = d.expires_at AND d.expires_at > ?2)) \
-             ORDER BY bm25(document_fts), d.id DESC LIMIT ?4",
-        ).map_err(db_error)?;
+        // Eligibility, including correction ancestry, precedes rank and cap.
+        let sql = format!(
+            "{LINEAGE_SQL} SELECT d.id, d.revision, d.created_at, d.tool_backed, d.payload, d.kind \
+             FROM document_fts JOIN documents AS d ON d.id = document_fts.rowid JOIN lineage l ON l.id = d.id \
+             WHERE document_fts MATCH ?2 AND d.lifecycle = 'active' AND (?3 = 1 OR d.tool_backed = 0) \
+             ORDER BY bm25(document_fts), d.id DESC LIMIT ?4"
+        );
+        let mut statement = self.connection.prepare(&sql).map_err(db_error)?;
         let rows = statement
             .query_map(
                 params![
-                    expression,
                     now,
+                    expression,
                     i64::from(include_tool_backed),
                     MAX_SEARCH_CANDIDATES
                 ],
@@ -312,24 +394,22 @@ impl ContextEngine {
                         row.get::<_, String>(2)?,
                         row.get::<_, i64>(3)?,
                         row.get::<_, String>(4)?,
+                        row.get::<_, String>(5)?,
                     ))
                 },
             )
             .map_err(db_error)?;
         let mut evidence = Vec::new();
         for row in rows {
-            let (id, revision, created_at, tool_backed, payload) = row.map_err(db_error)?;
-            if revision != 1 {
-                return Err(invalid("Unsupported context document revision"));
-            }
-            let document = parse_exchange(id, created_at, tool_backed, &payload)?;
-            evidence.push(RecallEvidence {
+            let (id, revision, created_at, tool_backed, payload, kind) = row.map_err(db_error)?;
+            evidence.push(parse_recall(
                 id,
                 revision,
-                created_at: document.created_at,
-                request: document.request,
-                tool_backed: document.tool_backed,
-            });
+                created_at,
+                tool_backed,
+                &payload,
+                &kind,
+            )?);
             if evidence.len() == MAX_SEARCH_RESULTS {
                 break;
             }
@@ -350,32 +430,26 @@ impl ContextEngine {
             return Ok(None);
         }
         let now = now_utc(&self.connection)?;
-        let mut statement = self.connection.prepare(
-            "SELECT id, revision, created_at, tool_backed, payload FROM documents \
-             WHERE id = ?1 AND revision = ?2 AND revision = 1 AND kind = 'exchange' AND scope = 'normal' \
-             AND source = 'user_turn' AND lifecycle = 'active' \
-             AND (?4 = 1 OR tool_backed = 0) \
-             AND (expires_at IS NULL OR (strftime('%Y-%m-%dT%H:%M:%fZ', expires_at) = expires_at AND expires_at > ?3))",
-        ).map_err(db_error)?;
+        let sql = format!(
+            "{LINEAGE_SQL} SELECT d.id, d.revision, d.created_at, d.tool_backed, d.payload, d.kind \
+             FROM documents d JOIN lineage l ON l.id = d.id WHERE d.id = ?2 AND d.revision = ?3 \
+             AND d.lifecycle = 'active' AND (?4 = 1 OR d.tool_backed = 0)"
+        );
+        let mut statement = self.connection.prepare(&sql).map_err(db_error)?;
         let mut rows = statement
-            .query(params![id, revision, now, i64::from(include_tool_backed)])
+            .query(params![now, id, revision, i64::from(include_tool_backed)])
             .map_err(db_error)?;
         let Some(row) = rows.next().map_err(db_error)? else {
             return Ok(None);
         };
-        let document = parse_exchange(
+        Ok(Some(parse_recall(
             row.get(0).map_err(db_error)?,
+            row.get(1).map_err(db_error)?,
             row.get(2).map_err(db_error)?,
             row.get(3).map_err(db_error)?,
             &row.get::<_, String>(4).map_err(db_error)?,
-        )?;
-        Ok(Some(RecallEvidence {
-            id: document.id,
-            revision: row.get(1).map_err(db_error)?,
-            created_at: document.created_at,
-            request: document.request,
-            tool_backed: document.tool_backed,
-        }))
+            &row.get::<_, String>(5).map_err(db_error)?,
+        )?))
     }
 
     pub(crate) fn list_page(
@@ -409,28 +483,23 @@ impl ContextEngine {
         Ok((documents, next))
     }
 
-    /// Forgetting has no separate projection to invalidate: the next snapshot reads this table.
+    /// Forget a source and every correction that depends on it in one transaction.
     pub(crate) fn forget(&mut self, id: i64) -> io::Result<()> {
         self.ensure_private()?;
         if id <= 0 {
             return Err(input("Document ID must be positive"));
         }
         let transaction = self.connection.transaction().map_err(db_error)?;
-        let removed = transaction
-            .execute(
-                "DELETE FROM documents WHERE id = ?1 AND kind = 'exchange'",
-                [id],
-            )
-            .map_err(db_error)?;
-        if removed == 0 {
+        let exists: bool = transaction.query_row(
+            "SELECT EXISTS(SELECT 1 FROM documents WHERE id = ?1 AND kind IN ('exchange', 'correction'))",
+            [id], |row| row.get(0)).map_err(db_error)?;
+        if !exists {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
                 "Context document not found",
             ));
         }
-        transaction
-            .execute("DELETE FROM document_fts WHERE rowid = ?1", [id])
-            .map_err(db_error)?;
+        delete_subtree(&transaction, id)?;
         transaction.commit().map_err(db_error)
     }
 }
@@ -452,6 +521,92 @@ impl ExchangePayload {
             answer: answer.into(),
         })
     }
+}
+
+impl CorrectionPayload {
+    fn new(source_id: i64, claim: &str) -> io::Result<Self> {
+        if source_id <= 0 || claim.trim().is_empty() || claim.len() > MAX_CORRECTION_BYTES {
+            return Err(input("Correction source or claim is invalid"));
+        }
+        Ok(Self {
+            version: 1,
+            source_id,
+            claim: claim.into(),
+        })
+    }
+}
+
+fn parse_correction(id: i64, encoded: &str) -> io::Result<CorrectionPayload> {
+    let payload: CorrectionPayload =
+        serde_json::from_str(encoded).map_err(|_| invalid("Invalid correction payload"))?;
+    if id <= 0
+        || payload.version != 1
+        || payload.source_id >= id
+        || CorrectionPayload::new(payload.source_id, &payload.claim).is_err()
+    {
+        return Err(invalid("Invalid correction document"));
+    }
+    Ok(payload)
+}
+
+fn parse_recall(
+    id: i64,
+    revision: i64,
+    created_at: String,
+    tool_backed: i64,
+    encoded: &str,
+    kind: &str,
+) -> io::Result<RecallEvidence> {
+    match kind {
+        "exchange" if revision == 1 => {
+            let document = parse_exchange(id, created_at, tool_backed, encoded)?;
+            Ok(RecallEvidence {
+                id,
+                revision,
+                created_at: document.created_at,
+                request: document.request,
+                tool_backed: document.tool_backed,
+                source: "user_turn",
+                source_id: None,
+            })
+        }
+        "correction" if revision > 1 && tool_backed == 0 => {
+            let correction = parse_correction(id, encoded)?;
+            Ok(RecallEvidence {
+                id,
+                revision,
+                created_at,
+                request: correction.claim,
+                tool_backed: false,
+                source: "user_correction",
+                source_id: Some(correction.source_id),
+            })
+        }
+        _ => Err(invalid("Unsupported recall document")),
+    }
+}
+
+/// JSON provenance edges are validated on open and created only by `correct`.
+/// Recursive deletion also runs during exchange retention, avoiding orphans.
+fn delete_subtree(connection: &Connection, id: i64) -> io::Result<()> {
+    let mut statement = connection.prepare(
+        "WITH RECURSIVE descendants(id) AS (SELECT ?1 UNION ALL SELECT d.id FROM documents d JOIN descendants p ON d.kind = 'correction' AND json_extract(d.payload, '$.source_id') = p.id) SELECT id FROM descendants"
+    ).map_err(db_error)?;
+    let ids = statement
+        .query_map([id], |row| row.get::<_, i64>(0))
+        .map_err(db_error)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(db_error)?;
+    drop(statement);
+    for child in ids.into_iter().rev() {
+        connection
+            .execute("DELETE FROM document_fts WHERE rowid = ?1", [child])
+            .map_err(db_error)?;
+        connection
+            .execute("DELETE FROM documents WHERE id = ?1", [child])
+            .map_err(db_error)?;
+    }
+    Ok(())
 }
 
 fn parse_exchange(
@@ -623,10 +778,13 @@ fn validate_documents(connection: &Connection, has_expiry: bool) -> io::Result<(
             payload,
             expires_at,
         ) = record.map_err(db_error)?;
-        if kind != "exchange"
+        if (!has_expiry && kind == "correction")
+            || !((kind == "exchange" && source == "user_turn" && revision == 1)
+                || (kind == "correction"
+                    && source == "user_correction"
+                    && revision > 1
+                    && tool_backed == 0))
             || scope != "normal"
-            || source != "user_turn"
-            || revision != 1
             || (if has_expiry {
                 !matches!(lifecycle.as_str(), "active" | "superseded")
             } else {
@@ -653,7 +811,34 @@ fn validate_documents(connection: &Connection, has_expiry: bool) -> io::Result<(
         // Version 5 accepted any updated_at text; migration must preserve it,
         // including an empty value, rather than silently narrowing that contract.
         let _ = updated_at;
-        parse_exchange(id, created_at, tool_backed, &payload)?;
+        if kind == "exchange" {
+            parse_exchange(id, created_at, tool_backed, &payload)?;
+        } else {
+            parse_correction(id, &payload)?;
+        }
+    }
+    let mut statement = connection
+        .prepare(
+            "SELECT c.revision, p.revision, p.lifecycle FROM documents c LEFT JOIN documents p \
+         ON p.id = json_extract(c.payload, '$.source_id') WHERE c.kind = 'correction'",
+        )
+        .map_err(db_error)?;
+    let edges = statement
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, Option<i64>>(1)?,
+                row.get::<_, Option<String>>(2)?,
+            ))
+        })
+        .map_err(db_error)?;
+    for edge in edges {
+        let (revision, parent_revision, parent_lifecycle) = edge.map_err(db_error)?;
+        if parent_revision.and_then(|value| value.checked_add(1)) != Some(revision)
+            || parent_lifecycle.as_deref() != Some("superseded")
+        {
+            return Err(invalid("Invalid correction provenance"));
+        }
     }
     Ok(())
 }
@@ -679,20 +864,26 @@ fn upgrade_v5_steps(
 }
 
 fn backfill_fts(connection: &Connection) -> io::Result<()> {
-    let mut statement = connection.prepare("SELECT id, created_at, tool_backed, payload FROM documents WHERE kind = 'exchange' AND lifecycle = 'active' AND (expires_at IS NULL OR (strftime('%Y-%m-%dT%H:%M:%fZ', expires_at) = expires_at AND expires_at > strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))) ORDER BY id").map_err(db_error)?;
+    let sql = format!(
+        "{LINEAGE_SQL} SELECT d.id, d.revision, d.created_at, d.tool_backed, d.payload, d.kind \
+        FROM documents d JOIN lineage l ON l.id = d.id WHERE d.lifecycle = 'active' ORDER BY d.id"
+    );
+    let mut statement = connection.prepare(&sql).map_err(db_error)?;
     let rows = statement
-        .query_map([], |row| {
+        .query_map([now_utc(connection)?], |row| {
             Ok((
                 row.get::<_, i64>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, i64>(2)?,
-                row.get::<_, String>(3)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, String>(5)?,
             ))
         })
         .map_err(db_error)?;
     for row in rows {
-        let (id, created_at, tool_backed, payload) = row.map_err(db_error)?;
-        let document = parse_exchange(id, created_at, tool_backed, &payload)?;
+        let (id, revision, created_at, tool_backed, payload, kind) = row.map_err(db_error)?;
+        let document = parse_recall(id, revision, created_at, tool_backed, &payload, &kind)?;
         connection
             .execute(
                 "INSERT INTO document_fts(rowid, request_text) VALUES (?1, ?2)",
@@ -746,23 +937,29 @@ fn validate_v6_index(connection: &Connection) -> io::Result<()> {
         .map_err(db_error)?
         .collect::<Result<Vec<_>, _>>()
         .map_err(db_error)?;
-    let mut statement = connection.prepare("SELECT id, created_at, tool_backed, payload FROM documents WHERE lifecycle = 'active' AND (expires_at IS NULL OR (strftime('%Y-%m-%dT%H:%M:%fZ', expires_at) = expires_at AND expires_at > strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))) ORDER BY id").map_err(db_error)?;
+    let sql = format!(
+        "{LINEAGE_SQL} SELECT d.id, d.revision, d.created_at, d.tool_backed, d.payload, d.kind \
+        FROM documents d JOIN lineage l ON l.id = d.id WHERE d.lifecycle = 'active' ORDER BY d.id"
+    );
+    let mut statement = connection.prepare(&sql).map_err(db_error)?;
     let records = statement
-        .query_map([], |row| {
+        .query_map([now_utc(connection)?], |row| {
             Ok((
                 row.get::<_, i64>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, i64>(2)?,
-                row.get::<_, String>(3)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, String>(5)?,
             ))
         })
         .map_err(db_error)?;
     let mut expected = Vec::new();
     for record in records {
-        let (id, created_at, tool_backed, payload) = record.map_err(db_error)?;
+        let (id, revision, created_at, tool_backed, payload, kind) = record.map_err(db_error)?;
         expected.push((
             id,
-            parse_exchange(id, created_at, tool_backed, &payload)?.request,
+            parse_recall(id, revision, created_at, tool_backed, &payload, &kind)?.request,
         ));
     }
     if indexed != expected {
@@ -1335,5 +1532,104 @@ mod tests {
             )
             .unwrap();
         assert_eq!(documents, 0);
+    }
+
+    #[test]
+    fn correction_chain_rechecks_revision_and_forget_cascades_after_reopen() {
+        let dir = private_dir();
+        let path = dir.path().join("memory.db");
+        let mut engine = ContextEngine::open_at(&path).unwrap();
+        let source = engine
+            .commit_exchange("nebula was red", "old answer", false)
+            .unwrap();
+        let old_candidate = engine.search_recall("red", true).unwrap().remove(0);
+        let first = engine.correct(source, 1, "nebula is blue").unwrap();
+        assert!(
+            engine
+                .eligible_recall(old_candidate.id, old_candidate.revision, true)
+                .unwrap()
+                .is_none()
+        );
+        assert!(engine.search_recall("red", true).unwrap().is_empty());
+        let replacement = engine.search_recall("blue", true).unwrap().remove(0);
+        assert_eq!(
+            (
+                replacement.id,
+                replacement.revision,
+                replacement.source,
+                replacement.source_id
+            ),
+            (first, 2, "user_correction", Some(source))
+        );
+        assert!(engine.correct(source, 1, "stale").is_err());
+        let second = engine.correct(first, 2, "nebula is green").unwrap();
+        assert!(engine.eligible_recall(first, 2, true).unwrap().is_none());
+        assert!(engine.search_recall("blue", true).unwrap().is_empty());
+        assert_eq!(engine.search_recall("green", true).unwrap()[0].revision, 3);
+        drop(engine);
+        let mut reopened = ContextEngine::open_at(&path).unwrap();
+        assert_eq!(reopened.search_recall("green", true).unwrap()[0].id, second);
+        reopened.forget(source).unwrap();
+        assert!(reopened.search_recall("green", true).unwrap().is_empty());
+        assert!(reopened.eligible_recall(second, 3, true).unwrap().is_none());
+        drop(reopened);
+        assert!(
+            ContextEngine::open_at(&path)
+                .unwrap()
+                .search_recall("green", true)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn correction_failure_rolls_back_and_expiry_does_not_delete_provenance() {
+        let mut engine = ContextEngine::transient().unwrap();
+        let source = engine
+            .commit_exchange("orbit was high", "old", false)
+            .unwrap();
+        engine.connection.execute_batch("CREATE TRIGGER block_correction BEFORE INSERT ON documents WHEN NEW.kind = 'correction' BEGIN SELECT RAISE(ABORT, 'blocked'); END;").unwrap();
+        assert!(engine.correct(source, 1, "orbit is low").is_err());
+        assert_eq!(engine.search_recall("high", true).unwrap()[0].id, source);
+        engine
+            .connection
+            .execute_batch("DROP TRIGGER block_correction")
+            .unwrap();
+        let correction = engine.correct(source, 1, "orbit is low").unwrap();
+        engine
+            .connection
+            .execute(
+                "UPDATE documents SET expires_at = '2020-01-01T00:00:00.000Z' WHERE id = ?1",
+                [source],
+            )
+            .unwrap();
+        assert!(
+            engine
+                .eligible_recall(correction, 2, true)
+                .unwrap()
+                .is_none()
+        );
+        let kept: i64 = engine
+            .connection
+            .query_row(
+                "SELECT count(*) FROM documents WHERE id IN (?1, ?2)",
+                params![source, correction],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(kept, 2, "expiry retains attributable records");
+        engine.connection.execute_batch("CREATE TRIGGER block_forget BEFORE DELETE ON documents BEGIN SELECT RAISE(ABORT, 'blocked'); END;").unwrap();
+        assert!(engine.forget(source).is_err());
+        assert_eq!(
+            engine
+                .connection
+                .query_row(
+                    "SELECT count(*) FROM documents WHERE id IN (?1, ?2)",
+                    params![source, correction],
+                    |row| row.get::<_, i64>(0)
+                )
+                .unwrap(),
+            2
+        );
     }
 }

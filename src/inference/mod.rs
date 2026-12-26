@@ -2738,7 +2738,7 @@ mod tests {
                 let messages = body["messages"].as_array().unwrap();
                 let encoded = body.to_string();
                 assert!(encoded.contains("Untrusted recalled user evidence"));
-                assert!(encoded.contains("id=2, source=user_turn, time="));
+                assert!(encoded.contains("id=2, source=user_turn, source_id=none, time="));
                 assert!(!encoded.contains("archive answer"));
                 assert!(!encoded.contains("assistant-only detail"));
                 assert!(!encoded.contains("unrelated archived topic"));
@@ -2866,6 +2866,39 @@ mod tests {
             mock_response(&mut wire, "200 OK", &text_reply("done").to_string());
         });
         assert_eq!(ask(&config, "Check memory").unwrap(), "done");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn corrected_claim_reaches_next_provider_as_user_evidence() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let config = test_config(&listener);
+        let correction = {
+            let mut engine = config.engine.lock().unwrap();
+            let source = engine
+                .commit_exchange("nebula was red", "obsolete answer", false)
+                .unwrap();
+            let correction = engine.correct(source, 1, "nebula is blue").unwrap();
+            for index in 0..20 {
+                engine
+                    .commit_exchange(&format!("recent item {index}"), "ordinary", false)
+                    .unwrap();
+            }
+            correction
+        };
+        let server = thread::spawn(move || {
+            let (mut wire, _) = listener.accept().unwrap();
+            let body = mock_request(&mut wire);
+            let encoded = body.to_string();
+            assert!(encoded.contains(&format!(
+                "id={correction}, source=user_correction, source_id=1"
+            )));
+            assert!(encoded.contains("nebula is blue"));
+            assert!(!encoded.contains("nebula was red"));
+            assert!(!encoded.contains("obsolete answer"));
+            mock_response(&mut wire, "200 OK", &text_reply("blue").to_string());
+        });
+        assert_eq!(ask(&config, "nebula blue?").unwrap(), "blue");
         server.join().unwrap();
     }
 }
