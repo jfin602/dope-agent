@@ -75,7 +75,7 @@ Keep IDs and ordering, including multiple calls in one response. Unknown functio
 5. Append the assistant tool-call message and corresponding `role: "tool"` results to a **temporary current-turn** transcript; bound results and mark partial file reads explicitly (`truncated`).
 6. Rebudget and request the next model response; stop on final answer, a clear failure or a hard limit.
 
-**Current limits:** at most four tool rounds and eight calls per turn; argument strings at most 8192 bytes, provider replies at most 64 KiB, and tool results at most 8192 bytes. Read returns at most the first 4096 bytes with a truncation flag. Atomic same-directory replacement protects approved writes from partial file contents. The complete request JSON is checked against the conservative input budget before every provider call; necessary call/result pairs are never silently dropped.
+**Current limits:** at most four tool rounds and eight calls per turn; argument strings at most 8192 bytes, provider replies at most 64 KiB, and tool results at most 8192 bytes. Read returns at most the first 4096 bytes with a truncation flag. Atomic same-directory replacement protects approved writes from partial file contents. The exact serialized request body, including streaming fields, is checked against the conservative input budget before every provider call. Lower-priority optional evidence may be removed between rounds; necessary call/result pairs are never silently dropped.
 
 ## Safety and privacy contract
 

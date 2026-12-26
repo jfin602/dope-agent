@@ -199,6 +199,21 @@ fn classify(
     }
 }
 
+/// Build the same body that streaming transport sends, for byte budgeting.
+pub(super) fn request_body(body: &Value, streaming: bool, reasoning_effort: Option<&str>) -> Value {
+    if !streaming {
+        return body.clone();
+    }
+    let mut request = body.clone();
+    request["stream"] = Value::Bool(true);
+    if body["tools"].as_array().is_none_or(Vec::is_empty)
+        && let Some(effort) = reasoning_effort
+    {
+        request["reasoning_effort"] = Value::String(effort.to_owned());
+    }
+    request
+}
+
 pub(super) fn complete_stream(
     endpoint: &str,
     body: &Value,
@@ -211,13 +226,7 @@ pub(super) fn complete_stream(
     let client = reqwest::blocking::Client::builder()
         .timeout(timeout.min(Duration::from_secs(120)))
         .build()?;
-    let mut streaming_body = body.clone();
-    streaming_body["stream"] = Value::Bool(true);
-    if body["tools"].as_array().is_none_or(Vec::is_empty)
-        && let Some(effort) = reasoning_effort
-    {
-        streaming_body["reasoning_effort"] = Value::String(effort.to_owned());
-    }
+    let streaming_body = request_body(body, true, reasoning_effort);
     let response = client.post(endpoint).json(&streaming_body).send()?;
     if !response.status().is_success() {
         return Err(io::Error::other(format!(

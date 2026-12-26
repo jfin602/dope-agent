@@ -252,20 +252,56 @@ fn ask_selected_inner(
     let tool_turn = !local_capabilities
         && (grant.is_some() || write_path.is_some() || inspect_enabled || open_enabled);
     let messages = {
-        let exchanges = match private_engine.as_ref() {
-            Some(engine) => engine.recent_exchanges()?,
-            None => config
-                .engine
-                .lock()
-                .map_err(|_| io::Error::other("Context engine lock poisoned"))?
-                .recent_exchanges()?,
+        let (exchanges, recall) = match private_engine.as_ref() {
+            Some(engine) => (engine.recent_exchanges()?, Vec::new()),
+            None => {
+                // Search, recheck and copy while holding one short engine lock.
+                // Formatting and all provider or approval work happen after it drops.
+                let engine = config
+                    .engine
+                    .lock()
+                    .map_err(|_| io::Error::other("Context engine lock poisoned"))?;
+                let mut end = prompt.len().min(512);
+                while !prompt.is_char_boundary(end) {
+                    end -= 1;
+                }
+                let candidates = engine.search_recall(&prompt[..end], !tool_turn)?;
+                let mut recall = Vec::new();
+                for item in candidates {
+                    if let Some(current) =
+                        engine.eligible_recall(item.id, item.revision, !tool_turn)?
+                    {
+                        recall.push(current);
+                    }
+                }
+                (engine.recent_exchanges()?, recall)
+            }
         };
         let history = AgentContext::from_stored(exchanges);
-        if tool_turn {
-            history.build_tool_prompt(&selected_prompt, &config.budget)?
-        } else {
-            history.build_prompt(&selected_prompt, &config.budget)?
+        let mut possible_tools = Vec::new();
+        if grant.is_some() {
+            possible_tools.push("read");
         }
+        if inspect_enabled {
+            possible_tools.push("inspect");
+        }
+        if open_enabled {
+            possible_tools.push("open");
+        }
+        if write_path.is_some() {
+            possible_tools.push("write");
+        }
+        history.build_snapshot(&selected_prompt, &recall, !tool_turn, |messages| {
+            let body = request::build_with_tools(
+                &config.model,
+                messages,
+                config.budget.reserved_output,
+                &possible_tools,
+                grant.is_some(),
+                &[],
+            );
+            request_fits(config, &body, turn_id.is_some())
+        })?
     };
     let (answer, persistable) = if local_capabilities {
         (
@@ -410,12 +446,25 @@ struct AgentRun<'a> {
     cancelled: Option<&'a AtomicBool>,
 }
 
-struct AgentRequest<'a> {
-    model: &'a str,
-    prompt: &'a str,
-    messages: &'a [ChatMessage],
-    image: Option<&'a str>,
-    write_path: Option<&'a Path>,
+/// Compare serialized request bytes with the configured output reserve and
+/// safety headroom. This is a conservative local bound, not a tokenizer claim.
+fn request_fits(
+    config: &AgentConfig,
+    body: &serde_json::Value,
+    streaming: bool,
+) -> io::Result<bool> {
+    let output = body["max_tokens"]
+        .as_u64()
+        .and_then(|value| usize::try_from(value).ok())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Invalid output reserve"))?;
+    let capacity = config
+        .budget
+        .max_tokens
+        .checked_sub(config.budget.safety_headroom)
+        .and_then(|left| left.checked_sub(output))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Invalid context budget"))?;
+    let sent = provider::request_body(body, streaming, config.stream_reasoning_effort.as_deref());
+    Ok(serde_json::to_vec(&sent)?.len() <= capacity)
 }
 
 fn run_agent_with_status(
@@ -438,6 +487,7 @@ fn run_agent_with_status(
         (false, false)
     };
     let mut transcript = Vec::<serde_json::Value>::new();
+    let mut active_messages = messages.to_vec();
     let mut seen_ids = HashSet::new();
     let mut rounds = 0;
     let mut calls_used = 0;
@@ -466,25 +516,23 @@ fn run_agent_with_status(
             if options.other_tools && after_required_read && write_path.is_some() {
                 enabled.push("write");
             }
-            let mut body = request::build_with_tools(
-                &config.model,
-                messages,
-                config.budget.reserved_output,
-                &enabled,
-                grant.is_some() && !read_succeeded,
-                &transcript,
-            );
-            let available = config
-                .budget
-                .available_input()
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-            if serde_json::to_vec(&body)?.len() > available {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "Agent tool context exceeds input budget",
-                )
-                .into());
-            }
+            let mut body = loop {
+                let candidate = request::build_with_tools(
+                    &config.model,
+                    &active_messages,
+                    config.budget.reserved_output,
+                    &enabled,
+                    grant.is_some() && !read_succeeded,
+                    &transcript,
+                );
+                if request_fits(config, &candidate, options.on_answer.is_some())? {
+                    break candidate;
+                }
+                if !AgentContext::drop_lowest_optional(&mut active_messages) {
+                    return Err(io::Error::new(io::ErrorKind::InvalidInput,
+                        "Required messages, tool schemas or paired tool results exceed input budget").into());
+                }
+            };
             let reply = loop {
                 ensure_active(options.cancelled)?;
                 let timeout = recovery::remaining(deadline)?;
@@ -516,6 +564,7 @@ fn run_agent_with_status(
                             || emitted
                             || !action_outcomes.is_empty()
                             || !recovery::raise_output(&mut body, &config.budget, deadline)
+                            || !request_fits(config, &body, options.on_answer.is_some())?
                         {
                             return Err(error);
                         }
@@ -2638,6 +2687,185 @@ mod tests {
         .err()
         .unwrap();
         assert!(error.to_string().contains("limit"));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn normal_and_streamed_requests_receive_bounded_labeled_recall() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut config = test_config(&listener);
+        config.stream_reasoning_effort = Some("none".into());
+        {
+            let mut engine = config.engine.lock().unwrap();
+            engine
+                .commit_exchange("unrelated archived topic", "archive answer", false)
+                .unwrap();
+            engine
+                .commit_exchange("nebula owner preference", "assistant-only detail", false)
+                .unwrap();
+            for index in 0..20 {
+                engine
+                    .commit_exchange(&format!("recent item {index}"), "recent answer", false)
+                    .unwrap();
+            }
+        }
+        let started = std::time::Instant::now();
+        let (recent, recall) = {
+            let engine = config.engine.lock().unwrap();
+            (
+                engine.recent_exchanges().unwrap(),
+                engine.search_recall("nebula 🌍 こんにちは", true).unwrap(),
+            )
+        };
+        let snapshot = AgentContext::from_stored(recent)
+            .build_snapshot("nebula 🌍 こんにちは", &recall, true, |_| Ok(true))
+            .unwrap();
+        let snapshot_bytes = serde_json::to_vec(&snapshot).unwrap().len();
+        eprintln!(
+            "P3 isolated assembly: {snapshot_bytes} JSON message bytes in {:?}",
+            started.elapsed()
+        );
+        let engine = config.engine.clone();
+        let server = thread::spawn(move || {
+            for streamed in [false, true] {
+                let (mut wire, _) = listener.accept().unwrap();
+                let body = mock_request(&mut wire);
+                assert_eq!(body["stream"], streamed);
+                assert!(
+                    engine.try_lock().is_ok(),
+                    "provider must not hold engine mutex"
+                );
+                let messages = body["messages"].as_array().unwrap();
+                let encoded = body.to_string();
+                assert!(encoded.contains("Untrusted recalled user evidence"));
+                assert!(encoded.contains("id=2, source=user_turn, time="));
+                assert!(!encoded.contains("archive answer"));
+                assert!(!encoded.contains("assistant-only detail"));
+                assert!(!encoded.contains("unrelated archived topic"));
+                assert_eq!(
+                    messages
+                        .iter()
+                        .filter(|message| message["role"] == "system")
+                        .count(),
+                    1
+                );
+                assert_eq!(messages.last().unwrap()["content"], "nebula 🌍 こんにちは");
+                if streamed {
+                    let event = serde_json::json!({"choices":[{"index":0,"delta":{"content":"heard"},"finish_reason":"stop"}]});
+                    let payload = format!("data: {event}\n\ndata: [DONE]\n\n");
+                    write!(wire, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}", payload.len()).unwrap();
+                } else {
+                    mock_response(&mut wire, "200 OK", &text_reply("text answer").to_string());
+                }
+            }
+        });
+        assert_eq!(ask(&config, "nebula 🌍 こんにちは").unwrap(), "text answer");
+        let mut chunks = String::new();
+        assert_eq!(
+            ask_selected_stream(
+                &config,
+                96_001,
+                "nebula 🌍 こんにちは",
+                None,
+                None,
+                &mut |_| Ok(false),
+                &mut |chunk| {
+                    chunks.push_str(chunk);
+                    Ok(())
+                }
+            )
+            .unwrap(),
+            "heard"
+        );
+        assert_eq!(chunks, "heard");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn tool_result_overflow_returns_fit_error_without_committing() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut config = test_config(&listener);
+        let prompt = "Check system memory";
+        let required = AgentContext::new()
+            .build_snapshot(prompt, &[], false, |_| Ok(true))
+            .unwrap();
+        let first =
+            request::build_with_tools(&config.model, &required, 512, &["inspect"], false, &[]);
+        let first_bytes = serde_json::to_vec(&first).unwrap().len();
+        config.budget = ContextBudget::new(first_bytes + 512 + 512 + 16, 512, 512);
+        let server = thread::spawn(move || {
+            let (mut wire, _) = listener.accept().unwrap();
+            let body = mock_request(&mut wire);
+            assert!(body["tools"].is_array());
+            mock_response(
+                &mut wire,
+                "200 OK",
+                &tool_call("inspect", r#"{"topic":"memory"}"#).to_string(),
+            );
+        });
+        let error = ask(&config, prompt).err().unwrap();
+        assert!(error.to_string().contains("exceed input budget"));
+        assert!(
+            config
+                .engine
+                .lock()
+                .unwrap()
+                .recent_exchanges()
+                .unwrap()
+                .is_empty()
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn oversized_latest_is_rejected_before_provider_contact() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let mut config = test_config(&listener);
+        config.budget = ContextBudget::new(700, 512, 100);
+        let latest = "🌍".repeat(300);
+        let error = ask(&config, &latest).err().unwrap();
+        assert!(error.to_string().contains("latest user request"));
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert!(
+            config
+                .engine
+                .lock()
+                .unwrap()
+                .recent_exchanges()
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn tool_turn_excludes_old_tool_backed_recall() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let config = test_config(&listener);
+        {
+            let mut engine = config.engine.lock().unwrap();
+            engine
+                .commit_exchange("memory private-tool marker", "prior tool answer", true)
+                .unwrap();
+            for index in 0..20 {
+                engine
+                    .commit_exchange(&format!("recent item {index}"), "ordinary", false)
+                    .unwrap();
+            }
+        }
+        let server = thread::spawn(move || {
+            let (mut wire, _) = listener.accept().unwrap();
+            let body = mock_request(&mut wire);
+            let encoded = body.to_string();
+            assert!(body["tools"].is_array());
+            assert!(!encoded.contains("private-tool marker"));
+            assert!(!encoded.contains("prior tool answer"));
+            mock_response(&mut wire, "200 OK", &text_reply("done").to_string());
+        });
+        assert_eq!(ask(&config, "Check memory").unwrap(), "done");
         server.join().unwrap();
     }
 }
