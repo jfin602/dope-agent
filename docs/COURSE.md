@@ -14,7 +14,7 @@ Historical lessons 3.4–3.7 introduced bounded prompt selection without truncat
 
 The user explicitly authorized Codex to complete MVP 2 implementation. The code for lessons **2.1–2.6 is present in source**; these were completed as an authorized implementation task, not retroactive learner attempts. Automated checks and focused tests passed. An isolated LM Studio run demonstrated selected README read, system inspection, denied write and approved temporary-file write. An approved external launch and the Slint graphical path/approval flow still require acceptance, so full desktop qualification is **open**. See [TOOLS.md](TOOLS.md).
 
-**Next hands-on checkpoint: MVP 4.1 — Voice configuration and runtime connectivity.** P1–P6 source implementation was separately authorized and is recorded in [MVP 4 qualification](tasks/mvp4/qualification/orchestration-progress.md); this does not retroactively mark learner exercises passed or advance the checkpoint before P7. The user separately authorized Codex to complete MVP 3: private versioned schema, opt-in atomic storage, bounded startup restore, and user-controlled inspection/deletion at `~/.config/dope-agent/memory.db`. Isolated source-built daemon restart, mock-provider prompt capture, a live LM Studio Ask/save, and a Mint/X11 popup inspect/cancel/delete smoke check support the basic MVP 3 gate. The installed daemon/desktop, live-model recall after restart, and actual installed shortcut remain unqualified. There is no mandatory chat selector.
+**Historical learner checkpoint: MVP 4.1 — Voice configuration and runtime connectivity.** The owner reports MVP 4 complete and has selected MVP 5 Stack 2 as the next separately invoked implementation run. The earlier MVP 4 P1–P6 source implementation was separately authorized and is recorded in [MVP 4 qualification](tasks/mvp4/qualification/orchestration-progress.md); this does not retroactively mark learner exercises passed. The user separately authorized Codex to complete MVP 3: private versioned schema, opt-in atomic storage, bounded startup restore, and user-controlled inspection/deletion at `~/.config/dope-agent/memory.db`. Isolated source-built daemon restart, mock-provider prompt capture, a live LM Studio Ask/save, and a Mint/X11 popup inspect/cancel/delete smoke check support the basic MVP 3 gate. The installed daemon/desktop, live-model recall after restart, and actual installed shortcut remain unqualified. There is no mandatory chat selector.
 
 **MVP 5 Stack 1 source boundary:** the owner separately authorized the whole stack after clarifying that v1 saved entries are disposable. [S1-P1 through P4 receipts](tasks/mvp5/qualification/) record the fresh schema, single normal authority and explicit private turns. This is implementation evidence, not a learner exercise pass or a live/installed acceptance claim. The next MVP 5 exercise belongs to a separately selected Stack 2 prompt.
 
@@ -64,9 +64,9 @@ MVP 2 rows record source work completed under the user's explicit Task 2 authori
 | **MVP 4.11 — Runtime lifecycle and resource management** | threads, cleanup, timing; src/voice/ | Reuse warm local services without taking ownership of unrelated processes. | Idle/active resource metrics; shutdown releases owned resources. |
 | **MVP 4.12 — Voice qualification** | instrumentation and regression tests | Run ordered real-device and local-model acceptance with isolated data. | Record warm/cold timing, accuracy, cancellation, privacy and failures. |
 
-## MVP 5 — unified context engine lessons (approved, future)
+## MVP 5 — unified context engine lessons (historical course map)
 
-Keep the current hands-on checkpoint at MVP 4.1 and preserve historical accepted lessons. These exercises begin only when authorized; each has a runnable acceptance check. See [the task stack](tasks/mvp5/README.md).
+Preserve historical accepted lesson checkpoints without treating them as a stop on a separately authorized MVP 5 stack run. Each exercise has a runnable acceptance check. The [Stack 2 orchestrator](tasks/mvp5/stacks/02-useful-recall/ORCHESTRATOR.md) grants one continuous P1–P6 run when invoked. See [the task stack](tasks/mvp5/README.md).
 
 | Lesson | Rust concept | Observable check |
 | --- | --- | --- |
@@ -84,9 +84,11 @@ Keep the current hands-on checkpoint at MVP 4.1 and preserve historical accepted
 
 Minimum privacy, source eligibility, revocation and deletion safeguards must precede capture and automatic derived writes; 5.10 completes the full controls, not their first enforcement.
 
+The Stack 2 implementation order puts minimum correction and owner forget controls before the read-only living-activity projection. This is an implementation dependency within MVP 5; the historical lesson numbers above are unchanged. See [Stack 2 prompts](tasks/mvp5/stacks/02-useful-recall/README.md).
+
 ## Future companion lessons (after MVP 6; not implemented)
 
-These are future learner exercises, **not authorization** to code or claims of completion. Keep archived Phase 7/8 numbers below as historical curriculum, not current milestone IDs. The next hands-on task remains MVP 4.1. See [COMPANIONS.md](COMPANIONS.md).
+These are future learner exercises, **not authorization** to code or claims of completion. Keep archived Phase 7/8 numbers below as historical curriculum, not current milestone IDs. The current separately invoked implementation path is MVP 5 Stack 2. See [COMPANIONS.md](COMPANIONS.md).
 
 | Lesson | Rust concept and user-visible feature | Acceptance |
 | --- | --- | --- |

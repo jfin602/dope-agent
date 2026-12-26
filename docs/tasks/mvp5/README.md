@@ -1,10 +1,10 @@
 # MVP 5 — context and memory prompt stacks
 
-Status: architecture approved; Stack 1 is implemented and source-qualified in separate S1-P1 through P4 boundary receipts. Later stacks, live-model, desktop and installed qualification remain open. Historical learner exercises are not retroactively marked passed.
+Status: architecture approved; Stack 1 is implemented and source-qualified in separate S1-P1 through P4 boundary receipts. Stack 2 prompts are prepared but not executed. Later stacks, live-model, desktop and installed qualification remain open. Historical learner exercises are not retroactively marked passed.
 
-Start with the [five-stack roadmap](ROADMAP.md). Use the [grand orchestrator](GRAND-ORCHESTRATOR.md) to select, check, and close **one prompt boundary at a time**. [Stack 1 — data and authority](stacks/01-data-and-authority/README.md) is the only expanded stack so far. Later prompt preparation does not authorize its implementation.
+Start with the [five-stack roadmap](ROADMAP.md). [Stack 1 — data and authority](stacks/01-data-and-authority/README.md) is source-qualified. [Stack 2 — useful recall](stacks/02-useful-recall/README.md) has six prepared prompts and a [whole-stack orchestrator](stacks/02-useful-recall/ORCHESTRATOR.md) that may advance across committed, passing boundaries when invoked. The [grand orchestrator](GRAND-ORCHESTRATOR.md) remains the general coordination contract. Preparing prompts does not itself run them.
 
-The original eight task drafts below remain as historical design reference. Their v1 migration and five-exchange parity instructions are superseded by the accepted Stack 1 contract; do not execute the drafts as prompts. Later stacks will split their mixed scopes before implementation.
+The original eight task drafts below remain as historical design reference. Their v1 migration and five-exchange parity instructions are superseded by the accepted Stack 1 contract; do not execute the drafts as prompts. Stack 2's new prompts supersede the retrieval/activity/control portions of those drafts. Later stacks will split their remaining mixed scopes before implementation.
 
 | Existing draft | New stack coverage |
 | --- | --- |

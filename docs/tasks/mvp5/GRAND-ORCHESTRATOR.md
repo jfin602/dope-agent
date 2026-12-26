@@ -2,6 +2,8 @@
 
 Status: prepared coordination prompt, not implementation authorization. Use this document when the owner explicitly asks to run or resume a specific MVP 5 prompt boundary. The owner builds lesson code unless they separately authorize implementation. The orchestrator coordinates evidence and commits; it does not silently perform future exercises.
 
+**Stack 2 authorization:** the owner requested a [Stack 2 whole-stack orchestrator](stacks/02-useful-recall/ORCHESTRATOR.md). When that prompt is invoked, its explicit authorization covers all six Stack 2 implementation boundaries and permits progression after each passing gate and scoped commit. Its narrower stack instructions govern that run. This general prompt's one-boundary stop applies when no authorized whole-stack orchestrator is selected; preparing the Stack 2 prompt is not the same as executing it.
+
 ## Mission
 
 Deliver the [five-stack roadmap](ROADMAP.md) in order while establishing one authoritative context engine and preserving user control and the existing voice/tool safety behavior. The v1 transcript and five-exchange buffer are disposable placeholders; an existing real database is never changed without a separate operator action. Select **one** authorized prompt, establish its baseline, execute only its scope, verify its gate, record its receipt, commit that accepted boundary, report the result and stop. Resume at the next boundary only after a new explicit request or a clearly authorized continuation that respects the learner's one-exercise-at-a-time contract.
