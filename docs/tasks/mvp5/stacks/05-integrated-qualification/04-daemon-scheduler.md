@@ -1,0 +1,13 @@
+# S5-P4 — daemon scheduler and lifecycle
+
+Status: prepared, not executed. Continue under the [whole-stack authorization](ORCHESTRATOR.md); commit before P5 derived recall.
+
+## Prompt
+
+Read P1–P3, Stack 4 P1/P6/P7 receipts and `docs/CONTEXT.md`. Inspect `src/agent.rs` (Ctrl+F `thread::sleep(Duration::from_millis(100))`), `src/inference/coordinator.rs` (Ctrl+F `pub(crate) enum LaneState`), `src/inference/observation_worker.rs` (Ctrl+F `pub(crate) fn run_next`) and `src/inference/consolidation.rs` (Ctrl+F `pub(crate) fn run_one`). Replace fixture-only invocation with bounded daemon-owned scheduling. Text/finalized voice Ask retains first priority, observation second, consolidation last. Connect observation only when P2 native safety and P3 visible-event gates passed and current persistence/capture/storage grants agree; otherwise leave it disabled with a truthful status. Text-only consolidation may run independently under general persistence, user-source eligibility and idle/lower-priority limits. No startup capture or storage grant, new model instance, transcript store or autonomous action loop.
+
+Use one owner for worker lifecycle and cancellation. Bound queue/work/cadence/retry, yield between units, and purge jobs on revoke, clear, forget, delete-all, private turn, scope change and shutdown. Preserve Settling when backend termination is unknown; do not reopen the lane on a timer. Define a production recovery route only after qualified backend idle/termination proof or a safe operator action that establishes it; otherwise keep the lane blocked and mark recovery OPEN. Expose counts and blocked reason without prompt text. No mutex or transaction spans X11, provider, audio or approval waits.
+
+## Acceptance and boundary
+
+Source-built daemon fixtures prove observation off means zero observation capture/model work while ordinary Ask remains usable; eligible text-only consolidation progresses without native capture under its independent persistence/idle policy; a permitted event produces at most one uncertain minimized record; interactive arrival wins; cancellation, restart and shutdown leave no stale jobs; normal text/voice and tools remain usable. Prove uncertain transport keeps Settling closed until the production recovery signal or verified operator route completes; report the blocked state when no route exists. Measure fixture queue depth, worker lifetime and Ask waiting time. A read-only subagent reviews priority, shutdown and consent race paths. Write `docs/tasks/mvp5/qualification/stack-05-p04.md`; commit as `MVP5 S5 P4: schedule bounded context work`. Stop on competing model calls, hidden capture or stale commit; otherwise continue to P5.

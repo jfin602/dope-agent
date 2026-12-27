@@ -8,9 +8,11 @@ Status: prepared coordination prompt, not implementation authorization. Use this
 
 **Stack 4 authorization:** the prepared [Stack 4 whole-stack orchestrator](stacks/04-background-context/ORCHESTRATOR.md) covers eight source implementation boundaries when invoked. Its separate storage consent, owner-control and interactive-priority gates govern that run; it may continue after each accepted scoped commit. Writing it does not execute it or authorize a live screen, model load, owner database or installed-service operation.
 
+**Stack 5 authorization:** the prepared [final whole-stack orchestrator](stacks/05-integrated-qualification/ORCHESTRATOR.md) covers ten boundaries when invoked. It authorizes the full source/documentation sequence and commits; live screen, microphone, model-loading and installed-service operations remain separately scoped. OPEN external gates are recorded without being promoted to PASS.
+
 ## Mission
 
-Deliver the [five-stack roadmap](ROADMAP.md) in order while establishing one authoritative context engine and preserving user control and the existing voice/tool safety behavior. The v1 transcript and five-exchange buffer are disposable placeholders; an existing real database is never changed without a separate operator action. Without an invoked whole-stack orchestrator, select **one** authorized prompt, establish its baseline, execute only its scope, verify its gate, record its receipt, commit that accepted boundary, report the result and stop. An invoked Stack 2, 3 or 4 orchestrator supplies the clearly authorized continuation after each passing boundary commit.
+Deliver the [five-stack roadmap](ROADMAP.md) in order while establishing one authoritative context engine and preserving user control and the existing voice/tool safety behavior. The v1 transcript and five-exchange buffer are disposable placeholders; an existing real database is never changed without a separate operator action. Without an invoked whole-stack orchestrator, select **one** authorized prompt, establish its baseline, execute only its scope, verify its gate, record its receipt, commit that accepted boundary, report the result and stop. An invoked Stack 2, 3, 4 or 5 orchestrator supplies the clearly authorized continuation after each passing boundary commit.
 
 ## Start of every run
 
@@ -23,7 +25,7 @@ Deliver the [five-stack roadmap](ROADMAP.md) in order while establishing one aut
 1. Follow only the selected prompt. Keep the daemon runnable and use small, readable Rust changes when implementation is explicitly authorized. Avoid future-stack scaffolding, placeholder-only mechanisms, new databases, speculative frameworks and unrelated cleanup.
 2. Run focused checks for the changed behavior and required safety failures; use `make verify` only when appropriate for that boundary. Run isolated fixture databases and fake providers first. Distinguish source results from local-model, desktop and installed acceptance. Never mark an unavailable gate passed.
 3. Write a receipt under `docs/tasks/mvp5/qualification/` naming the prompt, source revision, isolated setup, exact commands and results, limits, observed failures and outstanding gates. Do not record private payloads, secrets, screenshots or audio.
-4. Review the diff as a human maintainer. Stage only this prompt's files and receipt. Commit **at the accepted boundary**, using a message that names the stack and prompt. Do not include owner edits or conflict resolutions from another task. If the gate fails, leave the boundary unaccepted, record the failure and stop; do not start the next prompt or make a completion commit.
+4. Review the diff as a human maintainer. Stage only this prompt's files and receipt. Commit **at the accepted boundary**, using a message that names the stack and prompt. Do not include owner edits or conflict resolutions from another task. If a source safety gate fails, leave the boundary unaccepted, record the failure and stop. Stack 5 external OPEN/HELD evidence may be committed and handed to its final PARTIAL adjudication without claiming a passing gate.
 5. Report the commit ID, verified gate, evidence tier, remaining risks and the next proposed prompt. Stop at this boundary.
 
 ## Stack handoff gates

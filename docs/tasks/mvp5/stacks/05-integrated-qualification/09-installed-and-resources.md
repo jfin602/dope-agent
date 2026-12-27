@@ -1,0 +1,13 @@
+# S5-P9 — installed restart and resource impact
+
+Status: prepared, not executed. Continue under the [whole-stack authorization](ORCHESTRATOR.md); installed/service actions require the exact target scope supplied at invocation. Commit evidence before P10.
+
+## Prompt
+
+Read P1–P8 receipts, `docs/CONFIG.md`, `docs/VOICE.md`, the managed speech installer contract and current package/service source. First inventory installed binary, service, config and runtime identities read-only. With an authorized install scope, qualify a fresh isolated profile and disposable database across stop/start, migration, A → B → A recall, owner clear/forget/delete-all and restart; this text-only baseline can proceed independently of P8 visual PASS. Never open or migrate the owner's real `memory.db`. Only replace/restart the owner's service if its exact target was explicitly authorized; record pre/post identity and rollback route. A disposable package install is not proof of the owner's installed service.
+
+With P8 screen and physical-voice PASS and an authorized installed target, run paired observation-off/on workloads on the same loaded model and machine. Measure at least five first-request and five subsequent-request text and physical voice samples when feasible, including release-to-transcript, first token/eligible audio, total answer, background Ask interference, queue depth, frame age, idle/active CPU/RAM/GPU and SQLite physical/logical growth. Define a first request as the first eligible turn after an already-authorized daemon start with the provider already available; do not load or restart a model to manufacture a cold sample. If that condition cannot be observed, mark first-request latency OPEN. Use the same task set and report individual samples or median/p95 with counts, failures and hardware/configuration; explain any smaller sample count. Start/stop within declared duration and capture limits. If P8 visual proof is OPEN, report any authorized text-only installed baseline separately and hold observation-impact claims OPEN. If install authorization is missing, do read-only inventory only.
+
+## Acceptance and boundary
+
+The receipt separates source-built, disposable installed and owner-installed evidence, plus off/on resource measurements. It states whether actual installed restart and physical voice occurred, what was rolled back/cleaned, and any remaining latency or privacy failures. No synthetic timing becomes a live claim. A read-only subagent reviews service identity, no-owner-data handling and metric comparability. Write `docs/tasks/mvp5/qualification/stack-05-p09.md`; commit as `MVP5 S5 P9: qualify installed context and resources`. Stop on an unsafe service/data state; otherwise continue to P10.

@@ -66,7 +66,7 @@ MVP 2 rows record source work completed under the user's explicit Task 2 authori
 
 ## MVP 5 — unified context engine lessons (historical course map)
 
-Preserve historical accepted lesson checkpoints without treating them as a stop on a separately authorized MVP 5 stack run. Each exercise has a runnable acceptance check. Stacks 1–3 have accepted source boundaries; the [Stack 4 orchestrator](tasks/mvp5/stacks/04-background-context/ORCHESTRATOR.md) grants one continuous P1–P8 source run when invoked. See [the task stack](tasks/mvp5/README.md).
+Preserve historical accepted lesson checkpoints without treating them as a stop on a separately authorized MVP 5 stack run. Each exercise has a runnable acceptance check. Stacks 1–4 have accepted source boundaries; the prepared [Stack 5 orchestrator](tasks/mvp5/stacks/05-integrated-qualification/ORCHESTRATOR.md) grants one P1–P10 sequence when invoked, with external evidence kept separate. See [the task stack](tasks/mvp5/README.md).
 
 | Lesson | Rust concept | Observable check |
 | --- | --- | --- |
@@ -88,7 +88,7 @@ The Stack 2 implementation order puts minimum correction and owner forget contro
 
 ## Future companion lessons (after MVP 6; not implemented)
 
-These are future learner exercises, **not authorization** to code or claims of completion. Keep archived Phase 7/8 numbers below as historical curriculum, not current milestone IDs. The next separately invoked implementation path is MVP 5 Stack 4. See [COMPANIONS.md](COMPANIONS.md).
+These are future learner exercises, **not authorization** to code or claims of completion. Keep archived Phase 7/8 numbers below as historical curriculum, not current milestone IDs. The next separately invoked implementation path is MVP 5 Stack 5. See [COMPANIONS.md](COMPANIONS.md).
 
 | Lesson | Rust concept and user-visible feature | Acceptance |
 | --- | --- | --- |

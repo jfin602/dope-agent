@@ -1,0 +1,11 @@
+# S5-P8 — opted-in desktop and physical voice
+
+Status: prepared, not executed. Screen-grounded work requires P2/P3 native PASS, P6 source PASS, P7 exact-model image PASS and the live scope named at orchestrator invocation. An independently scoped physical voice/text-only turn may be checked without image proof; record it as a separate tier. Otherwise write HELD evidence without attempting capture.
+
+## Prompt
+
+Read P2–P7 receipts, `docs/VOICE.md`, `docs/CONTEXT.md` and current Slint/IPC source. If the live voice scope is named, first test a physical push-to-talk text-only turn; this independent result does not qualify screen grounding. When screen prerequisites pass, show a non-sensitive disposable window with known text and controlled changes on the named Mint/Cinnamon/X11 test session. Grant only that window through the product UI, verify visible capture/sending status, and test a typed screen question, a finalized push-to-talk voice question and a later context question. Use an isolated store; enable interpretation storage separately only for the explicitly agreed observation case. Test text-only fallback when capture or image capability is unavailable. Confirm pause/revoke, hidden popup, window switch, private turn, correction/forget and restart behavior without reading unrelated windows. Do not record raw images or audio.
+
+## Acceptance and boundary
+
+Record expected versus actual grounded answers and transcript, scope/status transitions, source IDs/uncertainty, exact model/voice runtime identities, failures and stop behavior. Prove voice/text share the same context path and a physical mic-to-speaker turn, while preserving on-demand screen-turn transience. A fake finalized text input does not pass physical voice. A read-only subagent checks the consent timeline and evidence claims. Write `docs/tasks/mvp5/qualification/stack-05-p08.md`; commit as `MVP5 S5 P8: qualify live desktop grounding`. If screen prerequisites or owner screen scope are absent, hold screen tests and record them OPEN; an independently authorized physical voice/text-only check may still run. If no live scope is named, write a HELD receipt without live action. P9 may perform independent isolated preparation.
