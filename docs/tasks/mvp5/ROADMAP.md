@@ -1,6 +1,6 @@
 # MVP 5 — five-stack delivery roadmap
 
-Status: Stacks 1–4 source-qualified through scoped boundary receipts; [Stack 5 prompts](stacks/05-integrated-qualification/README.md) prepared, not executed. This roadmap organizes the owner-approved [context](../../CONTEXT.md) and [memory](../../MEMORY.md) contracts. The [Stack 5 orchestrator](stacks/05-integrated-qualification/ORCHESTRATOR.md) may run its ten prompts in one authorized sequence, with a verified source gate, receipt and scoped commit at each boundary.
+Status: Stacks 1–4 source-qualified through scoped boundary receipts; [Stack 5 P1](qualification/stack-05-p01.md) records the current qualification baseline. The remaining Stack 5 gates are not accepted by that inventory. This roadmap organizes the owner-approved [context](../../CONTEXT.md) and [memory](../../MEMORY.md) contracts. The [Stack 5 orchestrator](stacks/05-integrated-qualification/ORCHESTRATOR.md) governs its ten ordered boundaries.
 
 | Order | Stack and user-visible result | Planned prompt boundaries | Gate before the next stack |
 | --- | --- | --- | --- |
