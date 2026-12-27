@@ -1,6 +1,6 @@
 # MVP 5 — five-stack delivery roadmap
 
-Status: Stacks 1–2 source-qualified through their scoped boundary receipts; [Stack 3 prompts](stacks/03-permissioned-screen-grounding/README.md) prepared, not executed; later stacks remain planned and unqualified. This roadmap organizes the owner-approved [context](../../CONTEXT.md) and [memory](../../MEMORY.md) contracts. The [Stack 3 orchestrator](stacks/03-permissioned-screen-grounding/ORCHESTRATOR.md) may run its five prompts in one authorized sequence, with a verified source gate, receipt and scoped commit at each boundary.
+Status: Stacks 1–3 source-qualified through their scoped boundary receipts; later stacks remain planned and unqualified. This roadmap organizes the owner-approved [context](../../CONTEXT.md) and [memory](../../MEMORY.md) contracts. The [Stack 3 orchestrator](stacks/03-permissioned-screen-grounding/ORCHESTRATOR.md) may run its five prompts in one authorized sequence, with a verified source gate, receipt and scoped commit at each boundary.
 
 | Order | Stack and user-visible result | Planned prompt boundaries | Gate before the next stack |
 | --- | --- | --- | --- |
@@ -24,4 +24,4 @@ The [S1-P1 contract](stacks/01-data-and-authority/contract.md) traced the former
 
 ## Planned handoffs
 
-Stack 2 consumed Stack 1's version-5 envelope, upgraded accepted version-5 stores transactionally to version 6 and added eligible recall, correction and owner controls. The owner-released v1 store remains rejected unchanged. Stack 3 consumes those controls before on-demand capture and supplies runtime permission, freshness and image-request contracts. Stack 4 may add background observation only after Stack 3's source gates; real-provider synthetic proof precedes any live-screen claim. Stack 5 qualifies the integrated product without erasing earlier partial or failed evidence. The original [eight-task drafts](README.md) remain reference material until the corresponding later stack prompts are written.
+Stack 2 consumed Stack 1's version-5 envelope, upgraded accepted version-5 stores transactionally to version 6 and added eligible recall, correction and owner controls. The owner-released v1 store remains rejected unchanged. Stack 3 consumed those controls and now supplies source-qualified runtime permission, freshness and image-request contracts. Stack 4 may add background observation only after Stack 3's source gates; real-provider synthetic proof precedes any live-screen claim. Stack 5 qualifies the integrated product without erasing earlier partial or failed evidence. The original [eight-task drafts](README.md) remain reference material until the corresponding later stack prompts are written.

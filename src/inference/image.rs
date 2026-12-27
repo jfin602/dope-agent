@@ -229,6 +229,7 @@ pub(super) fn complete_verified(
     body: &Value,
     streaming: bool,
     cancelled: Option<&std::sync::atomic::AtomicBool>,
+    before_send: Option<&mut dyn FnMut() -> io::Result<()>>,
     on_answer: &mut dyn FnMut(&str) -> io::Result<()>,
 ) -> super::AgentResult<String> {
     if capability.endpoint != config.endpoint
@@ -273,11 +274,17 @@ pub(super) fn complete_verified(
             body,
             0,
             config.stream_reasoning_effort.as_deref(),
-            PROBE_TIMEOUT,
-            cancelled,
+            provider::StreamControls {
+                timeout: PROBE_TIMEOUT,
+                cancelled,
+                before_send,
+            },
             on_answer,
         )?
     } else {
+        if let Some(before_send) = before_send {
+            before_send()?;
+        }
         provider::complete(&config.endpoint, body, 0, PROBE_TIMEOUT)?
     };
     if cancelled.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire)) {
@@ -497,6 +504,7 @@ mod tests {
                 &body,
                 streaming,
                 None,
+                None,
                 &mut |delta| {
                     deltas.push_str(delta);
                     Ok(())
@@ -523,6 +531,7 @@ mod tests {
                 &body,
                 false,
                 Some(&cancelled),
+                None,
                 &mut |_| Ok(())
             )
             .is_err()
@@ -583,6 +592,7 @@ mod tests {
                 },
                 &body,
                 false,
+                None,
                 None,
                 &mut |_| Ok(())
             )

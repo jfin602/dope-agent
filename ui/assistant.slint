@@ -66,6 +66,7 @@ export component AssistantWindow inherits Window {
     in-out property <bool> picking-attachment: false;
     in-out property <string> status: "";
     in-out property <bool> private-next: false;
+    in-out property <bool> screen-next: false;
     in-out property <string> inference-state: "idle";
     in-out property <string> reply: "";
     in-out property <string> provisional-reply: "";
@@ -83,6 +84,7 @@ export component AssistantWindow inherits Window {
     in-out property <string> observation-error: "";
     in-out property <string> observation-epoch: "";
     in-out property <string> observation-window-id: "";
+    in-out property <string> observation-active-window-id: "";
     in-out property <string> observation-excluded-apps: "";
     in-out property <string> observation-seconds: "60";
     in-out property <bool> observation-busy: false;
@@ -518,13 +520,23 @@ export component AssistantWindow inherits Window {
     Text {
         x: 18px;
         y: root.height - 84px;
-        width: root.width - 155px;
+        width: root.width - 278px;
         height: 19px;
         text: root.voice-state == "settling" ? root.voice-status : (root.inference-state == "approval" ? "Approve or deny this exact action (expires in 60s)" : (root.voice-state == "listening" ? "Listening... release to send" : (root.voice-state == "transcribing" ? "Transcribing..." : (root.voice-state == "synthesizing" || root.voice-state == "speaking" ? root.voice-status : (root.inference-state == "processing" ? "Waiting for the agent response..." : (root.voice-status != "" ? root.voice-status : root.status))))));
         color: root.voice-state == "error" || root.inference-state == "error" ? #f1a5a5 : #929eaf;
         font-size: 11px;
         vertical-alignment: center;
         overflow: elide;
+    }
+
+    CheckBox {
+        x: root.width - 247px;
+        y: root.height - 84px;
+        width: 110px;
+        height: 20px;
+        text: "Screen next";
+        checked <=> root.screen-next;
+        enabled: !root.private-next && root.inference-state != "processing" && root.inference-state != "approval";
     }
 
     CheckBox {

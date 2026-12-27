@@ -215,21 +215,34 @@ pub(super) fn request_body(body: &Value, streaming: bool, reasoning_effort: Opti
     request
 }
 
+/// Per-request transport limits and optional final admission hook. Only a
+/// grounded image turn supplies the hook; ordinary text keeps its prior path.
+pub(super) struct StreamControls<'a, 'b> {
+    pub timeout: Duration,
+    pub cancelled: Option<&'a std::sync::atomic::AtomicBool>,
+    pub before_send: Option<&'b mut dyn FnMut() -> io::Result<()>>,
+}
+
 pub(super) fn complete_stream(
     endpoint: &str,
     body: &Value,
     round: usize,
     reasoning_effort: Option<&str>,
-    timeout: Duration,
-    cancelled: Option<&std::sync::atomic::AtomicBool>,
+    mut controls: StreamControls<'_, '_>,
     on_answer: &mut dyn FnMut(&str) -> io::Result<()>,
 ) -> Result<ProviderReply, Box<dyn std::error::Error + Send + Sync>> {
     let client = reqwest::blocking::Client::builder()
-        .timeout(timeout.min(Duration::from_secs(120)))
+        .timeout(controls.timeout.min(Duration::from_secs(120)))
         .redirect(reqwest::redirect::Policy::none())
         .build()?;
     let streaming_body = request_body(body, true, reasoning_effort);
-    let response = client.post(endpoint).json(&streaming_body).send()?;
+    let request = client.post(endpoint).json(&streaming_body).build()?;
+    // The observation permission check belongs next to transport admission,
+    // after JSON serialization and before the blocking HTTP call.
+    if let Some(before_send) = controls.before_send.as_mut() {
+        before_send()?;
+    }
+    let response = client.execute(request)?;
     if !response.status().is_success() {
         return Err(io::Error::other(format!(
             "Local model streaming returned HTTP {}",
@@ -248,7 +261,7 @@ pub(super) fn complete_stream(
     let parsed = super::stream::decode(
         &mut BufReader::new(response),
         body["tools"].as_array().is_none_or(Vec::is_empty) && reasoning_effort == Some("none"),
-        cancelled,
+        controls.cancelled,
         on_answer,
     )?;
     classify(

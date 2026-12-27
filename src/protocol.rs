@@ -42,6 +42,16 @@ pub enum Request {
         #[serde(default)]
         image_path: Option<String>,
     },
+    /// A foreground client requests one transient observation with its current
+    /// daemon status epoch. Image bytes never cross this IPC boundary.
+    GroundedAskStream {
+        turn_id: u64,
+        prompt: String,
+        scope: Option<ObservationScope>,
+        expected_epoch: u64,
+        /// Native foreground window owned by this IPC peer.
+        foreground_window: u32,
+    },
     PrivateAskStream {
         turn_id: u64,
         prompt: String,
@@ -260,10 +270,22 @@ impl SpeechRuntimeStatus {
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum StreamEvent {
-    Delta { text: String },
-    FinalChunk { text: String },
+    Delta {
+        text: String,
+    },
+    /// The client must acknowledge applying this stage to its visible window
+    /// before work continues; native rendering remains a separate gate.
+    Observation {
+        phase: ObservationPhase,
+        ack_id: String,
+    },
+    FinalChunk {
+        text: String,
+    },
     Complete,
-    Error { message: String },
+    Error {
+        message: String,
+    },
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]

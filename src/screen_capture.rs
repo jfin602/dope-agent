@@ -50,6 +50,61 @@ pub(crate) trait ScreenSource: Send + Sync {
 
 pub(crate) struct X11Source;
 
+/// Confirm that the requesting process still owns the active, on-screen X11
+/// window. X11 metadata is client supplied; this only gates ordinary hidden or
+/// disconnected clients, not hostile code running with the owner's authority.
+pub(crate) fn foreground_window_visible(id: u32, peer_pid: u32) -> io::Result<()> {
+    if id == 0 || peer_pid == 0 || std::env::var("XDG_SESSION_TYPE").as_deref() != Ok("x11") {
+        return Err(rejected("Foreground X11 window is unavailable"));
+    }
+    let (conn, screen) = x11rb::connect(None).map_err(x11_error)?;
+    let root = conn.setup().roots[screen].root;
+    let tree = conn
+        .query_tree(id)
+        .map_err(x11_error)?
+        .reply()
+        .map_err(x11_error)?;
+    let attrs = conn
+        .get_window_attributes(id)
+        .map_err(x11_error)?
+        .reply()
+        .map_err(x11_error)?;
+    if tree.root != root || tree.parent != root || attrs.map_state != MapState::VIEWABLE {
+        return Err(rejected("Foreground window is hidden or changed"));
+    }
+    let geometry = conn
+        .get_geometry(id)
+        .map_err(x11_error)?
+        .reply()
+        .map_err(x11_error)?;
+    let location = conn
+        .translate_coordinates(id, root, 0, 0)
+        .map_err(x11_error)?
+        .reply()
+        .map_err(x11_error)?;
+    let screen = &conn.setup().roots[screen];
+    let right = i32::from(location.dst_x) + i32::from(geometry.width);
+    let bottom = i32::from(location.dst_y) + i32::from(geometry.height);
+    if geometry.width == 0
+        || geometry.height == 0
+        || right <= 0
+        || bottom <= 0
+        || i32::from(location.dst_x) >= i32::from(screen.width_in_pixels)
+        || i32::from(location.dst_y) >= i32::from(screen.height_in_pixels)
+    {
+        return Err(rejected("Foreground window is off screen"));
+    }
+    let active = property(&conn, root, b"_NET_ACTIVE_WINDOW", AtomEnum::WINDOW)?;
+    if active.len() != 4 || u32::from_ne_bytes(active.try_into().unwrap()) != id {
+        return Err(rejected("Desktop window is not active"));
+    }
+    let pid = property(&conn, id, b"_NET_WM_PID", AtomEnum::CARDINAL)?;
+    if pid.len() != 4 || u32::from_ne_bytes(pid.try_into().unwrap()) != peer_pid {
+        return Err(rejected("Foreground window does not belong to IPC peer"));
+    }
+    Ok(())
+}
+
 fn rejected(reason: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::PermissionDenied, reason)
 }

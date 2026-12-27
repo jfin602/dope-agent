@@ -1,6 +1,8 @@
 # Stack 3 — permissioned screen grounding
 
-Status: prompts prepared from Stack 2's accepted source and receipts; no Stack 3 implementation or qualification is claimed. Invoke the [whole-stack orchestrator](ORCHESTRATOR.md) to run P1–P5 in order, with a receipt and scoped commit after every passing source gate.
+Status: P1–P5 source-qualified in scoped commits and receipts; real provider, native desktop, physical voice and installed qualification remain open. The [whole-stack orchestrator](ORCHESTRATOR.md) governed the authorized source run.
+
+The authorized source run is recorded in the [P5 whole-stack handoff](../../qualification/stack-03-p05.md). The prompts below remain as the historical implementation specification; their starting anchors describe the pre-run source.
 
 Stack 2 ends at `a39a8d4` on `codex/mvp5-stack2-run`. [P1–P6 receipts](../../qualification/stack-02-p06.md) establish version-6 exchange/correction authority, eligible FTS recall, bounded text and streamed-voice snapshots, owner controls and read-only A → B → A activity routing. The final `make verify` passed 180 tests with 5 ignored. Real-model relevance, physical voice, native desktop and installed behavior remain unqualified. Stack 3 must preserve those boundaries; the owner database is never a fixture.
 

@@ -95,6 +95,14 @@ fn refresh_observed_status(window: slint::Weak<AssistantWindow>, endpoint: Strin
 fn show_observation_status(ui: &AssistantWindow, status: &ObservationStatus) {
     let phase = observation_phase_label(status.phase);
     ui.set_observation_phase(phase.into());
+    ui.set_observation_active_window_id(match &status.scope {
+        Some(ObservationScope::Window { id })
+            if status.phase == ObservationPhase::Armed && status.capture_supported =>
+        {
+            id.to_string().into()
+        }
+        _ => "".into(),
+    });
     ui.set_observation_epoch(status.epoch.to_string().into());
     let current = crate::commands::observation_status_text(status);
     let error = ui.get_observation_error();
@@ -105,7 +113,7 @@ fn show_observation_status(ui: &AssistantWindow, status: &ObservationStatus) {
     });
 }
 
-fn observation_phase_label(phase: ObservationPhase) -> &'static str {
+pub(super) fn observation_phase_label(phase: ObservationPhase) -> &'static str {
     match phase {
         ObservationPhase::Off => "off",
         ObservationPhase::Armed => "armed",

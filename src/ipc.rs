@@ -204,6 +204,39 @@ fn same_user_peer(stream: &UnixStream, expected_uid: libc::uid_t) -> bool {
     }
 }
 
+fn peer_pid(stream: &UnixStream) -> io::Result<u32> {
+    let mut credentials = std::mem::MaybeUninit::<libc::ucred>::uninit();
+    let mut length = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    let result = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            credentials.as_mut_ptr().cast(),
+            &mut length,
+        )
+    };
+    if result != 0 || length as usize != std::mem::size_of::<libc::ucred>() {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { credentials.assume_init() }.pid as u32)
+}
+
+/// A grounded stage ACK is accepted only from this running executable's
+/// desktop process. This is a client-integrity check within the same user,
+/// not a defense against an owner-controlled debugger or modified X11 server.
+fn same_executable_peer(pid: u32) -> io::Result<()> {
+    let ours = fs::metadata("/proc/self/exe")?;
+    let theirs = fs::metadata(format!("/proc/{pid}/exe"))?;
+    if (ours.dev(), ours.ino()) != (theirs.dev(), theirs.ino()) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Screen request requires this desktop executable",
+        ));
+    }
+    Ok(())
+}
+
 impl Drop for IpcServer {
     fn drop(&mut self) {
         self.speech_stop.store(true, Ordering::Release);
@@ -552,6 +585,31 @@ fn handle_client(
                 }
             }
 
+            Ok(Request::GroundedAskStream {
+                turn_id,
+                prompt,
+                scope,
+                expected_epoch,
+                foreground_window,
+            }) => {
+                if turn_id == 0 {
+                    Response::Error {
+                        message: "Invalid stream turn ID".into(),
+                    }
+                } else {
+                    stream.set_write_timeout(Some(Duration::from_secs(60)))?;
+                    return stream_grounded(
+                        &mut stream,
+                        &config,
+                        turn_id,
+                        &prompt,
+                        scope,
+                        expected_epoch,
+                        foreground_window,
+                    );
+                }
+            }
+
             Ok(Request::PrivateAskStream {
                 turn_id,
                 prompt,
@@ -761,6 +819,97 @@ fn stream_ask(
     }
 }
 
+/// One foreground stream has to complete the existing approval handshake
+/// before the daemon can enter the capture path. Stage events contain no pixels.
+fn stream_grounded(
+    stream: &mut UnixStream,
+    config: &AgentConfig,
+    turn_id: u64,
+    prompt: &str,
+    scope: Option<crate::protocol::ObservationScope>,
+    expected_epoch: u64,
+    foreground_window: u32,
+) -> io::Result<()> {
+    let next = Cell::new(0_u64);
+    let peer = peer_pid(stream)?;
+    same_executable_peer(peer)?;
+    crate::screen_capture::foreground_window_visible(foreground_window, peer)?;
+    let scope_text = scope
+        .as_ref()
+        .map_or("none".to_owned(), |scope| format!("{scope:?}"));
+    if !approval(
+        stream,
+        &format!(
+            "Capture {scope_text} once for this question; the question and answer remain transient"
+        ),
+    )? {
+        return stream_event(
+            stream,
+            turn_id,
+            &next,
+            StreamEvent::Error {
+                message: "Screen request was not approved; screen not examined".into(),
+            },
+        );
+    }
+    let wire = RefCell::new(stream);
+    let mut on_stage = |phase| {
+        crate::screen_capture::foreground_window_visible(foreground_window, peer)?;
+        let id = random_id()?;
+        stream_event(
+            &mut wire.borrow_mut(),
+            turn_id,
+            &next,
+            StreamEvent::Observation {
+                phase,
+                ack_id: id.clone(),
+            },
+        )?;
+        let stream = wire.borrow_mut();
+        stream.set_read_timeout(Some(Duration::from_secs(3)))?;
+        let decision = read_frame(&stream);
+        stream.set_read_timeout(Some(Duration::from_secs(1)))?;
+        let line = decision?;
+        let ack: Decision = serde_json::from_slice(&line).map_err(io::Error::other)?;
+        if !line.ends_with(b"\n") || ack.id != id || !ack.approve {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Foreground status was not acknowledged",
+            ));
+        }
+        crate::screen_capture::foreground_window_visible(foreground_window, peer)
+    };
+    let result = crate::inference::grounded_ask_stream(
+        config,
+        turn_id,
+        prompt,
+        scope.as_ref(),
+        expected_epoch,
+        &mut on_stage,
+    );
+    match result {
+        Ok(text) => {
+            stream_chunks(&mut wire.borrow_mut(), turn_id, &next, &text, true)?;
+            stream_event(
+                &mut wire.borrow_mut(),
+                turn_id,
+                &next,
+                StreamEvent::Complete,
+            )
+        }
+        Err(error) => stream_event(
+            &mut wire.borrow_mut(),
+            turn_id,
+            &next,
+            StreamEvent::Error {
+                message: format!(
+                    "Screen request failed; no grounded answer accepted. An image may already have been sent: {error}"
+                ),
+            },
+        ),
+    }
+}
+
 // Client-side function, called by our CLI
 pub fn request_with_approval(
     command: &Request,
@@ -769,22 +918,36 @@ pub fn request_with_approval(
     request_at_with_approval(command, &socket_path()?, on_approval)
 }
 
-pub fn request_stream_with_approval(
+pub fn request_stream_with_status(
     command: &Request,
     on_approval: &mut dyn FnMut(&str, &str) -> io::Result<bool>,
     on_delta: &mut dyn FnMut(&str) -> io::Result<()>,
+    on_status: &mut dyn FnMut(crate::protocol::ObservationPhase) -> io::Result<()>,
 ) -> io::Result<Response> {
-    request_stream_at_with_approval(command, &socket_path()?, on_approval, on_delta)
+    request_stream_at_with_status(command, &socket_path()?, on_approval, on_delta, on_status)
 }
 
+#[cfg(test)]
 fn request_stream_at_with_approval(
     command: &Request,
     path: &Path,
     on_approval: &mut dyn FnMut(&str, &str) -> io::Result<bool>,
     on_delta: &mut dyn FnMut(&str) -> io::Result<()>,
 ) -> io::Result<Response> {
+    request_stream_at_with_status(command, path, on_approval, on_delta, &mut |_| Ok(()))
+}
+
+fn request_stream_at_with_status(
+    command: &Request,
+    path: &Path,
+    on_approval: &mut dyn FnMut(&str, &str) -> io::Result<bool>,
+    on_delta: &mut dyn FnMut(&str) -> io::Result<()>,
+    on_status: &mut dyn FnMut(crate::protocol::ObservationPhase) -> io::Result<()>,
+) -> io::Result<Response> {
     let turn_id = match command {
-        Request::AskStream { turn_id, .. } | Request::PrivateAskStream { turn_id, .. } => turn_id,
+        Request::AskStream { turn_id, .. }
+        | Request::PrivateAskStream { turn_id, .. }
+        | Request::GroundedAskStream { turn_id, .. } => turn_id,
         _ => {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -837,6 +1000,16 @@ fn request_stream_at_with_approval(
                 next = event_id;
                 match event {
                     StreamEvent::Delta { text } => on_delta(&text)?,
+                    StreamEvent::Observation { phase, ack_id } => {
+                        on_status(phase)?;
+                        let encoded = serde_json::to_vec(&Decision {
+                            id: ack_id,
+                            approve: true,
+                        })
+                        .map_err(io::Error::other)?;
+                        stream.write_all(&encoded)?;
+                        stream.write_all(b"\n")?;
+                    }
                     StreamEvent::FinalChunk { text } => {
                         if final_text.len() + text.len() > 32_768 {
                             return Err(io::Error::new(
@@ -931,9 +1104,7 @@ fn approval(stream: &mut UnixStream, summary: &str) -> io::Result<bool> {
 }
 
 fn approval_for(stream: &mut UnixStream, summary: &str, timeout: Duration) -> io::Result<bool> {
-    let mut random = [0_u8; 16];
-    File::open("/dev/urandom")?.read_exact(&mut random)?;
-    let id: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
+    let id = random_id()?;
     write_response(
         stream,
         &Response::Approval {
@@ -958,6 +1129,12 @@ fn approval_for(stream: &mut UnixStream, summary: &str, timeout: Duration) -> io
         ));
     }
     Ok(decision.approve)
+}
+
+fn random_id() -> io::Result<String> {
+    let mut random = [0_u8; 16];
+    File::open("/dev/urandom")?.read_exact(&mut random)?;
+    Ok(random.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
 fn read_frame(stream: &UnixStream) -> io::Result<Vec<u8>> {
@@ -1012,13 +1189,13 @@ fn format_uptime(total_seconds: u64) -> String {
 mod tests {
     use super::{
         IpcServer, MAX_FRAME_BYTES, MAX_WORKERS, approval_for, format_uptime, read_frame,
-        request_at, request_at_with_approval, request_stream_at_with_approval, stream_chunks,
-        stream_event, write_response,
+        request_at, request_at_with_approval, request_stream_at_with_approval,
+        request_stream_at_with_status, stream_chunks, stream_event, write_response,
     };
     use crate::config::AgentConfig;
     use crate::context::context_budget::ContextBudget;
     use crate::context::engine::ContextEngine;
-    use crate::protocol::{Request, Response, SpeechKind, StreamEvent};
+    use crate::protocol::{Decision, ObservationPhase, Request, Response, SpeechKind, StreamEvent};
     use std::cell::Cell;
     use std::fs;
     use std::io::{BufRead, BufReader, Read, Write};
@@ -1032,6 +1209,60 @@ mod tests {
     use std::time::{Duration, Instant};
 
     static NEXT_DIR: AtomicUsize = AtomicUsize::new(0);
+
+    #[test]
+    fn screen_stage_requires_client_status_callback_before_ack() {
+        for visible in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("stage.sock");
+            let listener = UnixListener::bind(&path).unwrap();
+            let server = thread::spawn(move || {
+                let (mut wire, _) = listener.accept().unwrap();
+                let _: Request = serde_json::from_slice(&read_frame(&wire).unwrap()).unwrap();
+                stream_event(
+                    &mut wire,
+                    41,
+                    &Cell::new(0),
+                    StreamEvent::Observation {
+                        phase: ObservationPhase::Capturing,
+                        ack_id: "stage-token".into(),
+                    },
+                )
+                .unwrap();
+                wire.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+                let line = read_frame(&wire).unwrap();
+                if visible {
+                    let ack: Decision = serde_json::from_slice(&line).unwrap();
+                    assert_eq!(ack.id, "stage-token");
+                    assert!(ack.approve);
+                } else {
+                    assert!(line.is_empty());
+                }
+            });
+            let request = Request::GroundedAskStream {
+                turn_id: 41,
+                prompt: "screen".into(),
+                scope: None,
+                expected_epoch: 0,
+                foreground_window: 1,
+            };
+            let result = request_stream_at_with_status(
+                &request,
+                &path,
+                &mut |_, _| Ok(false),
+                &mut |_| Ok(()),
+                &mut |_| {
+                    if visible {
+                        Ok(())
+                    } else {
+                        Err(std::io::Error::other("window hidden"))
+                    }
+                },
+            );
+            assert!(result.is_err()); // The fixture ends after the stage ACK.
+            server.join().unwrap();
+        }
+    }
 
     #[test]
     fn stream_client_keeps_exact_ids_and_reassembles_long_final() {

@@ -16,10 +16,42 @@ use std::{error::Error, io};
 use crate::config::AgentConfig;
 use crate::context::agent_context::{AgentContext, ChatMessage};
 use crate::context::engine::{ContextEngine, MemoryDocument};
-use crate::protocol::{Response, TurnState};
+use crate::observation::{ObservationLease, ObservationPolicy};
+use crate::protocol::{ObservationPhase, ObservationScope, Response, TurnState};
 use crate::tools::read::ReadGrant;
 
 type AgentResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
+
+/// Restore Armed after any provider, encoding, cancellation or client error.
+/// A changed epoch remains revoked/paused and cannot be restored by this guard.
+struct ImageSendGuard<'a> {
+    policy: &'a Mutex<ObservationPolicy>,
+    lease: ObservationLease,
+    active: bool,
+}
+
+impl ImageSendGuard<'_> {
+    fn settle(&mut self) -> io::Result<()> {
+        if !self.active {
+            return Ok(());
+        }
+        self.active = false;
+        self.policy
+            .lock()
+            .map_err(|_| io::Error::other("Observation state unavailable"))?
+            .finish_send(&self.lease)
+    }
+}
+
+impl Drop for ImageSendGuard<'_> {
+    fn drop(&mut self) {
+        if self.active
+            && let Ok(mut policy) = self.policy.lock()
+        {
+            let _ = policy.finish_send(&self.lease);
+        }
+    }
+}
 
 /// Turn identity and privacy travel together so all Ask variants share settlement rules.
 struct AskMode {
@@ -246,15 +278,158 @@ pub(crate) fn ask_private_stream(
     )
 }
 
-pub(crate) fn ask_selected_stream_context(
+/// Handle one explicitly selected screen question without committing either
+/// the question or answer to normal context. The same path serves text and
+/// finalized push-to-talk requests; the client only carries typed intent.
+pub(crate) fn grounded_ask_stream(
     config: &AgentConfig,
     turn_id: u64,
     prompt: &str,
-    selection: TurnSelection<'_>,
-    confirm: &mut dyn FnMut(&str) -> io::Result<bool>,
-    on_answer: &mut dyn FnMut(&str) -> io::Result<()>,
+    scope: Option<&ObservationScope>,
+    expected_epoch: u64,
+    on_stage: &mut dyn FnMut(ObservationPhase) -> io::Result<()>,
 ) -> AgentResult<String> {
-    ask_selected_inner(config, prompt, selection, Some(turn_id), confirm, on_answer)
+    let _turn_guard = TURN_LOCK
+        .lock()
+        .map_err(|_| io::Error::other("Agent turn lock poisoned"))?;
+    let turn = TurnLease::start(turn_id)?;
+    let cancelled = Some(turn.cancelled.as_ref());
+    ensure_active(cancelled)?;
+    let Some(scope) = scope else {
+        return Ok("Screen was not examined: no approved window is selected.".into());
+    };
+    {
+        let mut policy = config
+            .observation
+            .lock()
+            .map_err(|_| io::Error::other("Observation state unavailable"))?;
+        if policy.status()?.epoch != expected_epoch || policy.lease(scope).is_err() {
+            return Ok(
+                "Screen was not examined: the window grant is unavailable or changed.".into(),
+            );
+        }
+    }
+    // A local endpoint/model list alone does not establish vision support.
+    // Synthetic probes happen before any real pixels are requested.
+    let capability = match image::verify_provider(config) {
+        Ok(capability) => capability,
+        Err(_) => return Ok("Screen was not examined: the configured local model has not demonstrated image support.".into()),
+    };
+    ensure_active(cancelled)?;
+    {
+        let mut policy = config
+            .observation
+            .lock()
+            .map_err(|_| io::Error::other("Observation state unavailable"))?;
+        if policy.status()?.epoch != expected_epoch || policy.lease(scope).is_err() {
+            return Ok("Screen was not examined: the window grant changed before capture.".into());
+        }
+    }
+    on_stage(ObservationPhase::Capturing)?;
+    let lease = crate::observation::ObservationPolicy::capture_for_turn(
+        &config.observation,
+        config.screen_source.as_ref(),
+        scope,
+    )?;
+    let frame = config
+        .observation
+        .lock()
+        .map_err(|_| io::Error::other("Observation state unavailable"))?
+        .take_for_send(&lease)?;
+    let mut send_guard = ImageSendGuard {
+        policy: &config.observation,
+        lease: lease.clone(),
+        active: false,
+    };
+    ensure_active(cancelled)?;
+    let image = image::encode_frame(&frame)?;
+    let captured_at = frame.captured_at;
+    drop(frame);
+    // Build one bounded snapshot. Optional history is removed as complete
+    // groups if the required question and image need the space.
+    let messages = {
+        let projection = config
+            .engine
+            .lock()
+            .map_err(|_| io::Error::other("Context engine lock poisoned"))?
+            .project_activity(prompt, true)?;
+        AgentContext::from_stored(projection.exchanges)
+            .with_activity_relation(projection.relation)
+            .with_visual_evidence_contract()
+            .build_snapshot(prompt, &projection.evidence, true, |messages| {
+                let mut body = request::build_with_tools(
+                    &config.model,
+                    messages,
+                    config.budget.reserved_output,
+                    &[],
+                    false,
+                    &[],
+                );
+                match image::attach(&mut body, &image, &config.budget, true) {
+                    Ok(()) => Ok(true),
+                    Err(error) if error.kind() == io::ErrorKind::InvalidInput => Ok(false),
+                    Err(error) => Err(error),
+                }
+            })?
+    };
+    let mut body = request::build_with_tools(
+        &config.model,
+        &messages,
+        config.budget.reserved_output,
+        &[],
+        false,
+        &[],
+    );
+    image::attach(&mut body, &image, &config.budget, true)?;
+    on_stage(ObservationPhase::SendingImage)?;
+    // The status ACK may wait; freshness and identity must be checked after it.
+    // SendingImage marks admission. Revoke after admission rejects the answer,
+    // but transport may still start before the revoke reaches the HTTP call.
+    let mut before_send = || {
+        ensure_active(cancelled).map_err(io::Error::other)?;
+        let current = config
+            .screen_source
+            .identify(lease.identity.id, &lease.excluded_apps)?;
+        if current != lease.identity {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Window changed before send",
+            ));
+        }
+        config
+            .observation
+            .lock()
+            .map_err(|_| io::Error::other("Observation state unavailable"))?
+            .begin_send(&lease, captured_at)?;
+        send_guard.active = true;
+        Ok(())
+    };
+    let mut provisional = String::new();
+    let response = image::complete_verified(
+        config,
+        &capability,
+        &body,
+        true,
+        cancelled,
+        Some(&mut before_send),
+        &mut |delta| {
+            if provisional.len() + delta.len() > 32_768 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Image answer exceeds limit",
+                ));
+            }
+            provisional.push_str(delta);
+            Ok(())
+        },
+    );
+    drop(before_send);
+    // Check the epoch after the provider settles, before releasing any answer.
+    // A late answer is discarded even though an already sent image cannot be undone.
+    send_guard.settle()?;
+    ensure_active(cancelled)?;
+    on_stage(ObservationPhase::Armed)?;
+    response
 }
 
 fn ask_selected_inner(
@@ -605,8 +780,11 @@ fn run_agent_with_status(
                         &body,
                         rounds,
                         config.stream_reasoning_effort.as_deref(),
-                        timeout,
-                        options.cancelled,
+                        provider::StreamControls {
+                            timeout,
+                            cancelled: options.cancelled,
+                            before_send: None,
+                        },
                         &mut |delta| {
                             if !final_only {
                                 emitted = true;
@@ -980,6 +1158,7 @@ fn ensure_active(cancelled: Option<&AtomicBool>) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     include!("recovery_tests.rs");
+    include!("grounded_tests.rs");
     use super::*;
 
     #[test]

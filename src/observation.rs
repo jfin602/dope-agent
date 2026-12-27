@@ -38,6 +38,11 @@ pub(crate) struct ObservationPolicy {
 }
 
 impl ObservationPolicy {
+    #[cfg(test)]
+    pub(crate) fn frame_is_empty_for_test(&self) -> bool {
+        self.frame.is_none()
+    }
+
     pub(crate) fn new() -> io::Result<Self> {
         // A fresh epoch also rejects grant intents recorded before daemon restart.
         let mut bytes = [0_u8; 8];
@@ -257,10 +262,65 @@ impl ObservationPolicy {
             .frame
             .as_ref()
             .is_some_and(|prior| prior.epoch == lease.epoch && prior.bytes == frame.bytes);
-        if !duplicate {
-            self.frame = Some(frame);
-        }
+        // A duplicate still carries a new capture time for this request.
+        self.frame = Some(frame);
         Ok(duplicate)
+    }
+
+    /// Move the just-captured frame out of policy RAM for transient encoding.
+    /// SendingImage begins only after all preparation and the visible stage ACK.
+    pub(crate) fn take_for_send(&mut self, lease: &ObservationLease) -> io::Result<Frame> {
+        self.validate(lease)?;
+        self.purge_stale_frame();
+        if self.phase != ObservationPhase::Armed {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Capture is not ready to send",
+            ));
+        }
+        let frame = self
+            .frame
+            .take()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Fresh frame is unavailable"))?;
+        if frame.epoch != lease.epoch || frame.identity != lease.identity {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Frame does not match the grant",
+            ));
+        }
+        Ok(frame)
+    }
+
+    /// Admit a prepared image for network send at the last policy boundary.
+    /// Revoke before this transition prevents send. Revocation immediately
+    /// afterward invalidates the answer, but a request already admitted here
+    /// may still begin transport; the policy lock is not held across HTTP I/O.
+    pub(crate) fn begin_send(
+        &mut self,
+        lease: &ObservationLease,
+        captured_at: std::time::Instant,
+    ) -> io::Result<()> {
+        self.validate(lease)?;
+        if self.phase != ObservationPhase::Armed || captured_at.elapsed() > MAX_FRAME_AGE {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Image is stale or grant changed before send",
+            ));
+        }
+        self.phase = ObservationPhase::SendingImage;
+        Ok(())
+    }
+
+    pub(crate) fn finish_send(&mut self, lease: &ObservationLease) -> io::Result<()> {
+        self.validate(lease)?;
+        if self.phase != ObservationPhase::SendingImage {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Image send state changed",
+            ));
+        }
+        self.phase = ObservationPhase::Armed;
+        Ok(())
     }
 
     /// Source access only follows checked policy admission. A late result is
@@ -281,6 +341,25 @@ impl ObservationPolicy {
             .lock()
             .map_err(|_| io::Error::other("Observation state unavailable"))?
             .finish_capture(&lease, result)
+    }
+
+    /// The foreground turn receives the lease and may call take_for_send only
+    /// after a fresh capture has been accepted under the same epoch.
+    pub(crate) fn capture_for_turn(
+        policy: &std::sync::Mutex<Self>,
+        source: &dyn ScreenSource,
+        requested: &ObservationScope,
+    ) -> io::Result<ObservationLease> {
+        let lease = policy
+            .lock()
+            .map_err(|_| io::Error::other("Observation state unavailable"))?
+            .begin_capture(requested, false)?;
+        let result = source.capture(&lease.identity, &lease.excluded_apps);
+        policy
+            .lock()
+            .map_err(|_| io::Error::other("Observation state unavailable"))?
+            .finish_capture(&lease, result)?;
+        Ok(lease)
     }
 
     /// Return a lease only when capture is currently admitted. Private turns never call this.
