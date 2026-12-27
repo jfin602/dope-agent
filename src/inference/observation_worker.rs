@@ -379,8 +379,10 @@ impl ObservationWorker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::context::agent_context::AgentContext;
     use crate::context::context_budget::ContextBudget;
     use crate::context::engine::ContextEngine;
+    use crate::inference::consolidation::{ConsolidationResult, ConsolidationWorker};
     use crate::inference::coordinator::ReasoningCoordinator;
     use crate::observation::ObservationPolicy;
     use crate::protocol::{ObservationAction, ObservationScope};
@@ -529,6 +531,353 @@ mod tests {
                 }
             }
         })
+    }
+
+    fn serve_text_summary(
+        listener: TcpListener,
+        source_excerpt: &'static str,
+    ) -> thread::JoinHandle<()> {
+        thread::spawn(move || {
+            let (mut wire, _) = listener.accept().unwrap();
+            let (line, body) = read_request(&mut wire);
+            assert!(line.starts_with("POST /v1/chat/completions "));
+            assert_eq!(body["model"], "fixture-vision");
+            assert!(body["tools"].is_null());
+            assert_eq!(body["messages"].as_array().unwrap().len(), 2);
+            let prompt = body["messages"][1]["content"].as_str().unwrap();
+            assert!(prompt.contains(source_excerpt));
+            assert!(!prompt.contains("reply"));
+            eprintln!(
+                "P8 fake-provider summary prompt {} bytes",
+                body.to_string().len()
+            );
+            respond(
+                &mut wire,
+                json!({"choices":[{"message":{"content":"{\"kind\":\"episode\",\"text\":\"The owner may have discussed this earlier.\"}"},"finish_reason":"stop"}]}),
+            );
+        })
+    }
+
+    #[test]
+    fn stack4_integrated_isolated_source_lifecycle() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let path = dir.path().join("memory.db");
+        let ask_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut config = config(&ask_listener, &path);
+        let mut observation = ObservationWorker::new();
+        let off_event = ObservationEvent {
+            scope: ObservationScope::Window { id: 42 },
+            epoch: config.observation.lock().unwrap().status().unwrap().epoch,
+            revision: 1,
+            observed_at: Instant::now(),
+        };
+        assert!(
+            observation
+                .offer(&config, off_event, false, &mut || Ok(()))
+                .is_err()
+        );
+        assert_eq!(observation.inbox.queue_len(), 0);
+        assert!(config.observation.lock().unwrap().frame_is_empty_for_test());
+
+        // A text A, text B and finalized-voice-style streamed A turn share
+        // the real Ask path and the one normal exchange authority.
+        let ask_server = thread::spawn(move || {
+            for step in 0..3 {
+                let (mut wire, _) = ask_listener.accept().unwrap();
+                let (line, body) = read_request(&mut wire);
+                assert!(line.starts_with("POST /v1/chat/completions "));
+                assert!(body["messages"].to_string().contains(match step {
+                    0 => "garden seedlings need water",
+                    1 => "train tickets for Friday",
+                    _ => "garden watering happened",
+                }));
+                if step == 2 {
+                    assert_eq!(body["stream"], true);
+                    assert!(
+                        body["messages"]
+                            .to_string()
+                            .contains("garden seedlings need water")
+                    );
+                    let event = json!({"choices":[{"index":0,"delta":{"content":"garden answer"},"finish_reason":"stop"}]});
+                    let payload = format!("data: {event}\n\ndata: [DONE]\n\n");
+                    write!(wire, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}", payload.len()).unwrap();
+                } else {
+                    respond(
+                        &mut wire,
+                        json!({"choices":[{"message":{"content":"text answer"},"finish_reason":"stop"}]}),
+                    );
+                }
+            }
+        });
+        assert_eq!(
+            crate::inference::ask(&config, "garden seedlings need water").unwrap(),
+            "text answer"
+        );
+        assert_eq!(
+            crate::inference::ask(&config, "train tickets for Friday").unwrap(),
+            "text answer"
+        );
+        assert_eq!(
+            crate::inference::ask_selected_stream(
+                &config,
+                98_001,
+                "garden watering happened",
+                None,
+                None,
+                &mut |_| panic!("No action"),
+                &mut |_| Ok(())
+            )
+            .unwrap(),
+            "garden answer"
+        );
+        ask_server.join().unwrap();
+        let (a, b, a_return) = {
+            let engine = config.engine.lock().unwrap();
+            let exchanges = engine.recent_exchanges().unwrap();
+            assert_eq!(exchanges.len(), 3);
+            let (a, b, a_return) = (exchanges[0].id, exchanges[1].id, exchanges[2].id);
+            let projection = engine.project_activity("garden", true).unwrap();
+            let selected_ids: Vec<_> = projection
+                .exchanges
+                .iter()
+                .map(|item| item.id)
+                .chain(projection.evidence.iter().map(|item| item.id))
+                .collect();
+            assert!(selected_ids.contains(&a));
+            assert!(selected_ids.contains(&a_return));
+            assert!(!selected_ids.contains(&b));
+            let snapshot = AgentContext::from_stored(projection.exchanges)
+                .build_snapshot("garden update", &projection.evidence, false, |messages| {
+                    Ok(serde_json::to_vec(messages).unwrap().len() <= 8192)
+                })
+                .unwrap();
+            let snapshot_json = serde_json::to_string(&snapshot).unwrap();
+            assert!(snapshot_json.contains("garden"));
+            assert!(!snapshot_json.contains("train tickets"));
+            eprintln!(
+                "P8 fake-workload Ask snapshot {} bytes",
+                snapshot_json.len()
+            );
+            (a, b, a_return)
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        config.endpoint = format!(
+            "http://127.0.0.1:{}/v1/chat/completions",
+            listener.local_addr().unwrap().port()
+        );
+        // The same fake event creates no work when observation is off or the
+        // turn is private, then exactly one queued unit under both grants.
+        let event = grant(&config, true);
+        assert!(
+            !observation
+                .offer(&config, event.clone(), true, &mut || Ok(()))
+                .unwrap()
+        );
+        assert!(
+            observation
+                .offer(&config, event.clone(), false, &mut || Ok(()))
+                .unwrap()
+        );
+        assert!(
+            !observation
+                .offer(&config, event, false, &mut || Ok(()))
+                .unwrap()
+        );
+        assert_eq!(observation.inbox.queue_len(), 1);
+        let server = serve_model(listener, r#"{"activity":"reading"}"#, None, true, || {});
+        let started = Instant::now();
+        let ObservationResult::Stored(root) = observation
+            .run_next(&config, &FixtureSource, &mut || Ok(()), &mut |_| Ok(()))
+            .unwrap()
+        else {
+            panic!("expected one uncertain observation")
+        };
+        server.join().unwrap();
+        eprintln!(
+            "P8 fixture observation upper-bound frame age {} ms",
+            started.elapsed().as_millis()
+        );
+        assert!(config.observation.lock().unwrap().frame_is_empty_for_test());
+        assert_eq!(observation.inbox.queue_len(), 0);
+
+        // Summarize one eligible user source, then remove its whole lineage.
+        // Later topic recall must not recover the forgotten statement.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        config.endpoint = format!(
+            "http://127.0.0.1:{}/v1/chat/completions",
+            listener.local_addr().unwrap().port()
+        );
+        let mut consolidation = ConsolidationWorker::new();
+        assert!(consolidation.offer(&config, None).unwrap());
+        assert_eq!(consolidation.queue_len(), 1);
+        let server = serve_text_summary(listener, "garden seedlings need water");
+        let ConsolidationResult::Stored(summary) = consolidation
+            .run_one(&config, None, &mut || Ok(()), &mut || false)
+            .unwrap()
+        else {
+            panic!("expected one eligible summary")
+        };
+        server.join().unwrap();
+        let correction = {
+            let mut engine = config.engine.lock().unwrap();
+            let correction = engine
+                .correct(a, 1, "garden seedlings already watered")
+                .unwrap();
+            assert!(engine.inspect_document(correction).is_ok());
+            engine.forget(a).unwrap();
+            assert!(engine.inspect_document(summary).is_err());
+            assert!(engine.inspect_document(correction).is_err());
+            assert!(engine.search_recall("seedlings", true).unwrap().is_empty());
+            assert!(engine.inspect_document(a_return).is_ok());
+            engine.clear_working_context().unwrap();
+            correction
+        };
+        // A derived row created after clear inherits the old source's
+        // pre-clear status rather than becoming implicit current context.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        config.endpoint = format!(
+            "http://127.0.0.1:{}/v1/chat/completions",
+            listener.local_addr().unwrap().port()
+        );
+        let mut after_clear = ConsolidationWorker::new();
+        assert!(after_clear.offer(&config, None).unwrap());
+        let server = serve_text_summary(listener, "train tickets for Friday");
+        let ConsolidationResult::Stored(old_summary) = after_clear
+            .run_one(&config, None, &mut || Ok(()), &mut || false)
+            .unwrap()
+        else {
+            panic!("expected pre-clear summary")
+        };
+        server.join().unwrap();
+        assert!(
+            !config
+                .engine
+                .lock()
+                .unwrap()
+                .implicit_current(old_summary)
+                .unwrap()
+        );
+        {
+            let mut policy = config.observation.lock().unwrap();
+            let epoch = policy.status().unwrap().epoch;
+            policy.change(epoch, ObservationAction::Pause).unwrap();
+        }
+        let paused_event = ObservationEvent {
+            scope: ObservationScope::Window { id: 42 },
+            epoch: config.observation.lock().unwrap().status().unwrap().epoch,
+            revision: 2,
+            observed_at: Instant::now(),
+        };
+        assert!(
+            ObservationWorker::new()
+                .offer(&config, paused_event, false, &mut || Ok(()))
+                .is_err()
+        );
+        {
+            let mut policy = config.observation.lock().unwrap();
+            let epoch = policy.status().unwrap().epoch;
+            policy.change(epoch, ObservationAction::Revoke).unwrap();
+        }
+        let revoked_event = ObservationEvent {
+            scope: ObservationScope::Window { id: 42 },
+            epoch: config.observation.lock().unwrap().status().unwrap().epoch,
+            revision: 3,
+            observed_at: Instant::now(),
+        };
+        assert!(
+            ObservationWorker::new()
+                .offer(&config, revoked_event, false, &mut || Ok(()))
+                .is_err()
+        );
+        // Restart turns consent off. Only a new exact grant plus explicit
+        // owner selection can reuse the older observation root.
+        config.engine = Arc::new(Mutex::new(ContextEngine::open_existing_at(&path).unwrap()));
+        config.observation = Arc::new(Mutex::new(ObservationPolicy::new().unwrap()));
+        assert!(
+            ConsolidationWorker::new()
+                .offer(&config, Some(root))
+                .is_err()
+        );
+        grant(&config, true);
+        let (capture, storage) = {
+            let mut policy = config.observation.lock().unwrap();
+            let scope = ObservationScope::Window { id: 42 };
+            (
+                policy.lease(&scope).unwrap(),
+                policy.storage_lease(true, false).unwrap(),
+            )
+        };
+        config
+            .engine
+            .lock()
+            .unwrap()
+            .select_prior_observation(root, 1, &capture, &storage)
+            .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        config.endpoint = format!(
+            "http://127.0.0.1:{}/v1/chat/completions",
+            listener.local_addr().unwrap().port()
+        );
+        let mut selected = ConsolidationWorker::new();
+        assert!(selected.offer(&config, Some(root)).unwrap());
+        let server = serve_text_summary(listener, "Someone may be reading in the selected window.");
+        let ConsolidationResult::Stored(selected_summary) = selected
+            .run_one(&config, Some(&FixtureSource), &mut || Ok(()), &mut || false)
+            .unwrap()
+        else {
+            panic!("expected selected visual summary")
+        };
+        server.join().unwrap();
+        let disk = std::fs::read(&path).unwrap();
+        assert!(
+            !disk
+                .windows(b"data:image".len())
+                .any(|slice| slice == b"data:image")
+        );
+        assert!(!disk.windows(4).any(|slice| slice == b"\x89PNG"));
+        let measurement = rusqlite::Connection::open(&path).unwrap();
+        let logical_payload: i64 = measurement
+            .query_row(
+                "SELECT coalesce(sum(length(CAST(payload AS BLOB))), 0) FROM documents",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        eprintln!("P8 fake-workload logical SQLite payload {logical_payload} bytes");
+        assert!(logical_payload < 16 * 1024 * 1024);
+        drop(measurement);
+        // Delete-all must clear source markers as well as ordinary rows, so
+        // the next process can reopen and find no resurrected material.
+        config.engine.lock().unwrap().delete_all().unwrap();
+        config.engine = Arc::new(Mutex::new(ContextEngine::open_existing_at(&path).unwrap()));
+        assert!(
+            config
+                .engine
+                .lock()
+                .unwrap()
+                .list_page(None)
+                .unwrap()
+                .0
+                .is_empty()
+        );
+        assert!(
+            config
+                .engine
+                .lock()
+                .unwrap()
+                .search_recall("garden", true)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            !ConsolidationWorker::new()
+                .offer(&config, Some(root))
+                .unwrap()
+        );
+        eprintln!(
+            "P8 fixture IDs/revisions: A {a}/1, B {b}/1, A return {a_return}/1, observation {root}/1, summary {summary}/1, correction {correction}/2, pre-clear summary {old_summary}/1, selected summary {selected_summary}/1"
+        );
     }
 
     /// The fourth request is the real image. A cut-off body and a silent

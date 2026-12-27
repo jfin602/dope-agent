@@ -44,7 +44,7 @@ After project-selected Mentor Mode is complete, add [automatic idle-aware suspen
 
 Permissioned desktop observation is core MVP 5, not deferred until after companion work. Broader computer automation remains optional later work; having a pet never implies observation consent. Wake words, always-listening/full-duplex audio, embeddings without demonstrated benefit, other desktops and release packaging remain deferred. No unrestricted model-generated shell execution or coding-agent expansion. Model output may propose tools, but Rust checks scopes/permissions and approves side effects. [TOOLS.md](TOOLS.md) is authoritative.
 
-## MVP 5 delivery order — Stacks 1–3 source-qualified, Stack 4 P1–P7 source-qualified
+## MVP 5 delivery order — Stacks 1–3 source-qualified, Stack 4 P1–P8 source-qualified
 
 The [context contract](CONTEXT.md) and [memory contract](MEMORY.md) are authoritative. The [staged prompts](tasks/mvp5/README.md) cover fresh-store creation and legacy-file rejection, one authoritative engine, retrieval, working activity context, observation permissions before capture, multimodal qualification, prioritized background scheduling, consolidation and full privacy/accuracy gates. Keep MVP 4 and managed-speech qualification evidence intact. MVP 6 must measure real contextual recall, screen-grounded assistance, and observation impact on voice latency; do not mark MVP 5 complete from source-only tests.
 
