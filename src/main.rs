@@ -11,6 +11,7 @@ mod moonshine_worker;
 mod observation;
 mod pocket;
 mod protocol;
+mod screen_capture;
 mod speech_ipc;
 mod tools;
 mod voice;

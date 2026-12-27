@@ -1077,6 +1077,7 @@ mod tests {
                 crate::context::engine::ContextEngine::transient().unwrap(),
             )),
             context_started: true,
+            screen_source: std::sync::Arc::new(crate::screen_capture::FixtureSource),
             observation: std::sync::Arc::new(Mutex::new(
                 crate::observation::ObservationPolicy::new().unwrap(),
             )),
@@ -2088,6 +2089,7 @@ mod tests {
                 crate::context::engine::ContextEngine::transient().unwrap(),
             )),
             context_started: true,
+            screen_source: std::sync::Arc::new(crate::screen_capture::FixtureSource),
             observation: std::sync::Arc::new(Mutex::new(
                 crate::observation::ObservationPolicy::new().unwrap(),
             )),
@@ -2279,6 +2281,7 @@ mod tests {
                 crate::context::engine::ContextEngine::transient().unwrap(),
             )),
             context_started: true,
+            screen_source: std::sync::Arc::new(crate::screen_capture::FixtureSource),
             observation: std::sync::Arc::new(Mutex::new(
                 crate::observation::ObservationPolicy::new().unwrap(),
             )),

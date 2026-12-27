@@ -313,9 +313,45 @@ fn handle_client(
                         message: "Observation grant not approved".into(),
                     }
                 } else {
+                    // Identity discovery follows confirmation but precedes the
+                    // policy lock. A concurrent state change still fails the
+                    // expected-epoch check under that lock.
+                    let identity = match &action {
+                        ObservationAction::Grant {
+                            scope: crate::protocol::ObservationScope::Window { id },
+                            excluded_apps,
+                            ..
+                        } => Some(config.screen_source.identify(*id, excluded_apps)),
+                        _ => None,
+                    };
+                    if let Some(Err(error)) = &identity {
+                        return write_response(
+                            &mut stream,
+                            &Response::Error {
+                                message: error.to_string(),
+                            },
+                        );
+                    }
                     match config.observation.lock() {
                         Ok(mut policy) => match policy.change(expected_epoch, action) {
-                            Ok(status) => Response::ObservationStatus { status },
+                            Ok(_) => {
+                                if let Some(Ok(identity)) = identity
+                                    && let Err(error) = policy.bind_window(identity)
+                                {
+                                    return write_response(
+                                        &mut stream,
+                                        &Response::Error {
+                                            message: error.to_string(),
+                                        },
+                                    );
+                                }
+                                match policy.status() {
+                                    Ok(status) => Response::ObservationStatus { status },
+                                    Err(error) => Response::Error {
+                                        message: error.to_string(),
+                                    },
+                                }
+                            }
                             Err(error) => Response::Error {
                                 message: error.to_string(),
                             },
@@ -1229,6 +1265,7 @@ mod tests {
             budget: ContextBudget::new(8192, 512, 512),
             memory_enabled: false,
             engine: std::sync::Arc::new(std::sync::Mutex::new(ContextEngine::transient().unwrap())),
+            screen_source: std::sync::Arc::new(crate::screen_capture::FixtureSource),
             observation: std::sync::Arc::new(std::sync::Mutex::new(
                 crate::observation::ObservationPolicy::new().unwrap(),
             )),
