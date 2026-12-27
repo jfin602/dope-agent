@@ -368,32 +368,27 @@ fn handle_client(
                             },
                         );
                     }
-                    match config.observation.lock() {
-                        Ok(mut policy) => match policy.change(expected_epoch, action) {
-                            Ok(_) => {
-                                if let Some(Ok(identity)) = identity
-                                    && let Err(error) = policy.bind_window(identity)
-                                {
-                                    return write_response(
-                                        &mut stream,
-                                        &Response::Error {
-                                            message: error.to_string(),
-                                        },
-                                    );
-                                }
-                                match policy.status() {
-                                    Ok(status) => Response::ObservationStatus { status },
-                                    Err(error) => Response::Error {
-                                        message: error.to_string(),
-                                    },
-                                }
-                            }
-                            Err(error) => Response::Error {
-                                message: error.to_string(),
-                            },
-                        },
-                        Err(_) => Response::Error {
-                            message: "Observation state unavailable".into(),
+                    let changed = (|| {
+                        // The delivery fence closes the final answer window.
+                        // Native identity lookup and approval finished above.
+                        let _emission = config
+                            .emission_fence
+                            .lock()
+                            .map_err(|_| io::Error::other("Answer emission state poisoned"))?;
+                        let mut policy = config
+                            .observation
+                            .lock()
+                            .map_err(|_| io::Error::other("Observation state unavailable"))?;
+                        policy.change(expected_epoch, action)?;
+                        if let Some(Ok(identity)) = identity {
+                            policy.bind_window(identity)?;
+                        }
+                        policy.status()
+                    })();
+                    match changed {
+                        Ok(status) => Response::ObservationStatus { status },
+                        Err(error) => Response::Error {
+                            message: error.to_string(),
                         },
                     }
                 }
@@ -1087,50 +1082,37 @@ fn stream_grounded(
         &mut on_stage,
     );
     match result {
-        Ok(answer) => {
-            if answer.captured {
-                // The model answer is buffered. Check the same visible desktop
-                // and current grants once more immediately before first byte.
-                let current = (|| {
-                    crate::screen_capture::foreground_window_visible(foreground_window, peer)?;
-                    let selected = scope.as_ref().ok_or_else(|| {
-                        io::Error::new(io::ErrorKind::PermissionDenied, "Selected window missing")
-                    })?;
-                    let mut policy = config
-                        .observation
-                        .lock()
-                        .map_err(|_| io::Error::other("Observation state unavailable"))?;
-                    if policy.status()?.epoch != expected_epoch {
-                        return Err(io::Error::new(
-                            io::ErrorKind::PermissionDenied,
-                            "Screen grant changed before delivery",
-                        ));
-                    }
-                    policy.lease(selected)?;
-                    if answer.screen_derived {
-                        policy.storage_lease(config.memory_enabled, false)?;
-                    }
-                    Ok::<_, io::Error>(())
-                })();
-                if let Err(error) = current {
-                    return stream_event(
-                        &mut wire.borrow_mut(),
-                        turn_id,
-                        &next,
-                        StreamEvent::Error {
-                            message: format!("Screen answer unavailable: {error}"),
-                        },
-                    );
+        Ok(answer) => finish_grounded_answer(
+            &mut wire.borrow_mut(),
+            config,
+            turn_id,
+            &next,
+            answer,
+            scope.as_ref(),
+            || {
+                crate::screen_capture::foreground_window_visible(foreground_window, peer)?;
+                let selected = scope.as_ref().ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::PermissionDenied, "Selected window missing")
+                })?;
+                let lease = config
+                    .observation
+                    .lock()
+                    .map_err(|_| io::Error::other("Observation state unavailable"))?
+                    .lease(selected)?;
+                // Native identity lookup runs after the policy lock is gone;
+                // the delivery fence then rechecks the grant and epoch.
+                let identity = config
+                    .screen_source
+                    .identify(foreground_window, &lease.excluded_apps)?;
+                if identity != lease.identity {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "Selected window identity changed before delivery",
+                    ));
                 }
-            }
-            stream_chunks(&mut wire.borrow_mut(), turn_id, &next, &answer.text, true)?;
-            stream_event(
-                &mut wire.borrow_mut(),
-                turn_id,
-                &next,
-                StreamEvent::Complete,
-            )
-        }
+                Ok(())
+            },
+        ),
         Err(error) => stream_event(
             &mut wire.borrow_mut(),
             turn_id,
@@ -1142,6 +1124,107 @@ fn stream_grounded(
             },
         ),
     }
+}
+
+/// Deliver a buffered image answer only while the same authority is current.
+/// The fence is shared with consent and owner mutations, so none can finish
+/// between this final check and the first answer bytes. Visibility is sampled
+/// immediately before the fence without holding a mutex over the X11 query.
+fn finish_grounded_answer(
+    stream: &mut UnixStream,
+    config: &AgentConfig,
+    turn_id: u64,
+    next: &Cell<u64>,
+    answer: crate::inference::GroundedAnswer,
+    scope: Option<&crate::protocol::ObservationScope>,
+    visible: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    if answer.captured
+        && let Err(error) = visible()
+    {
+        return stream_event(
+            stream,
+            turn_id,
+            next,
+            StreamEvent::Error {
+                message: format!("Screen answer unavailable: {error}"),
+            },
+        );
+    }
+    let emission = answer
+        .captured
+        .then(|| {
+            config
+                .emission_fence
+                .lock()
+                .map_err(|_| io::Error::other("Answer emission state poisoned"))
+        })
+        .transpose()?;
+    let current = (|| {
+        if !answer.captured {
+            return Ok(());
+        }
+        let selected = scope.ok_or_else(|| {
+            io::Error::new(io::ErrorKind::PermissionDenied, "Selected window missing")
+        })?;
+        let mut policy = config
+            .observation
+            .lock()
+            .map_err(|_| io::Error::other("Observation state unavailable"))?;
+        if answer.policy_epoch != Some(policy.status()?.epoch) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Screen grant changed before delivery",
+            ));
+        }
+        let capture = policy.lease(selected)?;
+        let storage = if answer.screen_derived {
+            Some(policy.storage_lease(config.memory_enabled, false)?)
+        } else {
+            None
+        };
+        let engine = config
+            .engine
+            .lock()
+            .map_err(|_| io::Error::other("Context engine lock poisoned"))?;
+        if answer.authority_epoch != Some(engine.authority_epoch()) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Context changed before screen answer delivery",
+            ));
+        }
+        for (id, revision) in &answer.selected_derived {
+            let Some(storage) = storage.as_ref() else {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "Screen evidence has no storage grant",
+                ));
+            };
+            if engine
+                .eligible_derived(*id, *revision, Some((&capture, storage)))?
+                .is_none()
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "Screen evidence changed before delivery",
+                ));
+            }
+        }
+        Ok(())
+    })();
+    if let Err(error) = current {
+        drop(emission);
+        return stream_event(
+            stream,
+            turn_id,
+            next,
+            StreamEvent::Error {
+                message: format!("Screen answer unavailable: {error}"),
+            },
+        );
+    }
+    stream_chunks(stream, turn_id, next, &answer.text, true)?;
+    stream_event(stream, turn_id, next, StreamEvent::Complete)
 }
 
 // Client-side function, called by our CLI
@@ -2261,6 +2344,121 @@ mod tests {
         assert!(
             matches!(restarted.request(&Request::ObservationStatus), Response::ObservationStatus { status } if status.phase == ObservationPhase::Off && status.scope.is_none())
         );
+    }
+
+    #[test]
+    fn buffered_grounded_answer_is_not_emitted_after_final_revoke_or_correction() {
+        use super::finish_grounded_answer;
+        use crate::protocol::{ObservationAction, ObservationScope};
+        let config = test_config();
+        let server = RunningServer::with_config(Arc::clone(&config));
+        let scope = ObservationScope::Window { id: 42 };
+        let initial = config.observation.lock().unwrap().status().unwrap();
+        let grant = Request::ObservationChange {
+            expected_epoch: initial.epoch,
+            action: ObservationAction::Grant {
+                scope: scope.clone(),
+                excluded_apps: Vec::new(),
+                seconds: 60,
+            },
+        };
+        let Response::ObservationStatus { status: armed } =
+            request_at_with_approval(&grant, &server.socket.path, &mut |_, _| Ok(true)).unwrap()
+        else {
+            panic!("fixture grant failed");
+        };
+        let source = config
+            .engine
+            .lock()
+            .unwrap()
+            .commit_exchange("fixture source", "reply", false)
+            .unwrap();
+        let authority_epoch = config.engine.lock().unwrap().authority_epoch();
+        let buffered = |policy_epoch| crate::inference::GroundedAnswer {
+            text: "BUFFERED_SCREEN_MARKER".into(),
+            captured: true,
+            screen_derived: false,
+            selected_derived: Vec::new(),
+            authority_epoch: Some(authority_epoch),
+            policy_epoch: Some(policy_epoch),
+        };
+
+        // Simulate the gap after a provider has returned but before IPC writes
+        // its first answer event. A completed revoke must win that boundary.
+        assert!(matches!(
+            server.request(&Request::ObservationChange {
+                expected_epoch: armed.epoch,
+                action: ObservationAction::Revoke,
+            }),
+            Response::ObservationStatus { .. }
+        ));
+        let (mut sender, receiver) = UnixStream::pair().unwrap();
+        finish_grounded_answer(
+            &mut sender,
+            &config,
+            97_301,
+            &Cell::new(0),
+            buffered(armed.epoch),
+            Some(&scope),
+            || Ok(()),
+        )
+        .unwrap();
+        drop(sender);
+        let first: Response = serde_json::from_slice(&read_frame(&receiver).unwrap()).unwrap();
+        assert!(matches!(
+            first,
+            Response::Stream {
+                event: StreamEvent::Error { .. },
+                ..
+            }
+        ));
+        assert!(read_frame(&receiver).unwrap().is_empty());
+
+        // A fresh grant cannot release an answer based on an earlier source
+        // revision after the owner has corrected it.
+        let current = config.observation.lock().unwrap().status().unwrap();
+        let fresh = Request::ObservationChange {
+            expected_epoch: current.epoch,
+            action: ObservationAction::Grant {
+                scope: scope.clone(),
+                excluded_apps: Vec::new(),
+                seconds: 60,
+            },
+        };
+        let Response::ObservationStatus { status: armed } =
+            request_at_with_approval(&fresh, &server.socket.path, &mut |_, _| Ok(true)).unwrap()
+        else {
+            panic!("fresh fixture grant failed");
+        };
+        assert!(matches!(
+            server.request(&Request::MemoryCorrect {
+                source_id: source,
+                expected_revision: 1,
+                claim: "corrected fixture source".into(),
+            }),
+            Response::MemoryCorrected { .. }
+        ));
+        let (mut sender, receiver) = UnixStream::pair().unwrap();
+        finish_grounded_answer(
+            &mut sender,
+            &config,
+            97_302,
+            &Cell::new(0),
+            buffered(armed.epoch),
+            Some(&scope),
+            || Ok(()),
+        )
+        .unwrap();
+        drop(sender);
+        let first: Response = serde_json::from_slice(&read_frame(&receiver).unwrap()).unwrap();
+        assert!(matches!(
+            first,
+            Response::Stream {
+                event: StreamEvent::Error { .. },
+                ..
+            }
+        ));
+        assert!(read_frame(&receiver).unwrap().is_empty());
     }
 
     #[test]

@@ -238,6 +238,10 @@ pub(crate) fn memory_correct(
     expected_revision: i64,
     claim: &str,
 ) -> io::Result<Response> {
+    let _emission = config
+        .emission_fence
+        .lock()
+        .map_err(|_| io::Error::other("Answer emission state poisoned"))?;
     let kind = config
         .engine
         .lock()
@@ -276,6 +280,16 @@ pub(crate) fn memory_delete_at(
     id: i64,
     dormant: bool,
 ) -> io::Result<Response> {
+    let _emission = if dormant {
+        None
+    } else {
+        Some(
+            config
+                .emission_fence
+                .lock()
+                .map_err(|_| io::Error::other("Answer emission state poisoned"))?,
+        )
+    };
     with_owner_engine(config, dormant, |engine| engine.forget(id))?;
     Ok(Response::MemoryDeleted { id })
 }
@@ -285,6 +299,10 @@ pub(crate) fn memory_delete(config: &AgentConfig, id: i64) -> io::Result<Respons
 }
 
 pub(crate) fn memory_clear(config: &AgentConfig) -> io::Result<Response> {
+    let _emission = config
+        .emission_fence
+        .lock()
+        .map_err(|_| io::Error::other("Answer emission state poisoned"))?;
     config
         .observation
         .lock()
@@ -566,6 +584,12 @@ pub(crate) struct GroundedAnswer {
     pub(crate) text: String,
     pub(crate) captured: bool,
     pub(crate) screen_derived: bool,
+    /// The exact derived records admitted to this image prompt.
+    pub(crate) selected_derived: Vec<(i64, i64)>,
+    /// Engine generation after the provider call and lineage recheck.
+    pub(crate) authority_epoch: Option<u64>,
+    /// Capture permission generation used by this answer.
+    pub(crate) policy_epoch: Option<u64>,
 }
 
 impl GroundedAnswer {
@@ -574,6 +598,9 @@ impl GroundedAnswer {
             text: text.into(),
             captured: false,
             screen_derived: false,
+            selected_derived: Vec::new(),
+            authority_epoch: None,
+            policy_epoch: None,
         }
     }
 }
@@ -770,22 +797,26 @@ pub(crate) fn grounded_ask_with_provenance(
     // A late answer is discarded even though an already sent image cannot be undone.
     send_guard.settle()?;
     ensure_active(cancelled)?;
-    if !screen_derived.is_empty() {
-        let storage = {
+    let storage = if !screen_derived.is_empty() {
+        Some({
             let mut policy = config
                 .observation
                 .lock()
                 .map_err(|_| io::Error::other("Observation state unavailable"))?;
             policy.validate(&lease)?;
             policy.storage_lease(config.memory_enabled, false)?
-        };
+        })
+    } else {
+        None
+    };
+    let authority_epoch = {
         let engine = config
             .engine
             .lock()
             .map_err(|_| io::Error::other("Context engine lock poisoned"))?;
-        for (id, revision) in screen_derived {
+        for (id, revision) in &screen_derived {
             if engine
-                .eligible_derived(id, revision, Some((&lease, &storage)))?
+                .eligible_derived(*id, *revision, Some((&lease, storage.as_ref().unwrap())))?
                 .is_none()
             {
                 return Err(io::Error::new(
@@ -795,12 +826,16 @@ pub(crate) fn grounded_ask_with_provenance(
                 .into());
             }
         }
-    }
+        engine.authority_epoch()
+    };
     on_stage(ObservationPhase::Armed)?;
     response.map(|text| GroundedAnswer {
         text,
         captured: true,
         screen_derived: used_screen_derived,
+        selected_derived: screen_derived,
+        authority_epoch: Some(authority_epoch),
+        policy_epoch: Some(expected_epoch),
     })
 }
 
