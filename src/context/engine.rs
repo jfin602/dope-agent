@@ -15,12 +15,15 @@ use serde::{Deserialize, Serialize};
 use crate::config::AgentPaths;
 
 mod derived;
-pub(crate) use derived::{Attribution, DerivedCandidate, DerivedKind, ObservationOrigin};
+pub(crate) use derived::{
+    Attribution, ConsolidationSource, DerivedCandidate, DerivedKind, ObservationOrigin,
+};
 use derived::{
     owner_derived_description, rebuild_derived_index, validate_derived, validate_derived_index,
 };
 
-const VERSION: i64 = 7;
+const VERSION: i64 = 8;
+const DERIVED_VERSION: i64 = 7;
 const PREVIOUS_VERSION: i64 = 6;
 const LEGACY_VERSION: i64 = 5;
 const SCHEMA: &str = "CREATE TABLE documents (\
@@ -45,6 +48,9 @@ CREATE TABLE derived_edges (child_id INTEGER NOT NULL, parent_id INTEGER NOT NUL
 CREATE INDEX derived_edges_parent ON derived_edges(parent_id);\
 CREATE TABLE observation_reuse (observation_id INTEGER PRIMARY KEY, grant_id TEXT NOT NULL, grant_epoch INTEGER NOT NULL CHECK(grant_epoch > 0), app_id TEXT NOT NULL, window_id INTEGER NOT NULL CHECK(window_id > 0), expires_at TEXT NOT NULL);\
 CREATE VIRTUAL TABLE derived_fts USING fts5(text, tokenize='unicode61')";
+/// A consumed source revision remains consumed after its generated claim is
+/// forgotten. This is bounded bookkeeping in the same authoritative store.
+const MAINTENANCE_SCHEMA: &str = "CREATE TABLE maintenance_sources (source_id INTEGER NOT NULL CHECK(source_id > 0), source_revision INTEGER NOT NULL CHECK(source_revision > 0), PRIMARY KEY(source_id, source_revision))";
 const MAX_REQUEST_BYTES: usize = 4096;
 const MAX_ANSWER_BYTES: usize = 32 * 1024;
 const MAX_CORRECTION_BYTES: usize = 2048;
@@ -290,14 +296,25 @@ impl ContextEngine {
                 LEGACY_VERSION => {
                     upgrade_v5(&mut connection)?;
                     upgrade_v6(&mut connection)?;
+                    upgrade_v7(&mut connection)?;
                 }
-                PREVIOUS_VERSION => upgrade_v6(&mut connection)?,
+                PREVIOUS_VERSION => {
+                    upgrade_v6(&mut connection)?;
+                    upgrade_v7(&mut connection)?;
+                }
+                DERIVED_VERSION => {
+                    upgrade_v7(&mut connection)?;
+                    if validate_v8_index(&connection).is_err() {
+                        rebuild_fts(&mut connection)?;
+                        validate_v8_index(&connection)?;
+                    }
+                }
                 VERSION => {
-                    if validate_v7_index(&connection).is_err() {
+                    if validate_v8_index(&connection).is_err() {
                         // The primary records were validated read-only above. A derived
                         // index can be rebuilt without changing their identity or bytes.
                         rebuild_fts(&mut connection)?;
-                        validate_v7_index(&connection)?;
+                        validate_v8_index(&connection)?;
                     }
                 }
                 _ => return Err(invalid("Unsupported context database version")),
@@ -1028,6 +1045,12 @@ fn delete_subtree(connection: &Connection, id: i64) -> io::Result<()> {
     drop(statement);
     for child in ids.into_iter().rev() {
         connection
+            .execute(
+                "DELETE FROM maintenance_sources WHERE source_id = ?1",
+                [child],
+            )
+            .map_err(db_error)?;
+        connection
             .execute("DELETE FROM derived_fts WHERE rowid = ?1", [child])
             .map_err(db_error)?;
         connection
@@ -1315,9 +1338,14 @@ fn create_schema_for_version(connection: &mut Connection, version: i64) -> io::R
     transaction.execute_batch(INDEX).map_err(db_error)?;
     transaction.execute_batch(EXPIRY_COLUMN).map_err(db_error)?;
     transaction.execute_batch(FTS_SCHEMA).map_err(db_error)?;
-    if version == VERSION {
+    if version >= DERIVED_VERSION {
         transaction
             .execute_batch(DERIVED_SCHEMA)
+            .map_err(db_error)?;
+    }
+    if version == VERSION {
+        transaction
+            .execute_batch(MAINTENANCE_SCHEMA)
             .map_err(db_error)?;
     }
     transaction
@@ -1337,10 +1365,20 @@ fn validate_existing(connection: &Connection) -> io::Result<()> {
     if version == 1 {
         return Err(invalid("Legacy v1 database requires explicit retirement"));
     }
-    if !matches!(version, LEGACY_VERSION | PREVIOUS_VERSION | VERSION) {
+    if !matches!(
+        version,
+        LEGACY_VERSION | PREVIOUS_VERSION | DERIVED_VERSION | VERSION
+    ) {
         return Err(invalid("Unsupported context database version"));
     }
     if version == VERSION {
+        validate_v8_schema(connection)?;
+        validate_documents(connection, true, true)?;
+        validate_derived(connection)?;
+        validate_maintenance_sources(connection)?;
+        return Ok(());
+    }
+    if version == DERIVED_VERSION {
         validate_v7_schema(connection)?;
         validate_documents(connection, true, true)?;
         validate_derived(connection)?;
@@ -1558,7 +1596,8 @@ fn backfill_fts(connection: &Connection) -> io::Result<()> {
 
 /// Rebuild only from validated primary rows, and roll back on any FTS failure.
 fn rebuild_fts(connection: &mut Connection) -> io::Result<()> {
-    validate_v7_schema(connection)?;
+    validate_v8_schema(connection)?;
+    validate_maintenance_sources(connection)?;
     validate_documents(connection, true, true)?;
     validate_derived(connection)?;
     let transaction = connection.transaction().map_err(db_error)?;
@@ -1590,10 +1629,14 @@ fn validate_v6_schema(connection: &Connection) -> io::Result<()> {
 
 fn validate_v7_schema(connection: &Connection) -> io::Result<()> {
     let mut expected = Connection::open_in_memory().map_err(db_error)?;
-    create_schema(&mut expected)?;
+    create_schema_for_version(&mut expected, DERIVED_VERSION)?;
     if schema_objects(connection)? != schema_objects(&expected)? {
         return Err(invalid("Unexpected context database schema"));
     }
+    validate_context_metadata(connection)
+}
+
+fn validate_context_metadata(connection: &Connection) -> io::Result<()> {
     let metadata: (i64, i64, i64) = connection
         .query_row(
             "SELECT id, clear_cutoff, generation FROM context_meta",
@@ -1625,6 +1668,16 @@ fn validate_v7_schema(connection: &Connection) -> io::Result<()> {
     Ok(())
 }
 
+fn validate_v8_schema(connection: &Connection) -> io::Result<()> {
+    let mut expected = Connection::open_in_memory().map_err(db_error)?;
+    create_schema(&mut expected)?;
+    if schema_objects(connection)? != schema_objects(&expected)? {
+        return Err(invalid("Unexpected context database schema"));
+    }
+    // The shared context metadata checks are otherwise identical to v7.
+    validate_context_metadata(connection)
+}
+
 fn upgrade_v6(connection: &mut Connection) -> io::Result<()> {
     upgrade_v6_steps(connection, || Ok(()))
 }
@@ -1645,13 +1698,52 @@ fn upgrade_v6_steps(
     backfill_fts(&transaction)?;
     before_commit()?;
     transaction
+        .execute_batch(&format!("PRAGMA user_version = {DERIVED_VERSION}"))
+        .map_err(db_error)?;
+    transaction.commit().map_err(db_error)
+}
+
+fn upgrade_v7(connection: &mut Connection) -> io::Result<()> {
+    let transaction = connection.transaction().map_err(db_error)?;
+    transaction
+        .execute_batch(MAINTENANCE_SCHEMA)
+        .map_err(db_error)?;
+    // Existing derived edges may have been created by source fixtures or
+    // owner corrections. Preserve their consumed revisions before a later
+    // forget removes the edge and would otherwise permit regeneration.
+    transaction.execute(
+        "INSERT OR IGNORE INTO maintenance_sources(source_id, source_revision) SELECT e.parent_id, e.parent_revision FROM derived_edges e JOIN documents d ON d.id = e.child_id JOIN documents p ON p.id = e.parent_id WHERE d.kind IN ('episode', 'knowledge', 'task') AND p.kind IN ('exchange', 'correction', 'observation')",
+        [],
+    ).map_err(db_error)?;
+    transaction
         .execute_batch(&format!("PRAGMA user_version = {VERSION}"))
         .map_err(db_error)?;
     transaction.commit().map_err(db_error)
 }
 
-fn validate_v7_index(connection: &Connection) -> io::Result<()> {
-    validate_v7_schema(connection)?;
+fn validate_maintenance_sources(connection: &Connection) -> io::Result<()> {
+    let invalid_count: i64 = connection.query_row(
+        "SELECT count(*) FROM maintenance_sources m LEFT JOIN documents d ON d.id = m.source_id WHERE d.id IS NULL OR d.revision != m.source_revision OR d.kind NOT IN ('exchange', 'correction', 'observation')",
+        [], |row| row.get(0),
+    ).map_err(db_error)?;
+    let count: i64 = connection
+        .query_row("SELECT count(*) FROM maintenance_sources", [], |row| {
+            row.get(0)
+        })
+        .map_err(db_error)?;
+    if invalid_count != 0 || count > 884 {
+        return Err(invalid("Invalid maintenance source marker"));
+    }
+    Ok(())
+}
+
+fn validate_v8_index(connection: &Connection) -> io::Result<()> {
+    validate_v8_schema(connection)?;
+    validate_maintenance_sources(connection)?;
+    validate_index_contents(connection)
+}
+
+fn validate_index_contents(connection: &Connection) -> io::Result<()> {
     validate_documents(connection, true, true)?;
     validate_derived(connection)?;
     let mut statement = connection

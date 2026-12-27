@@ -126,6 +126,17 @@ pub(crate) struct DerivedCandidate {
     pub(crate) sources: Vec<(i64, i64)>,
 }
 
+/// One copied, eligible source for a single maintenance unit. Text is bounded
+/// before model I/O; the ID and revision remain the transaction authority.
+#[derive(Debug, Clone)]
+pub(crate) struct ConsolidationSource {
+    pub(crate) id: i64,
+    pub(crate) revision: i64,
+    pub(crate) text: String,
+    pub(crate) truncated: bool,
+    pub(crate) observation: bool,
+}
+
 fn valid_id(value: &str) -> bool {
     value.len() == 32
         && value
@@ -462,6 +473,7 @@ fn eligible_source(
     id: i64,
     revision: i64,
     authorized: Option<&StorageLease>,
+    selected_capture: Option<&ObservationLease>,
     visited: &mut HashSet<i64>,
 ) -> io::Result<bool> {
     if !visited.insert(id) || visited.len() > 768 {
@@ -497,11 +509,42 @@ fn eligible_source(
             let origin = derived
                 .origin
                 .ok_or_else(|| invalid("Observation origin missing"))?;
-            Ok(authorized.is_some_and(|lease| {
+            let original_grant = authorized.is_some_and(|lease| {
                 lease.grant_id == origin.storage_grant_id
                     && lease.epoch == origin.storage_epoch
                     && lease.scope == origin.scope
-            }))
+            });
+            if original_grant {
+                return Ok(true);
+            }
+            let Some((capture, storage)) = selected_capture.zip(authorized) else {
+                return Ok(false);
+            };
+            if capture.epoch != storage.epoch
+                || capture.scope != storage.scope
+                || capture.identity.instance != origin.app_id
+                || capture.identity.class != origin.app_class
+                || !matches!(capture.scope, ObservationScope::Window { id } if id == capture.identity.id)
+            {
+                return Ok(false);
+            }
+            let reuse: Option<(String, i64, String, i64, String)> = connection
+                .query_row(
+                    "SELECT grant_id, grant_epoch, app_id, window_id, expires_at FROM observation_reuse WHERE observation_id = ?1",
+                    [id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+                )
+                .optional()
+                .map_err(db_error)?;
+            Ok(
+                reuse.is_some_and(|(grant_id, epoch, app_id, window_id, expiry)| {
+                    grant_id == storage.grant_id
+                        && epoch == reuse_epoch_key(storage.epoch)
+                        && app_id == capture.identity.instance
+                        && window_id == i64::from(capture.identity.id)
+                        && expiry > now
+                }),
+            )
         }
         "episode" | "knowledge" | "task" => {
             let mut statement = connection.prepare("SELECT parent_id, parent_revision FROM derived_edges WHERE child_id = ?1 ORDER BY parent_id").map_err(db_error)?;
@@ -524,6 +567,7 @@ fn eligible_source(
                     parent_id,
                     parent_revision,
                     authorized,
+                    selected_capture,
                     &mut branch,
                 )? {
                     return Ok(false);
@@ -539,6 +583,7 @@ fn validate_candidate(
     connection: &Connection,
     candidate: &DerivedCandidate,
     authorized: Option<&StorageLease>,
+    selected_capture: Option<&ObservationLease>,
 ) -> io::Result<DerivedPayload> {
     let payload = DerivedPayload {
         version: 1,
@@ -572,7 +617,14 @@ fn validate_candidate(
             if *id <= 0
                 || *revision <= 0
                 || !seen.insert(*id)
-                || !eligible_source(connection, *id, *revision, authorized, &mut HashSet::new())?
+                || !eligible_source(
+                    connection,
+                    *id,
+                    *revision,
+                    authorized,
+                    selected_capture,
+                    &mut HashSet::new(),
+                )?
             {
                 return Err(input("Derived source is stale or unauthorized"));
             }
@@ -634,7 +686,7 @@ fn expected_direct_index(connection: &Connection) -> io::Result<Vec<(i64, String
         if matches!(
             payload.attribution,
             Attribution::DirectUser | Attribution::ExplicitObjective | Attribution::OwnerCorrection
-        ) && eligible_source(connection, id, revision, None, &mut HashSet::new())?
+        ) && eligible_source(connection, id, revision, None, None, &mut HashSet::new())?
         {
             expected.push((id, payload.text));
         }
@@ -680,9 +732,10 @@ fn insert_candidate(
     candidate: &DerivedCandidate,
     revision: i64,
     authorized: Option<&StorageLease>,
+    selected_capture: Option<&ObservationLease>,
     replaces_id: Option<i64>,
 ) -> io::Result<i64> {
-    let mut payload = validate_candidate(connection, candidate, authorized)?;
+    let mut payload = validate_candidate(connection, candidate, authorized, selected_capture)?;
     payload.replaces_id = replaces_id;
     let encoded = serde_json::to_string(&payload).map_err(io::Error::other)?;
     if encoded.len() > MAX_PAYLOAD_BYTES {
@@ -741,6 +794,130 @@ fn retain_derived(connection: &Connection) -> io::Result<()> {
     check_payload_budget(connection)
 }
 
+fn already_consolidated(connection: &Connection, id: i64, revision: i64) -> io::Result<bool> {
+    connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM maintenance_sources WHERE source_id = ?1 AND source_revision = ?2) OR EXISTS(SELECT 1 FROM derived_edges e JOIN documents d ON d.id = e.child_id WHERE e.parent_id = ?1 AND e.parent_revision = ?2 AND d.kind IN ('episode', 'knowledge', 'task') AND d.lifecycle = 'active')",
+            params![id, revision],
+            |row| row.get(0),
+        )
+        .map_err(db_error)
+}
+
+fn bounded_source_text(text: &str) -> String {
+    let end = text
+        .char_indices()
+        .map(|(index, _)| index)
+        .take_while(|index| *index <= 512)
+        .last()
+        .unwrap_or(0);
+    if text.len() <= 512 {
+        text.to_owned()
+    } else {
+        text[..end].to_owned()
+    }
+}
+
+impl ContextEngine {
+    /// Select one eligible old primary source in stable ID order. The model
+    /// sees only a bounded user-authored excerpt and never an assistant answer
+    /// or tool-backed exchange. An explicitly selected visual root is separate.
+    pub(crate) fn next_consolidation_source(
+        &self,
+        selected: Option<(i64, &ObservationLease, &StorageLease)>,
+        skipped: &[(i64, i64)],
+    ) -> io::Result<Option<ConsolidationSource>> {
+        self.ensure_private()?;
+        if let Some((id, capture, storage)) = selected {
+            let Some(text) = self.selected_prior_observation(id, capture, storage)? else {
+                return Ok(None);
+            };
+            let revision: i64 = self.connection.query_row(
+                "SELECT revision FROM documents WHERE id = ?1 AND kind = 'observation' AND lifecycle = 'active'",
+                [id], |row| row.get(0),
+            ).map_err(db_error)?;
+            if skipped.contains(&(id, revision))
+                || already_consolidated(&self.connection, id, revision)?
+            {
+                return Ok(None);
+            }
+            return Ok(Some(ConsolidationSource {
+                id,
+                revision,
+                text: bounded_source_text(&text),
+                truncated: text.len() > 512,
+                observation: true,
+            }));
+        }
+        let now = now_utc(&self.connection)?;
+        let mut statement = self.connection.prepare(
+            "SELECT id, revision FROM documents WHERE kind IN ('exchange', 'correction') AND scope = 'normal' AND lifecycle = 'active' AND tool_backed = 0 AND (expires_at IS NULL OR expires_at > ?1) ORDER BY id LIMIT 629"
+        ).map_err(db_error)?;
+        let rows = statement
+            .query_map([now], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+            })
+            .map_err(db_error)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(db_error)?;
+        for (id, revision) in rows {
+            if skipped.contains(&(id, revision))
+                || already_consolidated(&self.connection, id, revision)?
+            {
+                continue;
+            }
+            if let Some(evidence) = self.eligible_recall(id, revision, false)? {
+                return Ok(Some(ConsolidationSource {
+                    id,
+                    revision,
+                    text: bounded_source_text(&evidence.request),
+                    truncated: evidence.request.len() > 512,
+                    observation: false,
+                }));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Commit a single source revision once. Rechecking the engine epoch and
+    /// edge in this transaction makes retries idempotent across worker restarts.
+    pub(crate) fn commit_consolidation(
+        &mut self,
+        snapshot_epoch: u64,
+        candidate: &DerivedCandidate,
+        storage: Option<&StorageLease>,
+        capture: Option<&ObservationLease>,
+    ) -> io::Result<Option<i64>> {
+        self.ensure_private()?;
+        if self.authority_epoch != snapshot_epoch
+            || candidate.kind == DerivedKind::Observation
+            || candidate.sources.len() != 1
+        {
+            return Err(input("Maintenance source changed or candidate is invalid"));
+        }
+        let (source_id, revision) = candidate.sources[0];
+        let next_epoch = self
+            .authority_epoch
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("Context epoch exhausted"))?;
+        let transaction = self.connection.transaction().map_err(db_error)?;
+        if already_consolidated(&transaction, source_id, revision)? {
+            return Ok(None);
+        }
+        let id = insert_candidate(&transaction, candidate, 1, storage, capture, None)?;
+        transaction
+            .execute(
+                "INSERT INTO maintenance_sources(source_id, source_revision) VALUES (?1, ?2)",
+                params![source_id, revision],
+            )
+            .map_err(db_error)?;
+        retain_derived(&transaction)?;
+        transaction.commit().map_err(db_error)?;
+        self.authority_epoch = next_epoch;
+        Ok(Some(id))
+    }
+}
+
 impl ContextEngine {
     /// An owner correction creates a new revision and keeps the superseded
     /// claim attributable. It never edits an observation capture origin.
@@ -776,6 +953,7 @@ impl ContextEngine {
                 id,
                 revision,
                 authorized,
+                None,
                 &mut HashSet::new(),
             )?
         {
@@ -948,6 +1126,9 @@ impl ContextEngine {
             .execute("DELETE FROM observation_reuse", [])
             .map_err(db_error)?;
         transaction
+            .execute("DELETE FROM maintenance_sources", [])
+            .map_err(db_error)?;
+        transaction
             .execute("DELETE FROM derived_edges", [])
             .map_err(db_error)?;
         transaction
@@ -1008,7 +1189,7 @@ impl ContextEngine {
             .checked_add(1)
             .ok_or_else(|| io::Error::other("Context epoch exhausted"))?;
         let transaction = self.connection.transaction().map_err(db_error)?;
-        let id = insert_candidate(&transaction, candidate, 1, authorized, None)?;
+        let id = insert_candidate(&transaction, candidate, 1, authorized, None, None)?;
         retain_derived(&transaction)?;
         transaction.commit().map_err(db_error)?;
         self.authority_epoch = next_epoch;
@@ -1072,8 +1253,14 @@ impl ContextEngine {
         for child in children {
             delete_subtree(&transaction, child)?;
         }
-        let new_id =
-            insert_candidate(&transaction, candidate, next_revision, authorized, Some(id))?;
+        let new_id = insert_candidate(
+            &transaction,
+            candidate,
+            next_revision,
+            authorized,
+            None,
+            Some(id),
+        )?;
         retain_derived(&transaction)?;
         rebuild_derived_index(&transaction)?;
         transaction.commit().map_err(db_error)?;
@@ -1275,6 +1462,85 @@ mod tests {
         );
     }
 
+    #[test]
+    fn consolidation_requires_selected_reuse_and_current_observation_grants() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let path = dir.path().join("memory.db");
+        let mut engine = ContextEngine::open_at(&path).unwrap();
+        let root = engine
+            .insert_derived(
+                &DerivedCandidate {
+                    kind: DerivedKind::Observation,
+                    text: "Possibly a status badge".into(),
+                    attribution: Attribution::UncertainVisual,
+                    origin: Some(origin(&engine)),
+                    sources: Vec::new(),
+                },
+                Some(&storage_lease()),
+            )
+            .unwrap();
+        drop(engine);
+        let mut engine = ContextEngine::open_at(&path).unwrap();
+        let (capture, storage) = renewed_grants(77, "fixture.app");
+        assert!(
+            engine
+                .next_consolidation_source(Some((root, &capture, &storage)), &[])
+                .unwrap()
+                .is_none()
+        );
+        engine
+            .select_prior_observation(root, 1, &capture, &storage)
+            .unwrap();
+        let source = engine
+            .next_consolidation_source(Some((root, &capture, &storage)), &[])
+            .unwrap()
+            .unwrap();
+        assert_eq!(source.text, "Possibly a status badge");
+        let mut revoked = storage.clone();
+        revoked.grant_id = "e".repeat(32);
+        assert!(
+            engine
+                .next_consolidation_source(Some((root, &capture, &revoked)), &[])
+                .unwrap()
+                .is_none()
+        );
+        let candidate = candidate(
+            DerivedKind::Episode,
+            Attribution::Synthesis,
+            "Possibly a status badge",
+            vec![(root, 1)],
+        );
+        assert!(
+            engine
+                .commit_consolidation(
+                    engine.authority_epoch(),
+                    &candidate,
+                    Some(&revoked),
+                    Some(&capture)
+                )
+                .is_err()
+        );
+        let id = engine
+            .commit_consolidation(
+                engine.authority_epoch(),
+                &candidate,
+                Some(&storage),
+                Some(&capture),
+            )
+            .unwrap()
+            .unwrap();
+        assert!(engine.inspect_document(id).is_ok());
+        drop(engine);
+        let reopened = ContextEngine::open_at(&path).unwrap();
+        assert!(
+            reopened
+                .next_consolidation_source(Some((root, &capture, &storage)), &[])
+                .unwrap()
+                .is_none()
+        );
+    }
+
     fn candidate(
         kind: DerivedKind,
         attribution: Attribution,
@@ -1434,7 +1700,15 @@ mod tests {
             0
         );
         assert!(
-            !eligible_source(&engine.connection, direct, 1, None, &mut HashSet::new()).unwrap()
+            !eligible_source(
+                &engine.connection,
+                direct,
+                1,
+                None,
+                None,
+                &mut HashSet::new()
+            )
+            .unwrap()
         );
         engine.forget(source).unwrap();
         assert_eq!(
@@ -1550,6 +1824,13 @@ mod tests {
         engine
             .correct_derived(claim, 1, "Corrected fact", None)
             .unwrap();
+        engine
+            .connection
+            .execute(
+                "INSERT INTO maintenance_sources(source_id, source_revision) VALUES (?1, 1)",
+                [source],
+            )
+            .unwrap();
         engine.clear_working_context().unwrap();
         assert!(
             engine
@@ -1566,6 +1847,7 @@ mod tests {
             "derived_fts",
             "derived_edges",
             "observation_reuse",
+            "maintenance_sources",
         ] {
             let count: i64 = engine
                 .connection
@@ -1765,6 +2047,74 @@ mod tests {
                     .get::<_, i64>(0))
                 .unwrap(),
             1
+        );
+    }
+
+    #[test]
+    fn v7_upgrade_repairs_stale_index_and_preserves_consumed_source() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let path = dir.path().join("memory.db");
+        let mut engine = ContextEngine::open_at(&path).unwrap();
+        let source = engine
+            .commit_exchange("ancient garden", "reply", false)
+            .unwrap();
+        let claim = engine
+            .insert_derived(
+                &candidate(
+                    DerivedKind::Knowledge,
+                    Attribution::DirectUser,
+                    "Garden note",
+                    vec![(source, 1)],
+                ),
+                None,
+            )
+            .unwrap();
+        engine
+            .connection
+            .execute("DELETE FROM derived_fts WHERE rowid = ?1", [claim])
+            .unwrap();
+        engine
+            .connection
+            .execute_batch("DROP TABLE maintenance_sources; PRAGMA user_version = 7")
+            .unwrap();
+        drop(engine);
+        let mut migrated = ContextEngine::open_at(&path).unwrap();
+        assert_eq!(database_version(&migrated.connection).unwrap(), VERSION);
+        assert_eq!(
+            migrated
+                .connection
+                .query_row(
+                    "SELECT count(*) FROM derived_fts WHERE rowid = ?1",
+                    [claim],
+                    |row| row.get::<_, i64>(0)
+                )
+                .unwrap(),
+            1
+        );
+        assert!(
+            migrated
+                .next_consolidation_source(None, &[])
+                .unwrap()
+                .is_none()
+        );
+        migrated.forget(claim).unwrap();
+        drop(migrated);
+        let mut reopened = ContextEngine::open_at(&path).unwrap();
+        assert!(
+            reopened
+                .next_consolidation_source(None, &[])
+                .unwrap()
+                .is_none()
+        );
+        reopened.delete_all().unwrap();
+        drop(reopened);
+        let cleared = ContextEngine::open_at(&path).unwrap();
+        assert!(
+            cleared
+                .next_consolidation_source(None, &[])
+                .unwrap()
+                .is_none()
         );
     }
 
