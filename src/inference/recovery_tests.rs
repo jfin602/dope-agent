@@ -271,6 +271,7 @@ mod recovery_tests {
                 &mut BufReader::new(bytes.as_bytes()),
                 false,
                 None,
+                &mut false,
                 &mut |_| panic!("Final only"),
             )
             .err()

@@ -1,14 +1,14 @@
-#[allow(dead_code)] // P5 connects the verified image path to foreground Ask turns.
+pub(crate) mod coordinator;
 mod image;
 mod provider;
 mod recovery;
 mod request;
 mod stream;
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::{
-    Arc, Mutex,
+    Arc, LazyLock, Mutex,
     atomic::{AtomicBool, Ordering},
 };
 use std::{error::Error, io};
@@ -19,6 +19,7 @@ use crate::context::engine::{ContextEngine, MemoryDocument};
 use crate::observation::{ObservationLease, ObservationPolicy};
 use crate::protocol::{ObservationPhase, ObservationScope, Response, TurnState};
 use crate::tools::read::ReadGrant;
+use coordinator::{ReasoningLease, WorkKind};
 
 type AgentResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
 
@@ -118,9 +119,6 @@ pub(crate) fn memory_correct(
     expected_revision: i64,
     claim: &str,
 ) -> io::Result<Response> {
-    let _turn_guard = TURN_LOCK
-        .lock()
-        .map_err(|_| io::Error::other("Agent turn lock poisoned"))?;
     let id = config
         .engine
         .lock()
@@ -134,9 +132,6 @@ pub(crate) fn memory_correct(
 }
 
 pub(crate) fn memory_delete(config: &AgentConfig, id: i64) -> io::Result<Response> {
-    let _turn_guard = TURN_LOCK
-        .lock()
-        .map_err(|_| io::Error::other("Agent turn lock poisoned"))?;
     config
         .engine
         .lock()
@@ -289,11 +284,9 @@ pub(crate) fn grounded_ask_stream(
     expected_epoch: u64,
     on_stage: &mut dyn FnMut(ObservationPhase) -> io::Result<()>,
 ) -> AgentResult<String> {
-    let _turn_guard = TURN_LOCK
-        .lock()
-        .map_err(|_| io::Error::other("Agent turn lock poisoned"))?;
     let turn = TurnLease::start(turn_id)?;
     let cancelled = Some(turn.cancelled.as_ref());
+    let mut reasoning = config.reasoning.enter(WorkKind::Interactive, cancelled)?;
     ensure_active(cancelled)?;
     let Some(scope) = scope else {
         return Ok("Screen was not examined: no approved window is selected.".into());
@@ -311,7 +304,7 @@ pub(crate) fn grounded_ask_stream(
     }
     // A local endpoint/model list alone does not establish vision support.
     // Synthetic probes happen before any real pixels are requested.
-    let capability = match image::verify_provider(config) {
+    let capability = match image::verify_provider(config, Some(&mut reasoning)) {
         Ok(capability) => capability,
         Err(_) => return Ok("Screen was not examined: the configured local model has not demonstrated image support.".into()),
     };
@@ -405,6 +398,8 @@ pub(crate) fn grounded_ask_stream(
         Ok(())
     };
     let mut provisional = String::new();
+    let mut transport = provider::TransportState::NotSent;
+    reasoning.provider_started();
     let response = image::complete_verified(
         config,
         &capability,
@@ -412,6 +407,7 @@ pub(crate) fn grounded_ask_stream(
         true,
         cancelled,
         Some(&mut before_send),
+        &mut transport,
         &mut |delta| {
             if provisional.len() + delta.len() > 32_768 {
                 return Err(io::Error::new(
@@ -424,6 +420,9 @@ pub(crate) fn grounded_ask_stream(
         },
     );
     drop(before_send);
+    if transport != provider::TransportState::InFlight {
+        reasoning.provider_settled();
+    }
     // Check the epoch after the provider settles, before releasing any answer.
     // A late answer is discarded even though an already sent image cannot be undone.
     send_guard.settle()?;
@@ -442,11 +441,9 @@ fn ask_selected_inner(
     on_answer: &mut dyn FnMut(&str) -> io::Result<()>,
 ) -> AgentResult<String> {
     let AskMode { turn_id, private } = mode;
-    let _turn_guard = TURN_LOCK
-        .lock()
-        .map_err(|_| io::Error::other("Agent turn lock poisoned"))?;
     let lease = turn_id.map(TurnLease::start).transpose()?;
     let cancelled = lease.as_ref().map(|lease| lease.cancelled.as_ref());
+    let mut reasoning = config.reasoning.enter(WorkKind::Interactive, cancelled)?;
     ensure_active(cancelled)?;
     // This instance is scoped to one request and cannot see or mutate normal records.
     let mut private_engine = private.then(ContextEngine::transient).transpose()?;
@@ -485,9 +482,9 @@ fn ask_selected_inner(
     let (inspect_enabled, open_enabled) = tool_relevance(prompt);
     let tool_turn = !local_capabilities
         && (grant.is_some() || write_path.is_some() || inspect_enabled || open_enabled);
-    let messages = {
-        let projection = match private_engine.as_ref() {
-            Some(engine) => engine.project_activity(prompt, !tool_turn)?,
+    let (messages, snapshot_epoch) = {
+        let (projection, epoch) = match private_engine.as_ref() {
+            Some(engine) => (engine.project_activity(prompt, !tool_turn)?, None),
             None => {
                 // Project eligible source IDs while holding one short engine
                 // lock. No provider or approval work runs under this lock.
@@ -495,7 +492,10 @@ fn ask_selected_inner(
                     .engine
                     .lock()
                     .map_err(|_| io::Error::other("Context engine lock poisoned"))?;
-                engine.project_activity(prompt, !tool_turn)?
+                (
+                    engine.project_activity(prompt, !tool_turn)?,
+                    Some(engine.authority_epoch()),
+                )
             }
         };
         if projection.relation == crate::context::engine::ActivityRelation::Ambiguous
@@ -524,7 +524,7 @@ fn ask_selected_inner(
         if write_path.is_some() {
             possible_tools.push("write");
         }
-        history.build_snapshot(
+        let messages = history.build_snapshot(
             &selected_prompt,
             &projection.evidence,
             !tool_turn,
@@ -539,7 +539,8 @@ fn ask_selected_inner(
                 );
                 request_fits(config, &body, turn_id.is_some())
             },
-        )?
+        )?;
+        (messages, epoch)
     };
     let (answer, persistable) = if local_capabilities {
         (
@@ -557,6 +558,7 @@ fn ask_selected_inner(
                 other_tools: true,
                 on_answer: turn_id.map(|_| on_answer as &mut AnswerSink<'_>),
                 cancelled,
+                reasoning: Some(&mut reasoning),
             },
             confirm,
         )?
@@ -589,10 +591,18 @@ fn ask_selected_inner(
         if let Some(engine) = private_engine.as_mut() {
             engine.commit_exchange(prompt, &answer, tool_turn)?;
         } else {
-            config
+            let mut engine = config
                 .engine
                 .lock()
-                .map_err(|_| io::Error::other("Context engine lock poisoned"))?
+                .map_err(|_| io::Error::other("Context engine lock poisoned"))?;
+            if snapshot_epoch.is_some_and(|epoch| engine.authority_epoch() != epoch) {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "Context changed during this answer; no exchange was saved",
+                )
+                .into());
+            }
+            engine
                 .commit_exchange(prompt, &answer, tool_turn)
                 .map_err(|error| io::Error::other(format!("Context commit failed: {error}")))?;
         }
@@ -678,10 +688,11 @@ enum CheckedCall {
 
 type AnswerSink<'a> = dyn FnMut(&str) -> io::Result<()> + 'a;
 
-struct AgentRun<'a> {
+struct AgentRun<'a, 'b> {
     other_tools: bool,
     on_answer: Option<&'a mut AnswerSink<'a>>,
     cancelled: Option<&'a AtomicBool>,
+    reasoning: Option<&'a mut ReasoningLease<'b>>,
 }
 
 /// Compare serialized request bytes with the configured output reserve and
@@ -709,7 +720,8 @@ fn run_agent_with_status(
     config: &AgentConfig,
     request: AgentRequest<'_>,
     grant: &mut Option<ReadGrant>,
-    mut options: AgentRun<'_>,
+    write_path: Option<&Path>,
+    mut options: AgentRun<'_, '_>,
     confirm: &mut dyn FnMut(&str) -> io::Result<bool>,
 ) -> AgentResult<(String, bool)> {
     let AgentRequest {
@@ -774,6 +786,10 @@ fn run_agent_with_status(
             let reply = loop {
                 ensure_active(options.cancelled)?;
                 let timeout = recovery::remaining(deadline)?;
+                if let Some(reasoning) = options.reasoning.as_deref_mut() {
+                    reasoning.provider_started();
+                }
+                let mut transport = provider::TransportState::NotSent;
                 let attempt = if let Some(on_answer) = options.on_answer.as_deref_mut() {
                     provider::complete_stream(
                         &config.endpoint,
@@ -784,6 +800,7 @@ fn run_agent_with_status(
                             timeout,
                             cancelled: options.cancelled,
                             before_send: None,
+                            transport: &mut transport,
                         },
                         &mut |delta| {
                             if !final_only {
@@ -794,8 +811,13 @@ fn run_agent_with_status(
                         },
                     )
                 } else {
-                    provider::complete(&config.endpoint, &body, rounds, timeout)
+                    provider::complete(&config.endpoint, &body, rounds, timeout, &mut transport)
                 };
+                if transport != provider::TransportState::InFlight
+                    && let Some(reasoning) = options.reasoning.as_deref_mut()
+                {
+                    reasoning.provider_settled();
+                }
                 ensure_active(options.cancelled)?;
                 match attempt {
                     Ok(reply) => break reply,
@@ -1032,6 +1054,7 @@ fn run_agent(
             other_tools,
             on_answer: None,
             cancelled: None,
+            reasoning: None,
         },
         confirm,
     )
@@ -1056,23 +1079,13 @@ fn run_read_agent(
     )
 }
 
-static TURN_LOCK: Mutex<()> = Mutex::new(());
-
-struct TrackedTurn {
-    id: u64,
-    cancelled: Arc<AtomicBool>,
-}
-
 #[derive(Default)]
 struct TurnTracker {
-    active: Option<TrackedTurn>,
+    active: HashMap<u64, Arc<AtomicBool>>,
     settled: VecDeque<u64>,
 }
 
-static TURNS: Mutex<TurnTracker> = Mutex::new(TurnTracker {
-    active: None,
-    settled: VecDeque::new(),
-});
+static TURNS: LazyLock<Mutex<TurnTracker>> = LazyLock::new(|| Mutex::new(TurnTracker::default()));
 
 struct TurnLease {
     id: u64,
@@ -1084,14 +1097,11 @@ impl TurnLease {
         let mut turns = TURNS
             .lock()
             .map_err(|_| io::Error::other("Turn state poisoned"))?;
-        if id == 0 || turns.active.is_some() {
+        if id == 0 || turns.active.contains_key(&id) {
             return Err(io::Error::other("Invalid or occupied turn ID"));
         }
         let cancelled = Arc::new(AtomicBool::new(false));
-        turns.active = Some(TrackedTurn {
-            id,
-            cancelled: cancelled.clone(),
-        });
+        turns.active.insert(id, cancelled.clone());
         Ok(Self { id, cancelled })
     }
 }
@@ -1099,12 +1109,8 @@ impl TurnLease {
 impl Drop for TurnLease {
     fn drop(&mut self) {
         if let Ok(mut turns) = TURNS.lock()
-            && turns
-                .active
-                .as_ref()
-                .is_some_and(|active| active.id == self.id)
+            && turns.active.remove(&self.id).is_some()
         {
-            turns.active = None;
             turns.settled.push_back(self.id);
             if turns.settled.len() > 16 {
                 turns.settled.pop_front();
@@ -1117,8 +1123,8 @@ pub(crate) fn cancel_turn(id: u64) -> TurnState {
     let Ok(turns) = TURNS.lock() else {
         return TurnState::Unknown;
     };
-    if let Some(active) = turns.active.as_ref().filter(|active| active.id == id) {
-        active.cancelled.store(true, Ordering::Release);
+    if let Some(cancelled) = turns.active.get(&id) {
+        cancelled.store(true, Ordering::Release);
         TurnState::CancelRequested
     } else if turns.settled.contains(&id) {
         TurnState::Settled
@@ -1131,8 +1137,8 @@ pub(crate) fn turn_status(id: u64) -> TurnState {
     let Ok(turns) = TURNS.lock() else {
         return TurnState::Unknown;
     };
-    if let Some(active) = turns.active.as_ref().filter(|active| active.id == id) {
-        if active.cancelled.load(Ordering::Acquire) {
+    if let Some(cancelled) = turns.active.get(&id) {
+        if cancelled.load(Ordering::Acquire) {
             TurnState::CancelRequested
         } else {
             TurnState::Active
@@ -1180,7 +1186,6 @@ mod tests {
 
     #[test]
     fn exact_turn_cancel_only_settles_after_owner_drops() {
-        let _guard = TURN_LOCK.lock().unwrap();
         let lease = TurnLease::start(90_001).unwrap();
         assert_eq!(turn_status(90_001), TurnState::Active);
         assert_eq!(cancel_turn(90_002), TurnState::Unknown);
@@ -1256,6 +1261,7 @@ mod tests {
             engine: std::sync::Arc::new(Mutex::new(
                 crate::context::engine::ContextEngine::transient().unwrap(),
             )),
+            reasoning: Arc::new(coordinator::ReasoningCoordinator::new()),
             context_started: true,
             screen_source: std::sync::Arc::new(crate::screen_capture::FixtureSource),
             observation: std::sync::Arc::new(Mutex::new(
@@ -1744,6 +1750,7 @@ mod tests {
             .unwrap()
             .commit_exchange("kept", "normal fact", false)
             .unwrap();
+        let (settled_tx, settled_rx) = std::sync::mpsc::channel();
         let server = thread::spawn(move || {
             let (mut wire, _) = listener.accept().unwrap();
             let request = mock_request(&mut wire);
@@ -1752,6 +1759,7 @@ mod tests {
             let event = serde_json::json!({"choices":[{"index":0,"delta":{"content":"private answer"},"finish_reason":"stop"}]});
             let body = format!("data: {event}\n\ndata: [DONE]\n\n");
             write!(wire, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            settled_tx.send(()).unwrap();
             for round in 0..2 {
                 let (mut wire, _) = listener.accept().unwrap();
                 let request = mock_request(&mut wire);
@@ -1779,6 +1787,12 @@ mod tests {
         .unwrap_err();
         assert!(cancelled.to_string().contains("cancelled"));
         assert_eq!(turn_status(96_001), TurnState::Settled);
+        assert_eq!(
+            config.reasoning.status().unwrap().lane,
+            coordinator::LaneState::Settling
+        );
+        settled_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        config.reasoning.confirm_settled().unwrap();
         let denied =
             ask_private(&config, "Open the website", None, None, &mut |_| Ok(false)).unwrap();
         assert!(denied.contains("User denied"));
@@ -2078,6 +2092,172 @@ mod tests {
     }
 
     #[test]
+    fn owner_forget_during_model_io_rejects_stale_exchange_commit() {
+        use std::sync::mpsc;
+
+        let dir = private_tempdir();
+        let path = dir.path().join("memory.db");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let config = Arc::new(enabled_config(&listener, &path));
+        config
+            .engine
+            .lock()
+            .unwrap()
+            .commit_exchange("garden", "old fact", false)
+            .unwrap();
+        let (seen_tx, seen_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let server = thread::spawn(move || {
+            let (mut wire, _) = listener.accept().unwrap();
+            let body = mock_request(&mut wire);
+            assert!(body.to_string().contains("old fact"));
+            seen_tx.send(()).unwrap();
+            release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            mock_response(&mut wire, "200 OK", &text_reply("stale answer").to_string());
+        });
+        let worker_config = Arc::clone(&config);
+        let ask_worker = thread::spawn(move || ask(&worker_config, "remember garden"));
+        seen_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(
+            config.engine.try_lock().is_ok(),
+            "model I/O must not hold the database mutex"
+        );
+        memory_delete(&config, 1).unwrap();
+        release_tx.send(()).unwrap();
+        let error = ask_worker.join().unwrap().unwrap_err();
+        assert!(error.to_string().contains("Context changed"));
+        server.join().unwrap();
+        assert!(stored_rows(&path).is_empty());
+        assert_eq!(
+            config.reasoning.status().unwrap().lane,
+            coordinator::LaneState::Idle
+        );
+    }
+
+    #[test]
+    fn competing_asks_commit_in_provider_order_without_holding_context_lock() {
+        use std::sync::mpsc;
+
+        let dir = private_tempdir();
+        let path = dir.path().join("memory.db");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let config = Arc::new(enabled_config(&listener, &path));
+        let (first_seen_tx, first_seen_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let server = thread::spawn(move || {
+            let (mut first, _) = listener.accept().unwrap();
+            let body = mock_request(&mut first);
+            assert!(body.to_string().contains("first prompt"));
+            first_seen_tx.send(()).unwrap();
+            release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            mock_response(
+                &mut first,
+                "200 OK",
+                &text_reply("first answer").to_string(),
+            );
+            let (mut second, _) = listener.accept().unwrap();
+            let body = mock_request(&mut second);
+            assert!(body.to_string().contains("second prompt"));
+            mock_response(
+                &mut second,
+                "200 OK",
+                &text_reply("second answer").to_string(),
+            );
+        });
+        let first_config = config.clone();
+        let first = thread::spawn(move || ask(&first_config, "first prompt"));
+        first_seen_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let second_config = config.clone();
+        let second = thread::spawn(move || ask(&second_config, "second prompt"));
+        for _ in 0..100 {
+            if config.reasoning.status().unwrap().interactive_waiting == 1 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(config.reasoning.status().unwrap().interactive_waiting, 1);
+        assert!(config.engine.try_lock().is_ok());
+        assert!(stored_rows(&path).is_empty());
+        release_tx.send(()).unwrap();
+        assert_eq!(first.join().unwrap().unwrap(), "first answer");
+        assert_eq!(second.join().unwrap().unwrap(), "second answer");
+        server.join().unwrap();
+        let rows = stored_rows(&path);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].0, "first prompt");
+        assert_eq!(rows[1].0, "second prompt");
+    }
+
+    #[test]
+    fn complete_invalid_response_releases_lane_but_cut_off_transport_does_not() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let config = test_config(&listener);
+        let server = thread::spawn(move || {
+            let (mut first, _) = listener.accept().unwrap();
+            let _ = mock_request(&mut first);
+            mock_response(&mut first, "200 OK", "{invalid json");
+            let (mut second, _) = listener.accept().unwrap();
+            let _ = mock_request(&mut second);
+            // Closing this accepted request without a response leaves backend
+            // settlement unobservable to the client.
+        });
+        assert!(ask(&config, "first").is_err());
+        assert_eq!(
+            config.reasoning.status().unwrap().lane,
+            coordinator::LaneState::Idle
+        );
+        assert!(ask(&config, "second").is_err());
+        server.join().unwrap();
+        assert_eq!(
+            config.reasoning.status().unwrap().lane,
+            coordinator::LaneState::Settling
+        );
+        let error = ask(&config, "third").unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<io::Error>().unwrap().kind(),
+            io::ErrorKind::WouldBlock
+        );
+    }
+
+    #[test]
+    fn streamed_done_with_invalid_answer_settles_but_missing_done_does_not() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let config = test_config(&listener);
+        let server = thread::spawn(move || {
+            for (finish, done) in [("invalid", true), ("stop", false)] {
+                let (mut wire, _) = listener.accept().unwrap();
+                let _ = mock_request(&mut wire);
+                let event = serde_json::json!({"choices":[{"index":0,"delta":{"content":"fixture"},"finish_reason":finish}]});
+                let body = if done {
+                    format!("data: {event}\n\ndata: [DONE]\n\n")
+                } else {
+                    format!("data: {event}\n\n")
+                };
+                write!(wire, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            }
+        });
+        for (id, expected_lane) in [
+            (96_201, coordinator::LaneState::Idle),
+            (96_202, coordinator::LaneState::Settling),
+        ] {
+            assert!(
+                ask_selected_stream(
+                    &config,
+                    id,
+                    "fixture request",
+                    None,
+                    None,
+                    &mut |_| Ok(false),
+                    &mut |_| Ok(())
+                )
+                .is_err()
+            );
+            assert_eq!(config.reasoning.status().unwrap().lane, expected_lane);
+        }
+        server.join().unwrap();
+    }
+
+    #[test]
     fn gemma_text_tool_call_completes_read_round_trip() {
         let filename = format!("dope-agent-gemma-{}.txt", std::process::id());
         let path = std::env::temp_dir().join(&filename);
@@ -2268,6 +2448,7 @@ mod tests {
             engine: std::sync::Arc::new(Mutex::new(
                 crate::context::engine::ContextEngine::transient().unwrap(),
             )),
+            reasoning: Arc::new(coordinator::ReasoningCoordinator::new()),
             context_started: true,
             screen_source: std::sync::Arc::new(crate::screen_capture::FixtureSource),
             observation: std::sync::Arc::new(Mutex::new(
@@ -2460,6 +2641,7 @@ mod tests {
             engine: std::sync::Arc::new(Mutex::new(
                 crate::context::engine::ContextEngine::transient().unwrap(),
             )),
+            reasoning: Arc::new(coordinator::ReasoningCoordinator::new()),
             context_started: true,
             screen_source: std::sync::Arc::new(crate::screen_capture::FixtureSource),
             observation: std::sync::Arc::new(Mutex::new(
@@ -2752,6 +2934,7 @@ mod tests {
         let path = dir.path().join("memory.db");
         let mut config = enabled_config(&listener, &path);
         config.stream_reasoning_effort = Some("none".into());
+        let (settled_tx, settled_rx) = std::sync::mpsc::channel();
         let server = thread::spawn(move || {
             for text in ["Discard this.", "Keep this."] {
                 let (mut wire, _) = listener.accept().unwrap();
@@ -2762,6 +2945,9 @@ mod tests {
                     serde_json::json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]});
                 let body = format!("data: {content}\n\ndata: {finish}\n\ndata: [DONE]\n\n");
                 write!(wire, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+                if text == "Discard this." {
+                    settled_tx.send(()).unwrap();
+                }
             }
         });
         let error = ask_selected_stream(
@@ -2780,6 +2966,12 @@ mod tests {
         assert!(error.to_string().contains("cancelled"));
         assert_eq!(turn_status(90_010), TurnState::Settled);
         assert!(stored_rows(&path).is_empty());
+        assert_eq!(
+            config.reasoning.status().unwrap().lane,
+            coordinator::LaneState::Settling
+        );
+        settled_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        config.reasoning.confirm_settled().unwrap();
         let answer = ask_selected_stream(
             &config,
             90_011,
@@ -3032,7 +3224,7 @@ mod tests {
         assert_eq!(
             ask_selected_stream(
                 &config,
-                96_001,
+                96_101,
                 "nebula 🌍 こんにちは",
                 None,
                 None,

@@ -61,6 +61,19 @@ pub fn ipc_action(request: Request) -> ExitCode {
             ExitCode::SUCCESS
         }
 
+        Ok(Response::ReasoningStatus {
+            lane,
+            interactive_waiting,
+            observation_waiting,
+            consolidation_waiting,
+            longest_wait_ms,
+        }) => {
+            println!(
+                "Reasoning: {lane}; waiting: {interactive_waiting} interactive, {observation_waiting} observation, {consolidation_waiting} consolidation; longest wait: {longest_wait_ms} ms"
+            );
+            ExitCode::SUCCESS
+        }
+
         Ok(Response::MemoryPage {
             entries,
             next_before_id,
@@ -200,6 +213,7 @@ pub fn help() {
             "voice status            Show configured local speech capability\n",
             "voice probe <wav>       Probe STT/TTS without microphone or playback\n",
             "observe status         Show live screen permission\n",
+            "reasoning status       Show model lane and queue counts\n",
             "observe grant-window <id> <seconds> [excluded-app ...]  Confirm a selected X11 window\n",
             "observe pause|resume|revoke  Change live screen permission\n",
             "ping     Check the agent connection\n",

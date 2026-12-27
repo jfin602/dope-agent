@@ -103,18 +103,33 @@ pub(super) enum ProviderReply {
     ToolCalls(Vec<ToolCall>),
 }
 
+/// Transport completion is separate from whether the model's answer is valid.
+/// A complete error response is settled; a cut-off request remains uncertain.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum TransportState {
+    #[default]
+    NotSent,
+    InFlight,
+    Settled,
+}
+
 pub(super) fn complete(
     endpoint: &str,
     body: &Value,
     round: usize,
     timeout: Duration,
+    transport: &mut TransportState,
 ) -> Result<ProviderReply, Box<dyn std::error::Error + Send + Sync>> {
     let client = reqwest::blocking::Client::builder()
         .timeout(timeout.min(Duration::from_secs(120)))
         .redirect(reqwest::redirect::Policy::none())
         .build()?;
 
+    *transport = TransportState::InFlight;
     let response = client.post(endpoint).json(body).send().map_err(|error| {
+        if error.is_connect() {
+            *transport = TransportState::NotSent;
+        }
         let message = if error.is_connect() {
             "Cannot connect to the local model server"
         } else if error.is_timeout() {
@@ -124,8 +139,18 @@ pub(super) fn complete(
         };
         io::Error::other(format!("{message}: {error}"))
     })?;
-    if !response.status().is_success() {
-        let status = response.status();
+    let status = response.status();
+    let mut bytes = Vec::new();
+    response.take(65_537).read_to_end(&mut bytes)?;
+    if bytes.len() > 65_536 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Local model response exceeds 64 KiB",
+        )
+        .into());
+    }
+    *transport = TransportState::Settled;
+    if !status.is_success() {
         let detail =
             if status == reqwest::StatusCode::BAD_REQUEST && body["tool_choice"] == "required" {
                 "; required tool_choice may be unsupported by this LM Studio engine"
@@ -135,15 +160,6 @@ pub(super) fn complete(
         return Err(
             io::Error::other(format!("Local model server returned HTTP {status}{detail}")).into(),
         );
-    }
-    let mut bytes = Vec::new();
-    response.take(65_537).read_to_end(&mut bytes)?;
-    if bytes.len() > 65_536 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "Local model response exceeds 64 KiB",
-        )
-        .into());
     }
     let response: Completion = serde_json::from_slice(&bytes).map_err(|error| {
         io::Error::new(
@@ -221,6 +237,7 @@ pub(super) struct StreamControls<'a, 'b> {
     pub timeout: Duration,
     pub cancelled: Option<&'a std::sync::atomic::AtomicBool>,
     pub before_send: Option<&'b mut dyn FnMut() -> io::Result<()>>,
+    pub transport: &'b mut TransportState,
 }
 
 pub(super) fn complete_stream(
@@ -242,13 +259,22 @@ pub(super) fn complete_stream(
     if let Some(before_send) = controls.before_send.as_mut() {
         before_send()?;
     }
-    let response = client.execute(request)?;
-    if !response.status().is_success() {
-        return Err(io::Error::other(format!(
-            "Local model streaming returned HTTP {}",
-            response.status()
-        ))
-        .into());
+    *controls.transport = TransportState::InFlight;
+    let response = client.execute(request).inspect_err(|error| {
+        if error.is_connect() {
+            *controls.transport = TransportState::NotSent;
+        }
+    })?;
+    let status = response.status();
+    if !status.is_success() {
+        let mut bytes = Vec::new();
+        response.take(65_537).read_to_end(&mut bytes)?;
+        if bytes.len() <= 65_536 {
+            *controls.transport = TransportState::Settled;
+        }
+        return Err(
+            io::Error::other(format!("Local model streaming returned HTTP {}", status)).into(),
+        );
     }
     if response
         .headers()
@@ -258,12 +284,18 @@ pub(super) fn complete_stream(
     {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "Expected model SSE stream").into());
     }
+    let mut done = false;
     let parsed = super::stream::decode(
         &mut BufReader::new(response),
         body["tools"].as_array().is_none_or(Vec::is_empty) && reasoning_effort == Some("none"),
         controls.cancelled,
+        &mut done,
         on_answer,
-    )?;
+    );
+    if done {
+        *controls.transport = TransportState::Settled;
+    }
+    let parsed = parsed?;
     classify(
         Message {
             content: parsed.content,
@@ -481,7 +513,14 @@ mod tests {
             "stream": false
         });
 
-        let result = complete(&endpoint, &request_body, 0, Duration::from_secs(120)).unwrap();
+        let result = complete(
+            &endpoint,
+            &request_body,
+            0,
+            Duration::from_secs(120),
+            &mut TransportState::NotSent,
+        )
+        .unwrap();
 
         // Verify the assistant response was extracted
         match result {

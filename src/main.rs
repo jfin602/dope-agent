@@ -72,6 +72,14 @@ fn main() -> ExitCode {
 
         Some("uptime") => commands::ipc_action(Request::Uptime),
 
+        Some("reasoning") => match env::args().skip(2).collect::<Vec<_>>().as_slice() {
+            [action] if action == "status" => commands::ipc_action(Request::ReasoningStatus),
+            _ => {
+                eprintln!("Usage: dope-agent reasoning status");
+                ExitCode::FAILURE
+            }
+        },
+
         Some("observe") => {
             let args: Vec<String> = env::args().skip(2).collect();
             match args.as_slice() {

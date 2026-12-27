@@ -239,6 +239,11 @@ fn same_executable_peer(pid: u32) -> io::Result<()> {
 
 impl Drop for IpcServer {
     fn drop(&mut self) {
+        // Wake queued model requests before joining workers; an active bounded
+        // provider call still owns its lane until it returns.
+        if let Err(error) = self.config.reasoning.shutdown() {
+            warn!(%error, "Could not stop reasoning admission");
+        }
         self.speech_stop.store(true, Ordering::Release);
         for worker in self.speech_lifecycle.drain(..) {
             if worker.join().is_err() {
@@ -404,6 +409,20 @@ fn handle_client(
             Ok(Request::TurnStatus { turn_id }) => Response::TurnStatus {
                 turn_id,
                 state: crate::inference::turn_status(turn_id),
+            },
+
+            Ok(Request::ReasoningStatus) => match config.reasoning.status() {
+                Ok(status) => Response::ReasoningStatus {
+                    lane: status.lane.label().into(),
+                    interactive_waiting: status.interactive_waiting,
+                    observation_waiting: status.observation_waiting,
+                    consolidation_waiting: status.consolidation_waiting,
+                    longest_wait_ms: status.longest_wait.as_millis().min(u128::from(u64::MAX))
+                        as u64,
+                },
+                Err(error) => Response::Error {
+                    message: error.to_string(),
+                },
             },
 
             Ok(Request::SpeechStatus) => {
@@ -1496,6 +1515,9 @@ mod tests {
             budget: ContextBudget::new(8192, 512, 512),
             memory_enabled: false,
             engine: std::sync::Arc::new(std::sync::Mutex::new(ContextEngine::transient().unwrap())),
+            reasoning: std::sync::Arc::new(
+                crate::inference::coordinator::ReasoningCoordinator::new(),
+            ),
             screen_source: std::sync::Arc::new(crate::screen_capture::FixtureSource),
             observation: std::sync::Arc::new(std::sync::Mutex::new(
                 crate::observation::ObservationPolicy::new().unwrap(),

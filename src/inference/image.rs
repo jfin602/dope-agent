@@ -108,7 +108,10 @@ fn models_endpoint(endpoint: &str) -> io::Result<String> {
     Ok(url.into())
 }
 
-pub(super) fn verify_provider(config: &AgentConfig) -> io::Result<VerifiedImageProvider> {
+pub(super) fn verify_provider(
+    config: &AgentConfig,
+    mut reasoning: Option<&mut super::coordinator::ReasoningLease<'_>>,
+) -> io::Result<VerifiedImageProvider> {
     let models = models_endpoint(&config.endpoint)?;
     let client = reqwest::blocking::Client::builder()
         .timeout(PROBE_TIMEOUT)
@@ -148,13 +151,22 @@ pub(super) fn verify_provider(config: &AgentConfig) -> io::Result<VerifiedImageP
             "messages": [{"role":"user","content":"Identify the solid color in the image. Reply with one lowercase color word."}],
             "max_tokens": 16, "stream": false});
         attach(&mut body, &image, &config.budget, false)?;
-        let answer =
-            provider::complete(&config.endpoint, &body, 0, PROBE_TIMEOUT).map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    "Local model did not complete a synthetic image probe",
-                )
-            })?;
+        if let Some(reasoning) = reasoning.as_deref_mut() {
+            reasoning.provider_started();
+        }
+        let mut transport = provider::TransportState::NotSent;
+        let answer = provider::complete(&config.endpoint, &body, 0, PROBE_TIMEOUT, &mut transport);
+        if transport != provider::TransportState::InFlight
+            && let Some(reasoning) = reasoning.as_deref_mut()
+        {
+            reasoning.provider_settled();
+        }
+        let answer = answer.map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Local model did not complete a synthetic image probe",
+            )
+        })?;
         if !matches!(answer, ProviderReply::Text(ref text) if text.trim().eq_ignore_ascii_case(color))
         {
             return Err(io::Error::new(
@@ -223,13 +235,15 @@ pub(super) fn attach(
     Ok(())
 }
 
-pub(super) fn complete_verified(
+#[allow(clippy::too_many_arguments)] // The call keeps transport and permission hooks explicit.
+pub(super) fn complete_verified<'a>(
     config: &AgentConfig,
     capability: &VerifiedImageProvider,
     body: &Value,
     streaming: bool,
     cancelled: Option<&std::sync::atomic::AtomicBool>,
-    before_send: Option<&mut dyn FnMut() -> io::Result<()>>,
+    before_send: Option<&'a mut dyn FnMut() -> io::Result<()>>,
+    transport: &'a mut provider::TransportState,
     on_answer: &mut dyn FnMut(&str) -> io::Result<()>,
 ) -> super::AgentResult<String> {
     if capability.endpoint != config.endpoint
@@ -278,6 +292,7 @@ pub(super) fn complete_verified(
                 timeout: PROBE_TIMEOUT,
                 cancelled,
                 before_send,
+                transport,
             },
             on_answer,
         )?
@@ -285,7 +300,7 @@ pub(super) fn complete_verified(
         if let Some(before_send) = before_send {
             before_send()?;
         }
-        provider::complete(&config.endpoint, body, 0, PROBE_TIMEOUT)?
+        provider::complete(&config.endpoint, body, 0, PROBE_TIMEOUT, transport)?
     };
     if cancelled.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire)) {
         return Err(io::Error::new(io::ErrorKind::Interrupted, "Image turn cancelled").into());
@@ -324,6 +339,7 @@ mod tests {
             budget: ContextBudget::new(8192, 512, 512),
             memory_enabled: false,
             engine: Arc::new(Mutex::new(ContextEngine::transient().unwrap())),
+            reasoning: Arc::new(crate::inference::coordinator::ReasoningCoordinator::new()),
             observation: Arc::new(Mutex::new(ObservationPolicy::new().unwrap())),
             screen_source: Arc::new(FixtureSource),
             context_started: true,
@@ -464,7 +480,7 @@ mod tests {
                 }
             }
         });
-        assert!(verify_provider(&config).is_ok());
+        assert!(verify_provider(&config, None).is_ok());
         worker.join().unwrap();
     }
 
@@ -505,6 +521,7 @@ mod tests {
                 streaming,
                 None,
                 None,
+                &mut provider::TransportState::NotSent,
                 &mut |delta| {
                     deltas.push_str(delta);
                     Ok(())
@@ -532,6 +549,7 @@ mod tests {
                 false,
                 Some(&cancelled),
                 None,
+                &mut provider::TransportState::NotSent,
                 &mut |_| Ok(())
             )
             .is_err()
@@ -552,7 +570,7 @@ mod tests {
                 "application/json",
             );
         });
-        assert!(verify_provider(&config).is_err());
+        assert!(verify_provider(&config, None).is_err());
         worker.join().unwrap();
 
         let mut body = json!({"model":"fixture-vision","messages":[{"role":"user","content":"Latest"}],"max_tokens":512});
@@ -594,6 +612,7 @@ mod tests {
                 false,
                 None,
                 None,
+                &mut provider::TransportState::NotSent,
                 &mut |_| Ok(())
             )
             .is_err()

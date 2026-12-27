@@ -61,6 +61,8 @@ const LINEAGE_SQL: &str = "WITH RECURSIVE lineage(id) AS (\
 pub(crate) struct ContextEngine {
     connection: Connection,
     path: Option<PathBuf>,
+    /// In-process mutation fence for request snapshots; never a second store.
+    authority_epoch: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -162,6 +164,7 @@ impl ContextEngine {
         Ok(Self {
             connection,
             path: None,
+            authority_epoch: 0,
         })
     }
 
@@ -273,6 +276,7 @@ impl ContextEngine {
         Ok(Self {
             connection,
             path: Some(path.to_path_buf()),
+            authority_epoch: 0,
         })
     }
 
@@ -288,6 +292,10 @@ impl ContextEngine {
         Ok(())
     }
 
+    pub(crate) fn authority_epoch(&self) -> u64 {
+        self.authority_epoch
+    }
+
     /// Atomically insert one verified answer and enforce bounded retention.
     pub(crate) fn commit_exchange(
         &mut self,
@@ -295,6 +303,10 @@ impl ContextEngine {
         answer: &str,
         tool_backed: bool,
     ) -> io::Result<i64> {
+        let next_epoch = self
+            .authority_epoch
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("Context epoch exhausted"))?;
         self.ensure_private()?;
         let payload = ExchangePayload::new(request, answer)?;
         let encoded = serde_json::to_string(&payload).map_err(io::Error::other)?;
@@ -327,6 +339,7 @@ impl ContextEngine {
         }
         check_payload_budget(&transaction)?;
         transaction.commit().map_err(db_error)?;
+        self.authority_epoch = next_epoch;
         Ok(id)
     }
 
@@ -338,6 +351,10 @@ impl ContextEngine {
         expected_revision: i64,
         claim: &str,
     ) -> io::Result<i64> {
+        let next_epoch = self
+            .authority_epoch
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("Context epoch exhausted"))?;
         self.ensure_private()?;
         let correction = CorrectionPayload::new(source_id, claim)?;
         let transaction = self.connection.transaction().map_err(db_error)?;
@@ -406,6 +423,7 @@ impl ContextEngine {
             .map_err(db_error)?;
         check_payload_budget(&transaction)?;
         transaction.commit().map_err(db_error)?;
+        self.authority_epoch = next_epoch;
         Ok(id)
     }
 
@@ -742,6 +760,10 @@ impl ContextEngine {
 
     /// Forget a source and every correction that depends on it in one transaction.
     pub(crate) fn forget(&mut self, id: i64) -> io::Result<()> {
+        let next_epoch = self
+            .authority_epoch
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("Context epoch exhausted"))?;
         self.ensure_private()?;
         if id <= 0 {
             return Err(input("Document ID must be positive"));
@@ -757,7 +779,9 @@ impl ContextEngine {
             ));
         }
         delete_subtree(&transaction, id)?;
-        transaction.commit().map_err(db_error)
+        transaction.commit().map_err(db_error)?;
+        self.authority_epoch = next_epoch;
+        Ok(())
     }
 }
 

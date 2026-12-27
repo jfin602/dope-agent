@@ -9,6 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::context::context_budget::ContextBudget;
 use crate::context::engine::ContextEngine;
+use crate::inference::coordinator::ReasoningCoordinator;
 use crate::observation::ObservationPolicy;
 use crate::screen_capture::{ScreenSource, X11Source};
 use crate::voice::{VoiceConfig, VoiceSettings};
@@ -20,6 +21,7 @@ pub(crate) struct AgentConfig {
     pub(crate) budget: ContextBudget,
     pub(crate) memory_enabled: bool,
     pub(crate) engine: Arc<Mutex<ContextEngine>>,
+    pub(crate) reasoning: Arc<ReasoningCoordinator>,
     pub(crate) observation: Arc<Mutex<ObservationPolicy>>,
     pub(crate) screen_source: Arc<dyn ScreenSource>,
     pub(crate) context_started: bool,
@@ -185,6 +187,7 @@ impl AgentConfig {
             budget,
             memory_enabled,
             engine: Arc::new(Mutex::new(ContextEngine::transient()?)),
+            reasoning: Arc::new(ReasoningCoordinator::new()),
             observation: Arc::new(Mutex::new(ObservationPolicy::new()?)),
             screen_source: Arc::new(X11Source),
             context_started: false,

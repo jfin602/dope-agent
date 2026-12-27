@@ -64,6 +64,7 @@ pub enum Request {
     TurnStatus {
         turn_id: u64,
     },
+    ReasoningStatus,
     SpeechStatus,
     SpeechTranscribe {
         utterance_id: u64,
@@ -129,6 +130,13 @@ pub enum Response {
     TurnStatus {
         turn_id: u64,
         state: TurnState,
+    },
+    ReasoningStatus {
+        lane: String,
+        interactive_waiting: usize,
+        observation_waiting: usize,
+        consolidation_waiting: usize,
+        longest_wait_ms: u64,
     },
     SpeechStatus {
         configured: bool,

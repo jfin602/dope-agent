@@ -59,6 +59,7 @@ pub(super) fn decode<R: BufRead>(
     reader: &mut R,
     answer_only: bool,
     cancelled: Option<&AtomicBool>,
+    settled: &mut bool,
     on_answer: &mut dyn FnMut(&str) -> io::Result<()>,
 ) -> io::Result<StreamOutput> {
     let mut wire_bytes = 0;
@@ -101,6 +102,7 @@ pub(super) fn decode<R: BufRead>(
             if event == b"[DONE]" {
                 event.clear();
                 done = true;
+                *settled = true;
                 break;
             }
             let parsed: Value =
@@ -222,6 +224,7 @@ mod tests {
             &mut BufReader::with_capacity(1, bytes),
             true,
             None,
+            &mut false,
             &mut |text| {
                 emitted.push_str(text);
                 Ok(())
@@ -242,10 +245,16 @@ mod tests {
     fn unclassified_stream_keeps_answer_for_final_only() {
         let bytes = b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Final text.\"}}]}\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
         let mut emitted = String::new();
-        let result = decode(&mut BufReader::new(&bytes[..]), false, None, &mut |delta| {
-            emitted.push_str(delta);
-            Ok(())
-        })
+        let result = decode(
+            &mut BufReader::new(&bytes[..]),
+            false,
+            None,
+            &mut false,
+            &mut |delta| {
+                emitted.push_str(delta);
+                Ok(())
+            },
+        )
         .unwrap();
         assert!(emitted.is_empty());
         assert_eq!(result.content.as_deref(), Some("Final text."));
@@ -260,6 +269,7 @@ mod tests {
             &mut BufReader::new(&bytes[..]),
             true,
             Some(&cancelled),
+            &mut false,
             &mut |delta| {
                 emitted.push_str(delta);
                 cancelled.store(true, Ordering::Release);
