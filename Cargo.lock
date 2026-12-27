@@ -997,6 +997,7 @@ version = "0.1.0"
 dependencies = [
  "base64",
  "libc",
+ "png",
  "raw-window-handle",
  "reqwest",
  "rfd",

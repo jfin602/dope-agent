@@ -111,6 +111,7 @@ pub(super) fn complete(
 ) -> Result<ProviderReply, Box<dyn std::error::Error + Send + Sync>> {
     let client = reqwest::blocking::Client::builder()
         .timeout(timeout.min(Duration::from_secs(120)))
+        .redirect(reqwest::redirect::Policy::none())
         .build()?;
 
     let response = client.post(endpoint).json(body).send().map_err(|error| {
@@ -225,6 +226,7 @@ pub(super) fn complete_stream(
 ) -> Result<ProviderReply, Box<dyn std::error::Error + Send + Sync>> {
     let client = reqwest::blocking::Client::builder()
         .timeout(timeout.min(Duration::from_secs(120)))
+        .redirect(reqwest::redirect::Policy::none())
         .build()?;
     let streaming_body = request_body(body, true, reasoning_effort);
     let response = client.post(endpoint).json(&streaming_body).send()?;

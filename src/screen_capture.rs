@@ -6,7 +6,9 @@ use std::io;
 use std::time::Instant;
 
 use x11rb::connection::Connection;
-use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as _, ImageFormat, ImageOrder, MapState};
+use x11rb::protocol::xproto::{
+    AtomEnum, ConnectionExt as _, ImageFormat, ImageOrder, MapState, VisualClass,
+};
 use x11rb::x11_utils::TryParse;
 
 pub(crate) const MAX_WIDTH: u16 = 1024;
@@ -110,13 +112,34 @@ fn identify_on(
         .map_err(x11_error)?
         .reply()
         .map_err(x11_error)?;
+    // The PNG encoder understands only the canonical 32-bpp little-endian
+    // TrueColor layout. Never interpret another visual as BGR pixels.
+    let setup = conn.setup();
+    let format_ok = setup
+        .pixmap_formats
+        .iter()
+        .any(|format| format.depth == geometry.depth && format.bits_per_pixel == 32);
+    let visual_ok = setup
+        .roots
+        .iter()
+        .flat_map(|screen| &screen.allowed_depths)
+        .flat_map(|depth| &depth.visuals)
+        .any(|visual| {
+            visual.visual_id == attrs.visual
+                && visual.class == VisualClass::TRUE_COLOR
+                && visual.red_mask == 0x00ff0000
+                && visual.green_mask == 0x0000ff00
+                && visual.blue_mask == 0x000000ff
+        });
     if attrs.map_state != MapState::VIEWABLE
         || geometry.root != root
         || geometry.width == 0
         || geometry.height == 0
         || geometry.width > MAX_WIDTH
         || geometry.height > MAX_HEIGHT
-        || !matches!(geometry.depth, 24 | 32)
+        || geometry.depth != 24
+        || !format_ok
+        || !visual_ok
     {
         return Err(rejected(
             "Window is hidden, unsupported, or exceeds capture limits",

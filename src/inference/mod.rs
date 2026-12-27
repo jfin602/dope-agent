@@ -1,3 +1,4 @@
+#[allow(dead_code)] // P5 connects the verified image path to foreground Ask turns.
 mod image;
 mod provider;
 mod recovery;
