@@ -110,11 +110,22 @@ fn models_endpoint(endpoint: &str) -> io::Result<String> {
 
 pub(super) fn verify_provider(
     config: &AgentConfig,
+    reasoning: Option<&mut super::coordinator::ReasoningLease<'_>>,
+) -> io::Result<VerifiedImageProvider> {
+    verify_provider_with_timeout(config, reasoning, PROBE_TIMEOUT, None)
+}
+
+/// Background proof uses a shorter per-request bound so one synthetic proof
+/// cannot hold the reasoning lane for the foreground path's full budget.
+pub(super) fn verify_provider_with_timeout(
+    config: &AgentConfig,
     mut reasoning: Option<&mut super::coordinator::ReasoningLease<'_>>,
+    timeout: Duration,
+    mut between_probes: Option<&mut dyn FnMut() -> io::Result<()>>,
 ) -> io::Result<VerifiedImageProvider> {
     let models = models_endpoint(&config.endpoint)?;
     let client = reqwest::blocking::Client::builder()
-        .timeout(PROBE_TIMEOUT)
+        .timeout(timeout.min(PROBE_TIMEOUT))
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(io::Error::other)?;
@@ -145,6 +156,9 @@ pub(super) fn verify_provider(
             "Configured model is not reported by the local provider",
         ));
     }
+    if let Some(check) = between_probes.as_mut() {
+        check()?;
+    }
     for (color, rgb) in [("red", [255, 0, 0]), ("blue", [0, 0, 255])] {
         let image = encode_rgb(4, 4, &rgb.repeat(16))?;
         let mut body = json!({"model": config.model,
@@ -155,7 +169,13 @@ pub(super) fn verify_provider(
             reasoning.provider_started();
         }
         let mut transport = provider::TransportState::NotSent;
-        let answer = provider::complete(&config.endpoint, &body, 0, PROBE_TIMEOUT, &mut transport);
+        let answer = provider::complete(
+            &config.endpoint,
+            &body,
+            0,
+            timeout.min(PROBE_TIMEOUT),
+            &mut transport,
+        );
         if transport != provider::TransportState::InFlight
             && let Some(reasoning) = reasoning.as_deref_mut()
         {
@@ -173,6 +193,9 @@ pub(super) fn verify_provider(
                 io::ErrorKind::Unsupported,
                 "Local model did not identify the synthetic image",
             ));
+        }
+        if let Some(check) = between_probes.as_mut() {
+            check()?;
         }
     }
     Ok(VerifiedImageProvider {

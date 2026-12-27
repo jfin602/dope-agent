@@ -1,6 +1,6 @@
 # Stack 4 — background context
 
-Status: P1–P5 source-qualified in scoped commits and receipts; P6–P8 remain prepared and open. Invoke the [whole-stack orchestrator](ORCHESTRATOR.md) for one authorized P1–P8 run. It advances only after a passing source gate, receipt and scoped commit at each boundary.
+Status: P1–P6 source-qualified in scoped commits and receipts; P7–P8 remain prepared and open. P6 is a fixture-only worker, disconnected from native capture. Invoke the [whole-stack orchestrator](ORCHESTRATOR.md) for one authorized P1–P8 run. It advances only after a passing source gate, receipt and scoped commit at each boundary.
 
 Stack 3 ends at `ee9f536` on `codex/mvp5-stack3-run`. Its [P1–P5 receipts](../../qualification/stack-03-p05.md) establish source/fixture PASS, with final `make verify` at 204 passed and 5 ignored. It supplies daemon-owned off-by-default window grants and epochs, owner status, bounded transient X11 frames, exact-model image proof logic and on-demand foreground text/voice screen turns. Screen-intent questions and answers remain transient. The configured model was absent from the observed model list, so no real image POST or live screen capture occurred. Native window usability, X11 reply deadline/allocation, physical voice, installed behavior and latency remain OPEN.
 

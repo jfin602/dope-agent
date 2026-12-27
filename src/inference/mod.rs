@@ -1,5 +1,8 @@
 pub(crate) mod coordinator;
 mod image;
+#[allow(dead_code)]
+// Native event/capture transport remains gated; fixture worker is P6's source seam.
+mod observation_worker;
 mod provider;
 mod recovery;
 mod request;

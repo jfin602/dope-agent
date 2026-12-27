@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use crate::config::AgentPaths;
 
 mod derived;
+pub(crate) use derived::{Attribution, DerivedCandidate, DerivedKind, ObservationOrigin};
 use derived::{
     owner_derived_description, rebuild_derived_index, validate_derived, validate_derived_index,
 };
@@ -325,6 +326,12 @@ impl ContextEngine {
 
     pub(crate) fn authority_epoch(&self) -> u64 {
         self.authority_epoch
+    }
+
+    /// Canonical UTC time for an observation origin, sampled immediately after
+    /// a trusted capture rather than accepted from model output.
+    pub(crate) fn observation_time(&self) -> io::Result<String> {
+        now_utc(&self.connection)
     }
 
     /// Atomically insert one verified answer and enforce bounded retention.
