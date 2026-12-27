@@ -15,7 +15,9 @@ use serde::{Deserialize, Serialize};
 use crate::config::AgentPaths;
 
 mod derived;
-use derived::{rebuild_derived_index, validate_derived, validate_derived_index};
+use derived::{
+    owner_derived_description, rebuild_derived_index, validate_derived, validate_derived_index,
+};
 
 const VERSION: i64 = 7;
 const PREVIOUS_VERSION: i64 = 6;
@@ -125,6 +127,22 @@ pub(crate) struct MemoryDocument {
     pub(crate) source_id: Option<i64>,
     pub(crate) revision: i64,
     pub(crate) lifecycle: String,
+    pub(crate) kind: String,
+    pub(crate) uncertainty: String,
+    pub(crate) scope: String,
+    pub(crate) provenance: String,
+}
+
+/// Raw columns are copied before the owner view follows evidence edges.
+struct OwnerRow {
+    id: i64,
+    created_at: String,
+    tool_backed: i64,
+    encoded: String,
+    kind: String,
+    revision: i64,
+    lifecycle: String,
+    expires_at: Option<String>,
 }
 
 /// One request-scoped view of a named activity. Its copied documents retain
@@ -205,7 +223,6 @@ impl ContextEngine {
     }
 
     /// Inspection never creates a home or initializes an empty database.
-    #[cfg(test)]
     pub(crate) fn open_existing_at(path: &Path) -> io::Result<Self> {
         Self::open_inner(path, false)
     }
@@ -713,67 +730,139 @@ impl ContextEngine {
         &self,
         before_id: Option<i64>,
     ) -> io::Result<(Vec<MemoryDocument>, Option<i64>)> {
+        self.owner_page(before_id, None)
+    }
+
+    /// Owner search includes uncertain derived text for inspection even when
+    /// consent is off. It never makes that text eligible for an Ask prompt.
+    pub(crate) fn owner_search(&self, query: &str) -> io::Result<Vec<MemoryDocument>> {
+        if query.trim().is_empty() || query.len() > MAX_SEARCH_QUERY_BYTES {
+            return Err(input("Owner search query is empty or too long"));
+        }
+        Ok(self.owner_page(None, Some(query))?.0)
+    }
+
+    pub(crate) fn inspect_document(&self, id: i64) -> io::Result<MemoryDocument> {
+        self.ensure_private()?;
+        if id <= 0 {
+            return Err(input("Document ID must be positive"));
+        }
+        let row = self.connection.query_row(
+            "SELECT id, created_at, tool_backed, payload, kind, revision, lifecycle, expires_at FROM documents WHERE id = ?1",
+            [id], owner_row,
+        ).optional().map_err(db_error)?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Context document not found"))?;
+        self.owner_document(row)
+    }
+
+    fn owner_page(
+        &self,
+        before_id: Option<i64>,
+        query: Option<&str>,
+    ) -> io::Result<(Vec<MemoryDocument>, Option<i64>)> {
         self.ensure_private()?;
         if before_id.is_some_and(|id| id <= 0) {
             return Err(input("Document cursor must be positive"));
         }
-        let now = now_utc(&self.connection)?;
         let mut statement = self.connection.prepare(
-            "SELECT id, created_at, tool_backed, payload, kind, revision, lifecycle, expires_at FROM documents WHERE kind IN ('exchange', 'correction') AND scope = 'normal' AND (?1 IS NULL OR id < ?1) ORDER BY id DESC LIMIT 11"
+            "SELECT id, created_at, tool_backed, payload, kind, revision, lifecycle, expires_at \
+             FROM documents WHERE (?1 IS NULL OR id < ?1) AND \
+             (?2 IS NULL OR lifecycle = 'active') AND \
+             (?2 IS NULL OR instr(lower(CASE kind \
+                WHEN 'exchange' THEN json_extract(payload, '$.request') \
+                WHEN 'correction' THEN json_extract(payload, '$.claim') \
+                ELSE json_extract(payload, '$.text') END), lower(?2)) > 0) \
+             ORDER BY id DESC LIMIT 11"
         ).map_err(db_error)?;
         let rows = statement
-            .query_map([before_id], |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, i64>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, String>(4)?,
-                    row.get::<_, i64>(5)?,
-                    row.get::<_, String>(6)?,
-                    row.get::<_, Option<String>>(7)?,
-                ))
-            })
+            .query_map(params![before_id, query], owner_row)
+            .map_err(db_error)?
+            .collect::<Result<Vec<_>, _>>()
             .map_err(db_error)?;
-        let mut documents = Vec::new();
-        for row in rows {
-            let (id, created_at, tool_backed, encoded, kind, revision, lifecycle, expires_at) =
-                row.map_err(db_error)?;
-            let lifecycle = if expires_at.as_ref().is_some_and(|expiry| expiry <= &now) {
-                "expired".to_string()
-            } else {
-                lifecycle
-            };
-            let (text, answer, source_id, source) = if kind == "exchange" {
-                let exchange = parse_exchange(id, created_at.clone(), tool_backed, &encoded)?;
-                (exchange.request, exchange.answer, None, "user_turn")
-            } else {
-                let correction = parse_correction(id, &encoded)?;
-                (
-                    correction.claim,
-                    String::new(),
-                    Some(correction.source_id),
-                    "user_correction",
-                )
-            };
-            documents.push(MemoryDocument {
-                id,
-                created_at,
-                text,
-                answer,
-                tool_backed: tool_backed == 1,
-                source,
-                source_id,
-                revision,
-                lifecycle,
-            });
-        }
+        drop(statement);
+        let mut documents = rows
+            .into_iter()
+            .map(|row| self.owner_document(row))
+            .collect::<io::Result<Vec<_>>>()?;
         let next = (documents.len() > 10).then(|| documents[9].id);
         documents.truncate(10);
         Ok((documents, next))
     }
 
-    /// Forget a source and every correction that depends on it in one transaction.
+    fn owner_document(&self, row: OwnerRow) -> io::Result<MemoryDocument> {
+        let now = now_utc(&self.connection)?;
+        let lifecycle = if row.expires_at.as_ref().is_some_and(|expiry| expiry <= &now) {
+            "expired".to_string()
+        } else {
+            row.lifecycle
+        };
+        let (text, answer, source_id, source, uncertainty, scope, provenance) = match row
+            .kind
+            .as_str()
+        {
+            "exchange" => {
+                let exchange = parse_exchange(
+                    row.id,
+                    row.created_at.clone(),
+                    row.tool_backed,
+                    &row.encoded,
+                )?;
+                (
+                    exchange.request,
+                    exchange.answer,
+                    None,
+                    "user_turn",
+                    "direct_user".into(),
+                    "normal".into(),
+                    "User-authored request".into(),
+                )
+            }
+            "correction" => {
+                let correction = parse_correction(row.id, &row.encoded)?;
+                let source_id = correction.source_id;
+                (
+                    correction.claim,
+                    String::new(),
+                    Some(source_id),
+                    "user_correction",
+                    "direct_user".into(),
+                    "normal".into(),
+                    format!("Corrects #{source_id}"),
+                )
+            }
+            "observation" | "episode" | "knowledge" | "task" => {
+                let (text, uncertainty, scope, provenance) =
+                    owner_derived_description(&self.connection, row.id, &row.kind, &row.encoded)?;
+                (
+                    text,
+                    String::new(),
+                    None,
+                    "derived",
+                    uncertainty,
+                    scope,
+                    provenance,
+                )
+            }
+            _ => return Err(invalid("Unknown context document kind")),
+        };
+        Ok(MemoryDocument {
+            id: row.id,
+            created_at: row.created_at,
+            text,
+            answer,
+            tool_backed: row.tool_backed == 1,
+            source,
+            source_id,
+            revision: row.revision,
+            lifecycle,
+            kind: row.kind,
+            uncertainty,
+            scope,
+            provenance,
+        })
+    }
+
+    /// Forget a source and every correction or derived record that depends on it.
     pub(crate) fn forget(&mut self, id: i64) -> io::Result<()> {
         let next_epoch = self
             .authority_epoch
@@ -785,7 +874,7 @@ impl ContextEngine {
         }
         let transaction = self.connection.transaction().map_err(db_error)?;
         let exists: bool = transaction.query_row(
-            "SELECT EXISTS(SELECT 1 FROM documents WHERE id = ?1 AND kind IN ('exchange', 'correction'))",
+            "SELECT EXISTS(SELECT 1 FROM documents WHERE id = ?1 AND kind IN ('exchange', 'correction', 'observation', 'episode', 'knowledge', 'task'))",
             [id], |row| row.get(0)).map_err(db_error)?;
         if !exists {
             return Err(io::Error::new(
@@ -907,9 +996,22 @@ fn parse_recall(
 
 /// JSON provenance edges are validated on open and created only by `correct`.
 /// Recursive deletion also runs during exchange retention, avoiding orphans.
+fn owner_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<OwnerRow> {
+    Ok(OwnerRow {
+        id: row.get(0)?,
+        created_at: row.get(1)?,
+        tool_backed: row.get(2)?,
+        encoded: row.get(3)?,
+        kind: row.get(4)?,
+        revision: row.get(5)?,
+        lifecycle: row.get(6)?,
+        expires_at: row.get(7)?,
+    })
+}
+
 fn delete_subtree(connection: &Connection, id: i64) -> io::Result<()> {
     let mut statement = connection.prepare(
-        "WITH RECURSIVE descendants(id) AS (SELECT ?1 UNION SELECT d.id FROM documents d JOIN descendants p ON d.kind = 'correction' AND json_extract(d.payload, '$.source_id') = p.id UNION SELECT e.child_id FROM derived_edges e JOIN descendants p ON e.parent_id = p.id) SELECT id FROM descendants"
+        "WITH RECURSIVE descendants(id) AS (SELECT ?1 UNION SELECT d.id FROM documents d JOIN descendants p ON d.kind = 'correction' AND json_extract(d.payload, '$.source_id') = p.id UNION SELECT d.id FROM documents d JOIN descendants p ON d.kind IN ('episode', 'knowledge', 'task') AND json_extract(d.payload, '$.replaces_id') = p.id UNION SELECT e.child_id FROM derived_edges e JOIN descendants p ON e.parent_id = p.id) SELECT id FROM descendants"
     ).map_err(db_error)?;
     let ids = statement
         .query_map([id], |row| row.get::<_, i64>(0))

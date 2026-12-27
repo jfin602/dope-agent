@@ -20,7 +20,11 @@ pub(crate) struct AgentConfig {
     pub(crate) stream_reasoning_effort: Option<String>,
     pub(crate) budget: ContextBudget,
     pub(crate) memory_enabled: bool,
+    /// Exact configured store path for explicit dormant inspection/deletion.
+    pub(crate) memory_path: PathBuf,
     pub(crate) engine: Arc<Mutex<ContextEngine>>,
+    /// Serializes streamed answer delivery with active-store delete-all.
+    pub(crate) emission_fence: Arc<Mutex<()>>,
     pub(crate) reasoning: Arc<ReasoningCoordinator>,
     pub(crate) observation: Arc<Mutex<ObservationPolicy>>,
     pub(crate) screen_source: Arc<dyn ScreenSource>,
@@ -38,7 +42,7 @@ impl AgentConfig {
         Self::parse_text(paths, &contents)
     }
 
-    fn parse_text(_paths: &AgentPaths, contents: &str) -> io::Result<Self> {
+    fn parse_text(paths: &AgentPaths, contents: &str) -> io::Result<Self> {
         // Built-in defaults
         let mut model = String::from("qwen3-0.6b");
         let mut endpoint = String::from("http://127.0.0.1:1234/v1/chat/completions");
@@ -186,6 +190,8 @@ impl AgentConfig {
             stream_reasoning_effort,
             budget,
             memory_enabled,
+            memory_path: paths.memory_db().to_path_buf(),
+            emission_fence: Arc::new(Mutex::new(())),
             engine: Arc::new(Mutex::new(ContextEngine::transient()?)),
             reasoning: Arc::new(ReasoningCoordinator::new()),
             observation: Arc::new(Mutex::new(ObservationPolicy::new()?)),

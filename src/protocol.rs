@@ -82,8 +82,18 @@ pub enum Request {
     MemoryList {
         before_id: Option<i64>,
     },
+    MemoryDormantList {
+        before_id: Option<i64>,
+    },
     MemorySearch {
         query: String,
+    },
+    MemoryDormantSearch {
+        query: String,
+    },
+    MemoryInspect {
+        id: i64,
+        target: MemoryTarget,
     },
     MemoryCorrect {
         source_id: i64,
@@ -93,9 +103,28 @@ pub enum Request {
     MemoryDelete {
         id: i64,
     },
+    MemoryDormantDelete {
+        id: i64,
+    },
+    MemoryClear,
+    MemoryDeleteAll {
+        target: MemoryTarget,
+    },
+    MemoryReuse {
+        id: i64,
+        expected_revision: i64,
+        expected_epoch: u64,
+    },
 }
 
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryTarget {
+    Active,
+    Dormant,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MemoryEntry {
     pub id: i64,
     pub created_at: String,
@@ -106,6 +135,11 @@ pub struct MemoryEntry {
     pub source_id: Option<i64>,
     pub revision: i64,
     pub lifecycle: String,
+    pub kind: String,
+    pub uncertainty: String,
+    pub scope: String,
+    pub provenance: String,
+    pub storage_consent: String,
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -173,6 +207,9 @@ pub enum Response {
         entries: Vec<MemoryEntry>,
         next_before_id: Option<i64>,
     },
+    MemoryDetail {
+        entry: MemoryEntry,
+    },
     MemoryDeleted {
         id: i64,
     },
@@ -180,6 +217,13 @@ pub enum Response {
         source_id: i64,
         id: i64,
         revision: i64,
+    },
+    MemoryCleared,
+    MemoryAllDeleted {
+        target: MemoryTarget,
+    },
+    MemoryReused {
+        id: i64,
     },
     Error {
         message: String,
@@ -465,6 +509,11 @@ mod tests {
                     source_id: None,
                     revision: 1,
                     lifecycle: "active".into(),
+                    kind: "exchange".into(),
+                    uncertainty: "direct_user".into(),
+                    scope: "normal".into(),
+                    provenance: "User-authored request".into(),
+                    storage_consent: "off".into(),
                 }],
                 next_before_id: None,
             },

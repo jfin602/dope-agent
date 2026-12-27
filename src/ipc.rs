@@ -1,4 +1,4 @@
-use crate::protocol::{Decision, ObservationAction, Request, Response, StreamEvent};
+use crate::protocol::{Decision, MemoryTarget, ObservationAction, Request, Response, StreamEvent};
 use crate::speech_ipc::SpeechShared;
 
 use std::cell::{Cell, RefCell};
@@ -18,7 +18,7 @@ use std::sync::Arc;
 
 use tracing::{info, warn};
 
-const MAX_FRAME_BYTES: usize = 4096;
+pub(crate) const MAX_FRAME_BYTES: usize = 4096;
 const MAX_WORKERS: usize = 8;
 
 // Shared socket location for the client and server
@@ -295,6 +295,7 @@ fn handle_client(
         }
         Err(error) => return Err(error),
     };
+    let mut ask_delivery_epoch = None;
     let response = if !line.ends_with(b"\n") || line.len() > MAX_FRAME_BYTES {
         Response::Error {
             message: String::from("Invalid or oversized request"),
@@ -501,14 +502,17 @@ fn handle_client(
                 );
             }
 
-            Ok(Request::Ask { prompt }) => match crate::inference::ask_selected(
+            Ok(Request::Ask { prompt }) => match crate::inference::ask_selected_outcome(
                 config.as_ref(),
                 &prompt,
                 None,
                 None,
                 &mut |summary| approval(&mut stream, summary),
             ) {
-                Ok(text) => Response::Message { text },
+                Ok(reply) => {
+                    ask_delivery_epoch = Some(reply.authority_epoch);
+                    Response::Message { text: reply.text }
+                }
 
                 Err(error) => Response::Error {
                     message: format!("LLM request failed: {error}"),
@@ -516,14 +520,17 @@ fn handle_client(
             },
 
             Ok(Request::AskWithFile { prompt, path }) => {
-                match crate::inference::ask_selected(
+                match crate::inference::ask_selected_outcome(
                     &config,
                     &prompt,
                     Some(Path::new(&path)),
                     None,
                     &mut |summary| approval(&mut stream, summary),
                 ) {
-                    Ok(text) => Response::Message { text },
+                    Ok(reply) => {
+                        ask_delivery_epoch = Some(reply.authority_epoch);
+                        Response::Message { text: reply.text }
+                    }
 
                     Err(error) => Response::Error {
                         message: format!("Agent request failed: {error}"),
@@ -538,7 +545,7 @@ fn handle_client(
                 model,
                 image_path,
             }) => {
-                match crate::inference::ask_selected_context(
+                match crate::inference::ask_selected_outcome(
                     &config,
                     &prompt,
                     crate::inference::TurnSelection {
@@ -549,7 +556,10 @@ fn handle_client(
                     },
                     &mut |summary| approval(&mut stream, summary),
                 ) {
-                    Ok(text) => Response::Message { text },
+                    Ok(reply) => {
+                        ask_delivery_epoch = Some(reply.authority_epoch);
+                        Response::Message { text: reply.text }
+                    }
                     Err(error) => Response::Error {
                         message: format!("Agent request failed: {error}"),
                     },
@@ -561,14 +571,17 @@ fn handle_client(
                 read_path,
                 write_path,
             }) => {
-                match crate::inference::ask_private(
+                match crate::inference::ask_private_outcome(
                     &config,
                     &prompt,
                     read_path.as_deref().map(Path::new),
                     write_path.as_deref().map(Path::new),
                     &mut |summary| approval(&mut stream, summary),
                 ) {
-                    Ok(text) => Response::Message { text },
+                    Ok(reply) => {
+                        ask_delivery_epoch = Some(reply.authority_epoch);
+                        Response::Message { text: reply.text }
+                    }
                     Err(error) => Response::Error {
                         message: format!("Private request failed: {error}"),
                     },
@@ -659,11 +672,39 @@ fn handle_client(
                 }
             }
 
+            Ok(Request::MemoryDormantList { before_id }) => {
+                match crate::inference::memory_list_at(&config, before_id, true) {
+                    Ok(response) => response,
+                    Err(error) => Response::Error {
+                        message: format!("Dormant memory list failed: {error}"),
+                    },
+                }
+            }
+
             Ok(Request::MemorySearch { query }) => {
                 match crate::inference::memory_search(&config, &query) {
                     Ok(response) => response,
                     Err(error) => Response::Error {
                         message: format!("Memory search failed: {error}"),
+                    },
+                }
+            }
+
+            Ok(Request::MemoryDormantSearch { query }) => {
+                match crate::inference::memory_search_at(&config, &query, true) {
+                    Ok(response) => response,
+                    Err(error) => Response::Error {
+                        message: format!("Dormant memory search failed: {error}"),
+                    },
+                }
+            }
+
+            Ok(Request::MemoryInspect { id, target }) => {
+                match crate::inference::memory_inspect(&config, id, target == MemoryTarget::Dormant)
+                {
+                    Ok(response) => response,
+                    Err(error) => Response::Error {
+                        message: format!("Memory inspection failed: {error}"),
                     },
                 }
             }
@@ -709,13 +750,143 @@ fn handle_client(
                 }
             }
 
+            Ok(Request::MemoryDormantDelete { id }) => {
+                if id <= 0 {
+                    Response::Error {
+                        message: "Memory ID must be positive".into(),
+                    }
+                } else {
+                    match approval(
+                        &mut stream,
+                        &format!("Forget dormant context document #{id}"),
+                    ) {
+                        Ok(true) => match crate::inference::memory_delete_at(&config, id, true) {
+                            Ok(response) => response,
+                            Err(error) => Response::Error {
+                                message: format!("Dormant memory delete failed: {error}"),
+                            },
+                        },
+                        Ok(false) => Response::Error {
+                            message: "Dormant context forget cancelled".into(),
+                        },
+                        Err(error) => Response::Error {
+                            message: format!("Dormant context forget not approved: {error}"),
+                        },
+                    }
+                }
+            }
+
+            Ok(Request::MemoryClear) => {
+                match approval(
+                    &mut stream,
+                    "Clear active working context; stored documents remain available for explicit topic recall",
+                ) {
+                    Ok(true) => match crate::inference::memory_clear(&config) {
+                        Ok(response) => response,
+                        Err(error) => Response::Error {
+                            message: format!("Context clear failed: {error}"),
+                        },
+                    },
+                    Ok(false) => Response::Error {
+                        message: "Context clear cancelled".into(),
+                    },
+                    Err(error) => Response::Error {
+                        message: format!("Context clear not approved: {error}"),
+                    },
+                }
+            }
+
+            Ok(Request::MemoryDeleteAll { target }) => {
+                let summary = match target {
+                    MemoryTarget::Active => "Delete all active context documents and indexes",
+                    MemoryTarget::Dormant => "Delete all dormant memory.db documents and indexes",
+                };
+                match approval(&mut stream, summary) {
+                    Ok(true) => match crate::inference::memory_delete_all(
+                        &config,
+                        target == MemoryTarget::Dormant,
+                    ) {
+                        Ok(response) => response,
+                        Err(error) => Response::Error {
+                            message: format!("Delete all failed: {error}"),
+                        },
+                    },
+                    Ok(false) => Response::Error {
+                        message: "Delete all cancelled".into(),
+                    },
+                    Err(error) => Response::Error {
+                        message: format!("Delete all not approved: {error}"),
+                    },
+                }
+            }
+
+            Ok(Request::MemoryReuse {
+                id,
+                expected_revision,
+                expected_epoch,
+            }) => {
+                let detail = crate::inference::memory_inspect(&config, id, false);
+                match detail {
+                    Ok(Response::MemoryDetail { entry })
+                        if entry.kind == "observation"
+                            && entry.uncertainty == "uncertain_visual"
+                            && entry.revision == expected_revision =>
+                    {
+                        let summary = format!(
+                            "Select prior uncertain observation #{id} r{expected_revision}; {}. Reuse only for this live window and storage grant. Original origin remains unchanged",
+                            entry.provenance,
+                        );
+                        match approval(&mut stream, &summary) {
+                            Ok(true) => match crate::inference::memory_reuse(
+                                &config,
+                                id,
+                                expected_revision,
+                                expected_epoch,
+                            ) {
+                                Ok(response) => response,
+                                Err(error) => Response::Error {
+                                    message: format!("Observation reuse failed: {error}"),
+                                },
+                            },
+                            Ok(false) => Response::Error {
+                                message: "Observation reuse cancelled".into(),
+                            },
+                            Err(error) => Response::Error {
+                                message: format!("Observation reuse not approved: {error}"),
+                            },
+                        }
+                    }
+                    Ok(_) => Response::Error {
+                        message: "Only an exact uncertain observation revision can be selected"
+                            .into(),
+                    },
+                    Err(error) => Response::Error {
+                        message: format!("Observation reuse failed: {error}"),
+                    },
+                }
+            }
+
             Err(error) => Response::Error {
                 message: format!("Invalid request: {error}"),
             },
         }
     };
 
-    write_response(&mut stream, &response)
+    if let Some(epoch) = ask_delivery_epoch {
+        match crate::inference::deliver_ask_if_current(&config, epoch, || {
+            write_response(&mut stream, &response)
+        }) {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => write_response(
+                &mut stream,
+                &Response::Error {
+                    message: format!("Agent request cancelled: {error}"),
+                },
+            ),
+            result => result,
+        }
+    } else {
+        write_response(&mut stream, &response)
+    }
 }
 
 fn stream_event(
@@ -789,7 +960,7 @@ fn stream_ask(
         stream_chunks(&mut wire.borrow_mut(), turn_id, &next, text, false)
     };
     let result = if private {
-        crate::inference::ask_private_stream(
+        crate::inference::ask_private_stream_outcome(
             config,
             turn_id,
             prompt,
@@ -799,7 +970,7 @@ fn stream_ask(
             &mut on_answer,
         )
     } else {
-        crate::inference::ask_selected_stream(
+        crate::inference::ask_selected_stream_outcome(
             config,
             turn_id,
             prompt,
@@ -815,14 +986,26 @@ fn stream_ask(
         "Streaming agent turn settled"
     );
     match result {
-        Ok(text) => {
-            stream_chunks(&mut wire.borrow_mut(), turn_id, &next, &text, true)?;
-            stream_event(
-                &mut wire.borrow_mut(),
-                turn_id,
-                &next,
-                StreamEvent::Complete,
-            )
+        Ok(reply) => {
+            match crate::inference::deliver_ask_if_current(config, reply.authority_epoch, || {
+                stream_chunks(&mut wire.borrow_mut(), turn_id, &next, &reply.text, true)?;
+                stream_event(
+                    &mut wire.borrow_mut(),
+                    turn_id,
+                    &next,
+                    StreamEvent::Complete,
+                )
+            }) {
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => stream_event(
+                    &mut wire.borrow_mut(),
+                    turn_id,
+                    &next,
+                    StreamEvent::Error {
+                        message: format!("Agent request cancelled: {error}"),
+                    },
+                ),
+                result => result,
+            }
         }
         Err(error) => stream_event(
             &mut wire.borrow_mut(),
@@ -1068,7 +1251,11 @@ fn request_at_with_approval(
         | Request::AskWithSelection { .. }
         | Request::PrivateAsk { .. }
         | Request::MemoryCorrect { .. }
-        | Request::MemoryDelete { .. } => Duration::from_secs(180),
+        | Request::MemoryDelete { .. }
+        | Request::MemoryDormantDelete { .. }
+        | Request::MemoryClear
+        | Request::MemoryDeleteAll { .. }
+        | Request::MemoryReuse { .. } => Duration::from_secs(180),
         Request::ObservationChange {
             action: ObservationAction::Grant { .. },
             ..
@@ -1511,6 +1698,8 @@ mod tests {
             stream_reasoning_effort: None,
             budget: ContextBudget::new(8192, 512, 512),
             memory_enabled: false,
+            memory_path: std::path::PathBuf::from("/nonexistent/unused-memory.db"),
+            emission_fence: std::sync::Arc::new(std::sync::Mutex::new(())),
             engine: std::sync::Arc::new(std::sync::Mutex::new(ContextEngine::transient().unwrap())),
             reasoning: std::sync::Arc::new(
                 crate::inference::coordinator::ReasoningCoordinator::new(),
@@ -2197,14 +2386,106 @@ mod tests {
         else {
             panic!("inspection did not return a page: {page:?}");
         };
-        assert_eq!(entries.len(), 10);
+        assert!(!entries.is_empty() && entries.len() <= 10);
         assert!(next_before_id.is_some());
         assert!(serde_json::to_vec(&page).unwrap().len() <= MAX_FRAME_BYTES);
+        let continuation = server.request(&Request::MemoryList {
+            before_id: *next_before_id,
+        });
+        let Response::MemoryPage { entries: later, .. } = continuation else {
+            panic!("inspection continuation was unavailable");
+        };
+        assert!(!later.is_empty());
+        assert!(later[0].id < entries.last().unwrap().id);
         assert!(
             entries
                 .iter()
                 .all(|entry| entry.user_preview.len() <= 48 && entry.answer_preview.len() <= 48)
         );
+    }
+
+    #[test]
+    fn active_clear_and_dormant_delete_are_separate_approved_targets() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let path = dir.path().join("memory.db");
+        let mut config = test_config();
+        let settings = Arc::get_mut(&mut config).unwrap();
+        settings.memory_path = path.clone();
+        settings
+            .engine
+            .lock()
+            .unwrap()
+            .commit_exchange("active turn", "reply", false)
+            .unwrap();
+        let server = RunningServer::with_config(config);
+        assert!(matches!(
+            server.request(&Request::MemoryDormantList { before_id: None }),
+            Response::Error { .. }
+        ));
+        assert!(!path.exists());
+        let mut dormant = ContextEngine::open_at(&path).unwrap();
+        dormant
+            .commit_exchange("dormant turn", "reply", false)
+            .unwrap();
+        drop(dormant);
+        assert!(matches!(
+            server.request(&Request::MemoryDormantList { before_id: None }),
+            Response::MemoryPage { entries, .. } if entries.len() == 1 && entries[0].user_preview == "dormant turn"
+        ));
+        assert!(matches!(
+            server.request(&Request::MemoryClear),
+            Response::Error { message } if message.contains("cancelled")
+        ));
+        assert!(matches!(
+            server.request(&Request::MemoryList { before_id: None }),
+            Response::MemoryPage { entries, .. } if entries.len() == 1
+        ));
+        let cleared = request_at_with_approval(&Request::MemoryClear, &server.socket.path, &mut |_, summary| {
+            assert_eq!(summary, "Clear active working context; stored documents remain available for explicit topic recall");
+            Ok(true)
+        }).unwrap();
+        assert_eq!(cleared, Response::MemoryCleared);
+        assert!(matches!(
+            server.request(&Request::MemoryList { before_id: None }),
+            Response::MemoryPage { entries, .. } if entries.len() == 1
+        ));
+        assert!(matches!(
+            server.request(&Request::MemoryDormantList { before_id: None }),
+            Response::MemoryPage { entries, .. } if entries.len() == 1
+        ));
+        assert!(matches!(
+            server.request(&Request::MemoryDeleteAll { target: crate::protocol::MemoryTarget::Dormant }),
+            Response::Error { message } if message.contains("cancelled")
+        ));
+        let deleted = request_at_with_approval(
+            &Request::MemoryDeleteAll {
+                target: crate::protocol::MemoryTarget::Dormant,
+            },
+            &server.socket.path,
+            &mut |_, summary| {
+                assert_eq!(
+                    summary,
+                    "Delete all dormant memory.db documents and indexes"
+                );
+                Ok(true)
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            deleted,
+            Response::MemoryAllDeleted {
+                target: crate::protocol::MemoryTarget::Dormant
+            }
+        );
+        assert!(matches!(
+            server.request(&Request::MemoryDormantList { before_id: None }),
+            Response::MemoryPage { entries, .. } if entries.is_empty()
+        ));
+        assert!(matches!(
+            server.request(&Request::MemoryList { before_id: None }),
+            Response::MemoryPage { entries, .. } if entries.len() == 1
+        ));
     }
 
     #[test]

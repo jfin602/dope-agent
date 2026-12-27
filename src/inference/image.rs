@@ -338,6 +338,8 @@ mod tests {
             stream_reasoning_effort: None,
             budget: ContextBudget::new(8192, 512, 512),
             memory_enabled: false,
+            memory_path: std::path::PathBuf::from("/nonexistent/unused-memory.db"),
+            emission_fence: std::sync::Arc::new(std::sync::Mutex::new(())),
             engine: Arc::new(Mutex::new(ContextEngine::transient().unwrap())),
             reasoning: Arc::new(crate::inference::coordinator::ReasoningCoordinator::new()),
             observation: Arc::new(Mutex::new(ObservationPolicy::new().unwrap())),

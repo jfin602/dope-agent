@@ -11,8 +11,8 @@ use std::sync::{
     mpsc,
 };
 
-use crate::protocol::{MemoryEntry, Request, Response, TurnState};
-use crate::voice_capture::{Capture, CaptureEvent, Phase, ReleaseLatch, VoiceState};
+use crate::protocol::{MemoryEntry, MemoryTarget, Request, Response, TurnState};
+use crate::voice_capture::{Capture, Phase, VoiceState};
 use crate::voice_phrases::Phrases;
 use crate::voice_playback;
 
@@ -41,43 +41,51 @@ fn memory_rows(entries: Vec<MemoryEntry>) -> ModelRc<MemoryRow> {
                 .into(),
             revision: entry.revision.to_string().into(),
             lifecycle: entry.lifecycle.into(),
+            kind: entry.kind.into(),
+            uncertainty: entry.uncertainty.into(),
+            scope: entry.scope.into(),
+            provenance: entry.provenance.into(),
+            storage_consent: entry.storage_consent.into(),
         })
         .collect::<Vec<_>>();
     ModelRc::new(VecModel::from(rows))
 }
 
-fn refresh_models(window: slint::Weak<AssistantWindow>) {
-    let _ = std::thread::Builder::new()
-        .name("desktop-model-list".into())
-        .spawn(move || {
-            let result = crate::ipc::request_with_approval(&Request::Models, &mut |_, _| Ok(false));
-            let _ = window.upgrade_in_event_loop(move |ui| {
-                if let Ok(Response::Models {
-                    configured,
-                    available,
-                }) = result
-                {
-                    ui.set_model_options(ModelRc::new(VecModel::from(
-                        available.into_iter().map(Into::into).collect::<Vec<_>>(),
-                    )));
-                    ui.set_selected_model(configured.into());
-                }
+/// A visible Slint confirmation authorizes only the selected target and
+/// revision while the inspector remains open. The daemon still issues its
+/// one-use same-socket challenge for the exact operation.
+fn approve_visible_memory_action(
+    window: &slint::Weak<AssistantWindow>,
+    summary: &str,
+    expected: &str,
+    prefix: bool,
+    selected: Option<(i64, i64)>,
+    dormant: bool,
+) -> io::Result<bool> {
+    if !(if prefix {
+        summary.starts_with(expected)
+    } else {
+        summary == expected
+    }) {
+        return Ok(false);
+    }
+    let (sender, receiver) = mpsc::channel();
+    window
+        .upgrade_in_event_loop(move |ui| {
+            let still_selected = selected.is_none_or(|(id, revision)| {
+                ui.get_memory_selected_id().as_str().parse::<i64>() == Ok(id)
+                    && ui.get_memory_selected_revision().as_str().parse::<i64>() == Ok(revision)
             });
-        });
-}
-
-fn picked_image(path: &Path) -> bool {
-    let mut header = [0_u8; 12];
-    let Ok(mut file) = File::open(path) else {
-        return false;
-    };
-    let Ok(count) = file.read(&mut header) else {
-        return false;
-    };
-    let bytes = &header[..count];
-    bytes.starts_with(b"\x89PNG\r\n\x1a\n")
-        || bytes.starts_with(b"\xff\xd8\xff")
-        || (bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP"))
+            let visible = ui.get_memory_open()
+                && ui.window().is_visible()
+                && ui.get_memory_dormant() == dormant
+                && still_selected;
+            let _ = sender.send(visible);
+        })
+        .map_err(io::Error::other)?;
+    Ok(receiver
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap_or(false))
 }
 
 fn load_memory_page(
@@ -87,20 +95,27 @@ fn load_memory_page(
     query: Option<String>,
 ) {
     let request_id = generation.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+    let dormant = window.upgrade().is_some_and(|ui| ui.get_memory_dormant());
     if let Some(ui) = window.upgrade() {
         ui.set_memory_busy(true);
         ui.set_memory_status("".into());
         ui.set_memory_selected_id("".into());
         ui.set_memory_selected_revision("".into());
+        ui.set_memory_selected_kind("".into());
+        ui.set_memory_selected_uncertainty("".into());
+        ui.set_memory_detail("".into());
     }
     let result_window = window.clone();
     let result_generation = generation.clone();
     let spawn = std::thread::Builder::new()
         .name("desktop-memory-list".into())
         .spawn(move || {
-            let request = query.map_or(Request::MemoryList { before_id }, |query| {
-                Request::MemorySearch { query }
-            });
+            let request = match (dormant, query) {
+                (false, None) => Request::MemoryList { before_id },
+                (true, None) => Request::MemoryDormantList { before_id },
+                (false, Some(query)) => Request::MemorySearch { query },
+                (true, Some(query)) => Request::MemoryDormantSearch { query },
+            };
             let result = crate::ipc::request_with_approval(&request, &mut |_, _| Ok(false));
             let _ = result_window.upgrade_in_event_loop(move |ui| {
                 if result_generation.load(Ordering::Relaxed) != request_id || !ui.get_memory_open()
@@ -151,24 +166,55 @@ fn load_memory_page(
     }
 }
 
-fn delete_memory_row(window: slint::Weak<AssistantWindow>, generation: Arc<AtomicU64>, id: i64) {
+fn delete_memory_row(
+    window: slint::Weak<AssistantWindow>,
+    generation: Arc<AtomicU64>,
+    id: i64,
+    revision: i64,
+) {
     let request_id = generation.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+    let dormant = window.upgrade().is_some_and(|ui| ui.get_memory_dormant());
     if let Some(ui) = window.upgrade() {
         ui.set_memory_busy(true);
         ui.set_memory_status("".into());
     }
     let result_window = window.clone();
+    let approval_window = window.clone();
+    let approval_generation = generation.clone();
     let result_generation = generation.clone();
     let spawn = std::thread::Builder::new()
         .name("desktop-memory-delete".into())
         .spawn(move || {
-            let deleted = crate::ipc::request_with_approval(
-                &Request::MemoryDelete { id },
-                &mut |_, summary| Ok(summary == format!("Forget context document #{id}")),
-            );
+            let request = if dormant {
+                Request::MemoryDormantDelete { id }
+            } else {
+                Request::MemoryDelete { id }
+            };
+            let expected = if dormant {
+                format!("Forget dormant context document #{id}")
+            } else {
+                format!("Forget context document #{id}")
+            };
+            let deleted = crate::ipc::request_with_approval(&request, &mut |_, summary| {
+                if approval_generation.load(Ordering::Relaxed) != request_id {
+                    return Ok(false);
+                }
+                approve_visible_memory_action(
+                    &approval_window,
+                    summary,
+                    &expected,
+                    false,
+                    Some((id, revision)),
+                    dormant,
+                )
+            });
             let result = match deleted {
                 Ok(Response::MemoryDeleted { .. }) => Some(crate::ipc::request_with_approval(
-                    &Request::MemoryList { before_id: None },
+                    &if dormant {
+                        Request::MemoryDormantList { before_id: None }
+                    } else {
+                        Request::MemoryList { before_id: None }
+                    },
                     &mut |_, _| Ok(false),
                 )),
                 _ => None,
@@ -183,6 +229,8 @@ fn delete_memory_row(window: slint::Weak<AssistantWindow>, generation: Arc<Atomi
                     Ok(Response::MemoryDeleted { .. }) => {
                         ui.set_memory_selected_id("".into());
                         ui.set_memory_selected_revision("".into());
+                        ui.set_memory_selected_kind("".into());
+                        ui.set_memory_detail("".into());
                         ui.set_memory_rows(memory_rows(Vec::new()));
                         ui.set_memory_next_before("".into());
                         match result {
@@ -265,6 +313,8 @@ fn correct_memory_row(
                     Ok(Response::MemoryCorrected { id, revision, .. }) => {
                         ui.set_memory_selected_id("".into());
                         ui.set_memory_selected_revision("".into());
+                        ui.set_memory_selected_kind("".into());
+                        ui.set_memory_detail("".into());
                         ui.set_memory_claim("".into());
                         if let Some(Ok(Response::MemoryPage {
                             entries,
@@ -300,6 +350,120 @@ fn correct_memory_row(
     {
         ui.set_memory_busy(false);
         ui.set_memory_status(format!("Could not start memory correction: {error}").into());
+    }
+}
+
+fn inspect_memory_row(window: slint::Weak<AssistantWindow>, generation: Arc<AtomicU64>, id: i64) {
+    let request_id = generation.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+    let dormant = window.upgrade().is_some_and(|ui| ui.get_memory_dormant());
+    let result_window = window.clone();
+    let _ = std::thread::Builder::new()
+        .name("desktop-memory-inspect".into())
+        .spawn(move || {
+            let target = if dormant {
+                MemoryTarget::Dormant
+            } else {
+                MemoryTarget::Active
+            };
+            let result = crate::ipc::request_with_approval(
+                &Request::MemoryInspect { id, target },
+                &mut |_, _| Ok(false),
+            );
+            let _ = result_window.upgrade_in_event_loop(move |ui| {
+                if generation.load(Ordering::Relaxed) != request_id
+                    || !ui.get_memory_open()
+                    || ui.get_memory_selected_id().as_str().parse::<i64>() != Ok(id)
+                    || ui.get_memory_dormant() != dormant
+                {
+                    return;
+                }
+                match result {
+                    Ok(Response::MemoryDetail { entry }) => ui.set_memory_detail(
+                        format!(
+                            "{} · {} · {} · {} · {}",
+                            entry.kind,
+                            entry.uncertainty,
+                            entry.user_preview,
+                            entry.storage_consent,
+                            entry.provenance
+                        )
+                        .into(),
+                    ),
+                    Ok(Response::Error { message }) => ui.set_memory_detail(message.into()),
+                    _ => ui.set_memory_detail("Full provenance unavailable.".into()),
+                }
+            });
+        });
+}
+
+fn memory_owner_control(
+    window: slint::Weak<AssistantWindow>,
+    generation: Arc<AtomicU64>,
+    request: Request,
+    expected_summary: String,
+    prefix: bool,
+    selected: Option<(i64, i64)>,
+    dormant: bool,
+) {
+    let request_id = generation.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+    if let Some(ui) = window.upgrade() {
+        ui.set_memory_busy(true);
+        ui.set_memory_status("".into());
+    }
+    let approval_window = window.clone();
+    let approval_generation = generation.clone();
+    let result_window = window.clone();
+    let spawn = std::thread::Builder::new().name("desktop-memory-control".into()).spawn(move || {
+        // Read a fresh epoch for reuse; a later grant change is rejected again
+        // inside the daemon after its one-use approval.
+        let request = match request {
+            Request::MemoryReuse { id, expected_revision, .. } => {
+                match crate::ipc::request_with_approval(&Request::ObservationStatus, &mut |_, _| Ok(false)) {
+                    Ok(Response::ObservationStatus { status }) => Request::MemoryReuse { id, expected_revision, expected_epoch: status.epoch },
+                    _ => {
+                        let _ = result_window.upgrade_in_event_loop(move |ui| {
+                            if generation.load(Ordering::Relaxed) == request_id { ui.set_memory_busy(false); ui.set_memory_status("Current grants unavailable.".into()); }
+                        });
+                        return;
+                    }
+                }
+            }
+            other => other,
+        };
+        let result = crate::ipc::request_with_approval(&request, &mut |_, summary| {
+            if approval_generation.load(Ordering::Relaxed) != request_id { return Ok(false); }
+            approve_visible_memory_action(&approval_window, summary, &expected_summary, prefix, selected, dormant)
+        });
+        let refreshed = if matches!(result, Ok(Response::MemoryCleared | Response::MemoryAllDeleted { .. } | Response::MemoryReused { .. })) {
+            Some(crate::ipc::request_with_approval(
+                &if dormant { Request::MemoryDormantList { before_id: None } } else { Request::MemoryList { before_id: None } },
+                &mut |_, _| Ok(false)))
+        } else { None };
+        let _ = result_window.upgrade_in_event_loop(move |ui| {
+            if generation.load(Ordering::Relaxed) != request_id || !ui.get_memory_open() || ui.get_memory_dormant() != dormant { return; }
+            ui.set_memory_busy(false);
+            match result {
+                Ok(Response::MemoryCleared) => ui.set_memory_status("Working context cleared. Stored records can still answer an explicit topic request.".into()),
+                Ok(Response::MemoryAllDeleted { .. }) => { ui.set_memory_status("All selected-store documents deleted; backups may retain bytes.".into()); ui.set_memory_detail("".into()); },
+                Ok(Response::MemoryReused { id }) => ui.set_memory_status(format!("Selected uncertain observation #{id} for the current grants.").into()),
+                Ok(Response::Error { message }) => ui.set_memory_status(message.into()),
+                Ok(_) => ui.set_memory_status("Unexpected memory response".into()),
+                Err(error) => ui.set_memory_status(format!("Memory unavailable: {error}").into()),
+            }
+            if let Some(Ok(Response::MemoryPage { entries, next_before_id })) = refreshed {
+                ui.set_memory_rows(memory_rows(entries));
+                ui.set_memory_next_before(next_before_id.map_or_else(String::new, |id| id.to_string()).into());
+                ui.set_memory_selected_id("".into());
+                ui.set_memory_selected_revision("".into());
+                ui.set_memory_selected_kind("".into());
+            }
+        });
+    });
+    if let Err(error) = spawn
+        && let Some(ui) = window.upgrade()
+    {
+        ui.set_memory_busy(false);
+        ui.set_memory_status(format!("Could not start memory control: {error}").into());
     }
 }
 
@@ -1030,9 +1194,87 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
         if let Some(ui) = delete_window.upgrade()
             && ui.get_inference_state() != "processing"
             && ui.get_inference_state() != "approval"
+            && let (Ok(id), Ok(revision)) = (
+                ui.get_memory_selected_id().to_string().parse::<i64>(),
+                ui.get_memory_selected_revision().to_string().parse::<i64>(),
+            )
+        {
+            delete_memory_row(
+                delete_window.clone(),
+                delete_generation.clone(),
+                id,
+                revision,
+            );
+        }
+    });
+
+    let inspect_window = window.as_weak();
+    let inspect_generation = memory_generation.clone();
+    window.on_inspect_memory(move || {
+        if let Some(ui) = inspect_window.upgrade()
             && let Ok(id) = ui.get_memory_selected_id().to_string().parse::<i64>()
         {
-            delete_memory_row(delete_window.clone(), delete_generation.clone(), id);
+            inspect_memory_row(inspect_window.clone(), inspect_generation.clone(), id);
+        }
+    });
+    let clear_window = window.as_weak();
+    let clear_generation = memory_generation.clone();
+    window.on_clear_memory(move || {
+        if clear_window.upgrade().is_some_and(|ui| !ui.get_memory_dormant()) {
+            memory_owner_control(clear_window.clone(), clear_generation.clone(), Request::MemoryClear,
+                "Clear active working context; stored documents remain available for explicit topic recall".into(), false, None, false);
+        }
+    });
+    let all_window = window.as_weak();
+    let all_generation = memory_generation.clone();
+    window.on_delete_all_memory(move || {
+        if let Some(ui) = all_window.upgrade() {
+            let dormant = ui.get_memory_dormant();
+            let target = if dormant {
+                MemoryTarget::Dormant
+            } else {
+                MemoryTarget::Active
+            };
+            let expected = if dormant {
+                "Delete all dormant memory.db documents and indexes"
+            } else {
+                "Delete all active context documents and indexes"
+            };
+            memory_owner_control(
+                all_window.clone(),
+                all_generation.clone(),
+                Request::MemoryDeleteAll { target },
+                expected.into(),
+                false,
+                None,
+                dormant,
+            );
+        }
+    });
+    let reuse_window = window.as_weak();
+    let reuse_generation = memory_generation.clone();
+    window.on_reuse_memory(move || {
+        if let Some(ui) = reuse_window.upgrade()
+            && !ui.get_memory_dormant()
+            && ui.get_memory_selected_kind() == "observation"
+            && let (Ok(id), Ok(revision)) = (
+                ui.get_memory_selected_id().to_string().parse::<i64>(),
+                ui.get_memory_selected_revision().to_string().parse::<i64>(),
+            )
+        {
+            memory_owner_control(
+                reuse_window.clone(),
+                reuse_generation.clone(),
+                Request::MemoryReuse {
+                    id,
+                    expected_revision: revision,
+                    expected_epoch: 0,
+                },
+                format!("Select prior uncertain observation #{id} r{revision}; Captured "),
+                true,
+                Some((id, revision)),
+                false,
+            );
         }
     });
 

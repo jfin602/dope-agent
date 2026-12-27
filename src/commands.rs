@@ -1,4 +1,6 @@
-use crate::protocol::{ObservationAction, ObservationScope, ObservationStatus, Request, Response};
+use crate::protocol::{
+    MemoryTarget, ObservationAction, ObservationScope, ObservationStatus, Request, Response,
+};
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::process::ExitCode;
 
@@ -18,8 +20,22 @@ fn confirm_live_grant(summary: &str, terminal: bool, input: &mut dyn BufRead) ->
 }
 
 pub fn ipc_action(request: Request) -> ExitCode {
-    let delete_id = match &request {
-        Request::MemoryDelete { id } => Some(*id),
+    let memory_approval = match &request {
+        Request::MemoryDelete { id } => Some(format!("Forget context document #{id}")),
+        Request::MemoryDormantDelete { id } => Some(format!("Forget dormant context document #{id}")),
+        Request::MemoryClear => Some("Clear active working context; stored documents remain available for explicit topic recall".into()),
+        Request::MemoryDeleteAll { target: MemoryTarget::Active } => Some("Delete all active context documents and indexes".into()),
+        Request::MemoryDeleteAll { target: MemoryTarget::Dormant } => Some("Delete all dormant memory.db documents and indexes".into()),
+        _ => None,
+    };
+    let reuse_prefix = match &request {
+        Request::MemoryReuse {
+            id,
+            expected_revision,
+            ..
+        } => Some(format!(
+            "Select prior uncertain observation #{id} r{expected_revision}; Captured "
+        )),
         _ => None,
     };
     let observation_grant = matches!(
@@ -30,9 +46,21 @@ pub fn ipc_action(request: Request) -> ExitCode {
         }
     );
     match crate::ipc::request_with_approval(&request, &mut |_, summary| {
-        if let Some(id) = delete_id {
-            if summary != format!("Forget context document #{id}") || !io::stdin().is_terminal() {
-                eprintln!("Forgetting context requires an interactive terminal confirmation.");
+        if let Some(expected) = &memory_approval {
+            if summary != expected || !io::stdin().is_terminal() {
+                eprintln!("Changing stored context requires an interactive terminal confirmation.");
+                return Ok(false);
+            }
+            eprint!("{summary}? Type yes to confirm: ");
+            io::stderr().flush()?;
+            let mut answer = String::new();
+            return Ok(io::stdin().read_line(&mut answer)? > 0 && answer.trim() == "yes");
+        }
+        if let Some(prefix) = &reuse_prefix {
+            if !summary.starts_with(prefix) || !io::stdin().is_terminal() {
+                eprintln!(
+                    "Prior observation selection requires an interactive terminal confirmation."
+                );
                 return Ok(false);
             }
             eprint!("{summary}? Type yes to confirm: ");
@@ -91,10 +119,11 @@ pub fn ipc_action(request: Request) -> ExitCode {
             }
             for entry in entries {
                 println!(
-                    "#{}  {}  {} r{} {}{}{}\n  User: {}\n  Answer: {}",
+                    "#{}  {}  {} ({}) r{} {}{}{}\n  Text: {}\n  Answer: {}\n  Scope: {}; uncertainty: {}; storage: {}\n  Origin: {}",
                     entry.id,
                     entry.created_at,
                     entry.source,
+                    entry.kind,
                     entry.revision,
                     entry.lifecycle,
                     if entry.tool_backed {
@@ -106,12 +135,59 @@ pub fn ipc_action(request: Request) -> ExitCode {
                         .source_id
                         .map_or_else(String::new, |id| format!("  corrects #{id}")),
                     entry.user_preview,
-                    entry.answer_preview
+                    entry.answer_preview,
+                    entry.scope,
+                    entry.uncertainty,
+                    entry.storage_consent,
+                    entry.provenance,
                 );
             }
             if let Some(id) = next_before_id {
-                println!("More: dope-agent memory list {id}");
+                let target = if matches!(request, Request::MemoryDormantList { .. }) {
+                    "dormant list"
+                } else {
+                    "list"
+                };
+                println!("More: dope-agent memory {target} {id}");
             }
+            ExitCode::SUCCESS
+        }
+
+        Ok(Response::MemoryDetail { entry }) => {
+            println!(
+                "#{} {} r{} {} ({})\n  Text: {}\n  Scope: {}; uncertainty: {}; storage: {}\n  Origin: {}",
+                entry.id,
+                entry.kind,
+                entry.revision,
+                entry.lifecycle,
+                entry.created_at,
+                entry.user_preview,
+                entry.scope,
+                entry.uncertainty,
+                entry.storage_consent,
+                entry.provenance
+            );
+            ExitCode::SUCCESS
+        }
+
+        Ok(Response::MemoryCleared) => {
+            println!(
+                "Cleared active working context. Stored documents remain available for explicit topic recall."
+            );
+            ExitCode::SUCCESS
+        }
+
+        Ok(Response::MemoryAllDeleted { target }) => {
+            println!(
+                "Deleted all {target:?} context documents and indexes. SQLite backups and filesystem remnants may retain old bytes."
+            );
+            ExitCode::SUCCESS
+        }
+
+        Ok(Response::MemoryReused { id }) => {
+            println!(
+                "Selected uncertain observation #{id} for this live grant. Its original origin remains unchanged."
+            );
             ExitCode::SUCCESS
         }
 
@@ -205,6 +281,20 @@ pub fn memory_delete(id: i64) -> ExitCode {
     ipc_action(Request::MemoryDelete { id })
 }
 
+pub fn memory_reuse(id: i64, expected_revision: i64) -> ExitCode {
+    let status =
+        crate::ipc::request_with_approval(&Request::ObservationStatus, &mut |_, _| Ok(false));
+    let Ok(Response::ObservationStatus { status }) = status else {
+        eprintln!("Could not read the current screen and storage grants.");
+        return ExitCode::FAILURE;
+    };
+    ipc_action(Request::MemoryReuse {
+        id,
+        expected_revision,
+        expected_epoch: status.epoch,
+    })
+}
+
 pub fn version() {
     println!("Dope Agent v{}", env!("CARGO_PKG_VERSION"));
 }
@@ -219,9 +309,14 @@ pub fn help() {
             "ask --file <path> <message>  Ask about a selected file\n",
             "ask --private <message>      Ask one isolated private turn\n",
             "memory list [before-id]  Show bounded context previews\n",
-            "memory search <query>    Search active user evidence\n",
+            "memory search <query>    Search active context, including uncertain records\n",
+            "memory inspect <id>     Show source, scope, uncertainty and provenance\n",
             "memory correct <id> <revision> <claim>  Correct a source document\n",
-            "memory delete <id>     Forget a document and dependent corrections (confirmation required)\n",
+            "memory delete <id>     Forget a document and dependent records (confirmation required)\n",
+            "memory clear           Clear implicit recent context; explicit topic recall can still find stored records\n",
+            "memory delete-all      Delete all documents and indexes in the active store\n",
+            "memory reuse <id> <revision>  Explicitly select one prior uncertain observation under current grants\n",
+            "memory dormant list|search|inspect|delete|delete-all  Inspect or delete an existing memory.db while persistence is off\n",
             "voice status            Show configured local speech capability\n",
             "voice probe <wav>       Probe STT/TTS without microphone or playback\n",
             "observe status         Show live screen permission\n",

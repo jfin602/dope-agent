@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::{
     Arc, LazyLock, Mutex,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
 };
 use std::{error::Error, io};
 
@@ -60,56 +60,171 @@ struct AskMode {
     private: bool,
 }
 
-pub(crate) fn memory_list(config: &AgentConfig, before_id: Option<i64>) -> io::Result<Response> {
-    let engine = config
-        .engine
-        .lock()
-        .map_err(|_| io::Error::other("Context engine lock poisoned"))?;
-    let (documents, next_before_id) = engine.list_page(before_id)?;
-    let entries = documents.into_iter().map(memory_entry).collect();
-    Ok(Response::MemoryPage {
-        entries,
-        next_before_id,
-    })
+/// An answer carries the context generation it was made against. IPC checks
+/// this again while holding the deletion fence before delivering a final reply.
+pub(crate) struct AskOutcome {
+    pub(crate) text: String,
+    pub(crate) authority_epoch: u64,
 }
 
-fn memory_entry(document: MemoryDocument) -> crate::protocol::MemoryEntry {
+pub(crate) fn deliver_ask_if_current(
+    config: &AgentConfig,
+    authority_epoch: u64,
+    deliver: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    let _emission = config
+        .emission_fence
+        .lock()
+        .map_err(|_| io::Error::other("Answer emission state poisoned"))?;
+    let current = config
+        .engine
+        .lock()
+        .map_err(|_| io::Error::other("Context engine lock poisoned"))?
+        .authority_epoch();
+    if current != authority_epoch {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "Context changed before final answer delivery",
+        ));
+    }
+    deliver()
+}
+
+/// Dormant operations always open the configured existing file. They never
+/// hydrate it into the active transient engine or create a missing store.
+fn with_owner_engine<T>(
+    config: &AgentConfig,
+    dormant: bool,
+    action: impl FnOnce(&mut ContextEngine) -> io::Result<T>,
+) -> io::Result<T> {
+    if dormant {
+        if config.memory_enabled {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Dormant memory is available only while persistence is disabled",
+            ));
+        }
+        let mut engine = ContextEngine::open_existing_at(&config.memory_path)?;
+        action(&mut engine)
+    } else {
+        let mut engine = config
+            .engine
+            .lock()
+            .map_err(|_| io::Error::other("Context engine lock poisoned"))?;
+        action(&mut engine)
+    }
+}
+
+fn storage_consent(config: &AgentConfig, dormant: bool) -> io::Result<String> {
+    if dormant {
+        return Ok("dormant; inspection only".into());
+    }
+    let status = config
+        .observation
+        .lock()
+        .map_err(|_| io::Error::other("Observation state unavailable"))?
+        .status()?;
+    Ok(format!(
+        "{:?}; retained records remain inspectable",
+        status.storage_phase
+    ))
+}
+
+pub(crate) fn memory_list_at(
+    config: &AgentConfig,
+    before_id: Option<i64>,
+    dormant: bool,
+) -> io::Result<Response> {
+    let (documents, next_before_id) =
+        with_owner_engine(config, dormant, |engine| engine.list_page(before_id))?;
+    let consent = storage_consent(config, dormant)?;
+    let entries = documents
+        .into_iter()
+        .map(|document| memory_entry(document, &consent, false))
+        .collect();
+    bounded_memory_page(entries, next_before_id, true)
+}
+
+pub(crate) fn memory_list(config: &AgentConfig, before_id: Option<i64>) -> io::Result<Response> {
+    memory_list_at(config, before_id, false)
+}
+
+fn memory_entry(
+    document: MemoryDocument,
+    consent: &str,
+    full: bool,
+) -> crate::protocol::MemoryEntry {
     crate::protocol::MemoryEntry {
         id: document.id,
         created_at: preview(&document.created_at, 32),
-        user_preview: preview(&document.text, 48),
+        user_preview: preview(&document.text, if full { 1024 } else { 48 }),
         answer_preview: preview(&document.answer, 48),
         tool_backed: document.tool_backed,
         source: document.source.into(),
         source_id: document.source_id,
         revision: document.revision,
         lifecycle: document.lifecycle,
+        kind: document.kind,
+        uncertainty: document.uncertainty,
+        scope: document.scope,
+        provenance: preview(&document.provenance, if full { 1024 } else { 48 }),
+        storage_consent: consent.into(),
     }
 }
 
-pub(crate) fn memory_search(config: &AgentConfig, query: &str) -> io::Result<Response> {
-    let engine = config
-        .engine
-        .lock()
-        .map_err(|_| io::Error::other("Context engine lock poisoned"))?;
-    let entries = engine
-        .search_recall(query, true)?
+/// The ten-row storage page is an upper bound. Escaped Unicode and the new
+/// provenance fields can enlarge JSON, so trim at a whole-row boundary and
+/// return the last visible ID as the continuation cursor.
+fn bounded_memory_page(
+    mut entries: Vec<crate::protocol::MemoryEntry>,
+    mut next_before_id: Option<i64>,
+    paged: bool,
+) -> io::Result<Response> {
+    loop {
+        let page = Response::MemoryPage {
+            entries: entries.clone(),
+            next_before_id,
+        };
+        let bytes = serde_json::to_vec(&page).map_err(io::Error::other)?;
+        if bytes.len() < crate::ipc::MAX_FRAME_BYTES {
+            return Ok(page);
+        }
+        if entries.len() <= 1 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "One memory row exceeds the IPC frame",
+            ));
+        }
+        entries.pop();
+        if paged {
+            next_before_id = entries.last().map(|entry| entry.id);
+        }
+    }
+}
+
+pub(crate) fn memory_search_at(
+    config: &AgentConfig,
+    query: &str,
+    dormant: bool,
+) -> io::Result<Response> {
+    let documents = with_owner_engine(config, dormant, |engine| engine.owner_search(query))?;
+    let consent = storage_consent(config, dormant)?;
+    let entries = documents
         .into_iter()
-        .map(|item| crate::protocol::MemoryEntry {
-            id: item.id,
-            created_at: preview(&item.created_at, 32),
-            user_preview: preview(&item.request, 48),
-            answer_preview: String::new(),
-            tool_backed: item.tool_backed,
-            source: item.source.into(),
-            source_id: item.source_id,
-            revision: item.revision,
-            lifecycle: "active".into(),
-        })
+        .map(|document| memory_entry(document, &consent, false))
         .collect();
-    Ok(Response::MemoryPage {
-        entries,
-        next_before_id: None,
+    bounded_memory_page(entries, None, false)
+}
+
+pub(crate) fn memory_search(config: &AgentConfig, query: &str) -> io::Result<Response> {
+    memory_search_at(config, query, false)
+}
+
+pub(crate) fn memory_inspect(config: &AgentConfig, id: i64, dormant: bool) -> io::Result<Response> {
+    let document = with_owner_engine(config, dormant, |engine| engine.inspect_document(id))?;
+    let consent = storage_consent(config, dormant)?;
+    Ok(Response::MemoryDetail {
+        entry: memory_entry(document, &consent, true),
     })
 }
 
@@ -119,11 +234,32 @@ pub(crate) fn memory_correct(
     expected_revision: i64,
     claim: &str,
 ) -> io::Result<Response> {
-    let id = config
+    let kind = config
         .engine
         .lock()
         .map_err(|_| io::Error::other("Context engine lock poisoned"))?
-        .correct(source_id, expected_revision, claim)?;
+        .inspect_document(source_id)?
+        .kind;
+    let id = if matches!(kind.as_str(), "episode" | "knowledge" | "task") {
+        // Keep the policy lock through this short transaction so revocation
+        // cannot race a screen-derived correction into the store.
+        let mut policy = config
+            .observation
+            .lock()
+            .map_err(|_| io::Error::other("Observation state unavailable"))?;
+        let storage = policy.storage_lease(config.memory_enabled, false).ok();
+        config
+            .engine
+            .lock()
+            .map_err(|_| io::Error::other("Context engine lock poisoned"))?
+            .correct_derived(source_id, expected_revision, claim, storage.as_ref())?
+    } else {
+        config
+            .engine
+            .lock()
+            .map_err(|_| io::Error::other("Context engine lock poisoned"))?
+            .correct(source_id, expected_revision, claim)?
+    };
     Ok(Response::MemoryCorrected {
         source_id,
         id,
@@ -131,13 +267,115 @@ pub(crate) fn memory_correct(
     })
 }
 
+pub(crate) fn memory_delete_at(
+    config: &AgentConfig,
+    id: i64,
+    dormant: bool,
+) -> io::Result<Response> {
+    with_owner_engine(config, dormant, |engine| engine.forget(id))?;
+    Ok(Response::MemoryDeleted { id })
+}
+
 pub(crate) fn memory_delete(config: &AgentConfig, id: i64) -> io::Result<Response> {
+    memory_delete_at(config, id, false)
+}
+
+pub(crate) fn memory_clear(config: &AgentConfig) -> io::Result<Response> {
     config
+        .observation
+        .lock()
+        .map_err(|_| io::Error::other("Observation state unavailable"))?
+        .invalidate_work()?;
+    with_owner_engine(config, false, |engine| engine.clear_working_context())?;
+    Ok(Response::MemoryCleared)
+}
+
+pub(crate) fn memory_delete_all(config: &AgentConfig, dormant: bool) -> io::Result<Response> {
+    if !dormant {
+        let _emission = config
+            .emission_fence
+            .lock()
+            .map_err(|_| io::Error::other("Answer emission state poisoned"))?;
+        // Keep turn admission closed through the transaction. An Ask that was
+        // already admitted is cancelled; a new one can only snapshot the
+        // emptied engine after this lock is released. Each Ask takes this same
+        // lock through its short commit, so no stale answer can cross deletion.
+        let turns = TURNS
+            .lock()
+            .map_err(|_| io::Error::other("Turn state poisoned"))?;
+        cancel_active_store_turns(&turns, config);
+        config
+            .observation
+            .lock()
+            .map_err(|_| io::Error::other("Observation state unavailable"))?
+            .invalidate_work()?;
+        with_owner_engine(config, false, |engine| engine.delete_all())?;
+        drop(turns);
+    } else {
+        with_owner_engine(config, true, |engine| engine.delete_all())?;
+    }
+    Ok(Response::MemoryAllDeleted {
+        target: if dormant {
+            crate::protocol::MemoryTarget::Dormant
+        } else {
+            crate::protocol::MemoryTarget::Active
+        },
+    })
+}
+
+/// Re-identify the selected window outside locks, then hold the live policy
+/// lock only across the bounded provenance transaction. A changed grant fails.
+pub(crate) fn memory_reuse(
+    config: &AgentConfig,
+    id: i64,
+    expected_revision: i64,
+    expected_epoch: u64,
+) -> io::Result<Response> {
+    if !config.memory_enabled || id <= 0 || expected_revision <= 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Prior observation reuse requires active persistent memory",
+        ));
+    }
+    let capture = {
+        let mut policy = config
+            .observation
+            .lock()
+            .map_err(|_| io::Error::other("Observation state unavailable"))?;
+        let status = policy.status()?;
+        if status.epoch != expected_epoch {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Observation grant changed",
+            ));
+        }
+        let scope = status
+            .scope
+            .ok_or_else(|| io::Error::new(io::ErrorKind::PermissionDenied, "No selected window"))?;
+        policy.lease(&scope)?
+    };
+    let current = config
+        .screen_source
+        .identify(capture.identity.id, &capture.excluded_apps)?;
+    if current != capture.identity {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Selected window identity changed",
+        ));
+    }
+    let mut policy = config
+        .observation
+        .lock()
+        .map_err(|_| io::Error::other("Observation state unavailable"))?;
+    policy.validate(&capture)?;
+    let storage = policy.storage_lease(config.memory_enabled, false)?;
+    policy.validate_storage_lease(&storage, config.memory_enabled, false)?;
+    let mut engine = config
         .engine
         .lock()
-        .map_err(|_| io::Error::other("Context engine lock poisoned"))?
-        .forget(id)?;
-    Ok(Response::MemoryDeleted { id })
+        .map_err(|_| io::Error::other("Context engine lock poisoned"))?;
+    engine.select_prior_observation(id, expected_revision, &capture, &storage)?;
+    Ok(Response::MemoryReused { id })
 }
 
 fn preview(text: &str, max_bytes: usize) -> String {
@@ -175,6 +413,7 @@ pub(crate) fn ask_with_file(
     })
 }
 
+#[cfg(test)]
 pub(crate) fn ask_selected(
     config: &AgentConfig,
     prompt: &str,
@@ -182,7 +421,17 @@ pub(crate) fn ask_selected(
     write_path: Option<&Path>,
     confirm: &mut dyn FnMut(&str) -> io::Result<bool>,
 ) -> AgentResult<String> {
-    ask_selected_context(
+    ask_selected_outcome(config, prompt, read_path, write_path, confirm).map(|reply| reply.text)
+}
+
+pub(crate) fn ask_selected_outcome(
+    config: &AgentConfig,
+    prompt: &str,
+    read_path: Option<&Path>,
+    write_path: Option<&Path>,
+    confirm: &mut dyn FnMut(&str) -> io::Result<bool>,
+) -> AgentResult<AskOutcome> {
+    ask_selected_inner(
         config,
         prompt,
         read_path,
@@ -196,6 +445,7 @@ pub(crate) fn ask_selected(
     )
 }
 
+#[cfg(test)]
 pub(crate) fn ask_private(
     config: &AgentConfig,
     prompt: &str,
@@ -203,6 +453,16 @@ pub(crate) fn ask_private(
     write_path: Option<&Path>,
     confirm: &mut dyn FnMut(&str) -> io::Result<bool>,
 ) -> AgentResult<String> {
+    ask_private_outcome(config, prompt, read_path, write_path, confirm).map(|reply| reply.text)
+}
+
+pub(crate) fn ask_private_outcome(
+    config: &AgentConfig,
+    prompt: &str,
+    read_path: Option<&Path>,
+    write_path: Option<&Path>,
+    confirm: &mut dyn FnMut(&str) -> io::Result<bool>,
+) -> AgentResult<AskOutcome> {
     ask_selected_inner(
         config,
         prompt,
@@ -216,15 +476,6 @@ pub(crate) fn ask_private(
     )
 }
 
-pub(crate) fn ask_selected_context(
-    config: &AgentConfig,
-    prompt: &str,
-    selection: TurnSelection<'_>,
-    confirm: &mut dyn FnMut(&str) -> io::Result<bool>,
-) -> AgentResult<String> {
-    ask_selected_inner(config, prompt, selection, None, confirm, &mut |_| Ok(()))
-}
-
 #[cfg(test)]
 pub(crate) fn ask_selected_stream(
     config: &AgentConfig,
@@ -235,7 +486,22 @@ pub(crate) fn ask_selected_stream(
     confirm: &mut dyn FnMut(&str) -> io::Result<bool>,
     on_answer: &mut dyn FnMut(&str) -> io::Result<()>,
 ) -> AgentResult<String> {
-    ask_selected_stream_context(
+    ask_selected_stream_outcome(
+        config, turn_id, prompt, read_path, write_path, confirm, on_answer,
+    )
+    .map(|reply| reply.text)
+}
+
+pub(crate) fn ask_selected_stream_outcome(
+    config: &AgentConfig,
+    turn_id: u64,
+    prompt: &str,
+    read_path: Option<&Path>,
+    write_path: Option<&Path>,
+    confirm: &mut dyn FnMut(&str) -> io::Result<bool>,
+    on_answer: &mut dyn FnMut(&str) -> io::Result<()>,
+) -> AgentResult<AskOutcome> {
+    ask_selected_inner(
         config,
         turn_id,
         prompt,
@@ -250,6 +516,7 @@ pub(crate) fn ask_selected_stream(
     )
 }
 
+#[cfg(test)]
 pub(crate) fn ask_private_stream(
     config: &AgentConfig,
     turn_id: u64,
@@ -259,6 +526,21 @@ pub(crate) fn ask_private_stream(
     confirm: &mut dyn FnMut(&str) -> io::Result<bool>,
     on_answer: &mut dyn FnMut(&str) -> io::Result<()>,
 ) -> AgentResult<String> {
+    ask_private_stream_outcome(
+        config, turn_id, prompt, read_path, write_path, confirm, on_answer,
+    )
+    .map(|reply| reply.text)
+}
+
+pub(crate) fn ask_private_stream_outcome(
+    config: &AgentConfig,
+    turn_id: u64,
+    prompt: &str,
+    read_path: Option<&Path>,
+    write_path: Option<&Path>,
+    confirm: &mut dyn FnMut(&str) -> io::Result<bool>,
+    on_answer: &mut dyn FnMut(&str) -> io::Result<()>,
+) -> AgentResult<AskOutcome> {
     ask_selected_inner(
         config,
         prompt,
@@ -284,7 +566,7 @@ pub(crate) fn grounded_ask_stream(
     expected_epoch: u64,
     on_stage: &mut dyn FnMut(ObservationPhase) -> io::Result<()>,
 ) -> AgentResult<String> {
-    let turn = TurnLease::start(turn_id)?;
+    let turn = TurnLease::start_for_config(turn_id, config)?;
     let cancelled = Some(turn.cancelled.as_ref());
     let mut reasoning = config.reasoning.enter(WorkKind::Interactive, cancelled)?;
     ensure_active(cancelled)?;
@@ -439,10 +721,13 @@ fn ask_selected_inner(
     mode: AskMode,
     confirm: &mut dyn FnMut(&str) -> io::Result<bool>,
     on_answer: &mut dyn FnMut(&str) -> io::Result<()>,
-) -> AgentResult<String> {
+) -> AgentResult<AskOutcome> {
     let AskMode { turn_id, private } = mode;
-    let lease = turn_id.map(TurnLease::start).transpose()?;
-    let cancelled = lease.as_ref().map(|lease| lease.cancelled.as_ref());
+    let lease = match turn_id {
+        Some(id) => TurnLease::start_for_config(id, config)?,
+        None => TurnLease::start_internal(config)?,
+    };
+    let cancelled = Some(lease.cancelled.as_ref());
     let mut reasoning = config.reasoning.enter(WorkKind::Interactive, cancelled)?;
     ensure_active(cancelled)?;
     // This instance is scoped to one request and cannot see or mutate normal records.
@@ -505,9 +790,16 @@ fn ask_selected_inner(
             let clarification =
                 "Which topic do you mean? Please name it so I can use the right context.";
             if turn_id.is_some() {
-                on_answer(clarification)?;
+                emit_while_active(config, cancelled, on_answer, clarification)?;
             }
-            return Ok(clarification.into());
+            let authority_epoch = match epoch {
+                Some(epoch) => epoch,
+                None => active_authority_epoch(config)?,
+            };
+            return Ok(AskOutcome {
+                text: clarification.into(),
+                authority_epoch,
+            });
         }
         let history = AgentContext::from_stored(projection.exchanges)
             .with_activity_relation(projection.relation);
@@ -564,15 +856,9 @@ fn ask_selected_inner(
         )?
     };
     // Hold cancellation out of the short commit section so a completed pair is never half-cancelled.
-    let _commit_guard = if turn_id.is_some() {
-        Some(
-            TURNS
-                .lock()
-                .map_err(|_| io::Error::other("Turn state poisoned"))?,
-        )
-    } else {
-        None
-    };
+    let _commit_guard = TURNS
+        .lock()
+        .map_err(|_| io::Error::other("Turn state poisoned"))?;
     if cancelled.is_some_and(|flag| flag.load(Ordering::Acquire)) {
         let actions = answer
             .lines()
@@ -587,9 +873,10 @@ fn ask_selected_inner(
         )
         .into());
     }
-    if persistable {
+    let authority_epoch = if persistable {
         if let Some(engine) = private_engine.as_mut() {
             engine.commit_exchange(prompt, &answer, tool_turn)?;
+            active_authority_epoch(config)?
         } else {
             let mut engine = config
                 .engine
@@ -605,9 +892,23 @@ fn ask_selected_inner(
             engine
                 .commit_exchange(prompt, &answer, tool_turn)
                 .map_err(|error| io::Error::other(format!("Context commit failed: {error}")))?;
+            engine.authority_epoch()
         }
-    }
-    Ok(answer)
+    } else {
+        snapshot_epoch.unwrap_or(active_authority_epoch(config)?)
+    };
+    Ok(AskOutcome {
+        text: answer,
+        authority_epoch,
+    })
+}
+
+fn active_authority_epoch(config: &AgentConfig) -> io::Result<u64> {
+    Ok(config
+        .engine
+        .lock()
+        .map_err(|_| io::Error::other("Context engine lock poisoned"))?
+        .authority_epoch())
 }
 
 fn tool_relevance(prompt: &str) -> (bool, bool) {
@@ -805,7 +1106,7 @@ fn run_agent_with_status(
                         &mut |delta| {
                             if !final_only {
                                 emitted = true;
-                                on_answer(delta)?;
+                                emit_while_active(config, options.cancelled, on_answer, delta)?;
                             }
                             Ok(())
                         },
@@ -1081,19 +1382,50 @@ fn run_read_agent(
 
 #[derive(Default)]
 struct TurnTracker {
-    active: HashMap<u64, Arc<AtomicBool>>,
+    active: HashMap<u64, TrackedTurn>,
     settled: VecDeque<u64>,
 }
 
+struct TrackedTurn {
+    cancelled: Arc<AtomicBool>,
+    engine_key: usize,
+}
+
 static TURNS: LazyLock<Mutex<TurnTracker>> = LazyLock::new(|| Mutex::new(TurnTracker::default()));
+static NEXT_INTERNAL_TURN: AtomicU64 = AtomicU64::new(1 << 63);
+
+fn next_internal_turn_id() -> u64 {
+    NEXT_INTERNAL_TURN.fetch_add(1, Ordering::Relaxed)
+}
+
+fn cancel_active_store_turns(turns: &TurnTracker, config: &AgentConfig) {
+    let engine_key = Arc::as_ptr(&config.engine) as usize;
+    for turn in turns
+        .active
+        .values()
+        .filter(|turn| turn.engine_key == engine_key)
+    {
+        turn.cancelled.store(true, Ordering::Release);
+    }
+}
 
 struct TurnLease {
     id: u64,
     cancelled: Arc<AtomicBool>,
+    record_settled: bool,
 }
 
 impl TurnLease {
+    #[cfg(test)]
     fn start(id: u64) -> io::Result<Self> {
+        Self::start_with_key(id, 0)
+    }
+
+    fn start_for_config(id: u64, config: &AgentConfig) -> io::Result<Self> {
+        Self::start_with_key(id, Arc::as_ptr(&config.engine) as usize)
+    }
+
+    fn start_with_key(id: u64, engine_key: usize) -> io::Result<Self> {
         let mut turns = TURNS
             .lock()
             .map_err(|_| io::Error::other("Turn state poisoned"))?;
@@ -1101,8 +1433,24 @@ impl TurnLease {
             return Err(io::Error::other("Invalid or occupied turn ID"));
         }
         let cancelled = Arc::new(AtomicBool::new(false));
-        turns.active.insert(id, cancelled.clone());
-        Ok(Self { id, cancelled })
+        turns.active.insert(
+            id,
+            TrackedTurn {
+                cancelled: cancelled.clone(),
+                engine_key,
+            },
+        );
+        Ok(Self {
+            id,
+            cancelled,
+            record_settled: true,
+        })
+    }
+
+    fn start_internal(config: &AgentConfig) -> io::Result<Self> {
+        let mut lease = Self::start_for_config(next_internal_turn_id(), config)?;
+        lease.record_settled = false;
+        Ok(lease)
     }
 }
 
@@ -1110,6 +1458,7 @@ impl Drop for TurnLease {
     fn drop(&mut self) {
         if let Ok(mut turns) = TURNS.lock()
             && turns.active.remove(&self.id).is_some()
+            && self.record_settled
         {
             turns.settled.push_back(self.id);
             if turns.settled.len() > 16 {
@@ -1123,8 +1472,8 @@ pub(crate) fn cancel_turn(id: u64) -> TurnState {
     let Ok(turns) = TURNS.lock() else {
         return TurnState::Unknown;
     };
-    if let Some(cancelled) = turns.active.get(&id) {
-        cancelled.store(true, Ordering::Release);
+    if let Some(turn) = turns.active.get(&id) {
+        turn.cancelled.store(true, Ordering::Release);
         TurnState::CancelRequested
     } else if turns.settled.contains(&id) {
         TurnState::Settled
@@ -1137,8 +1486,8 @@ pub(crate) fn turn_status(id: u64) -> TurnState {
     let Ok(turns) = TURNS.lock() else {
         return TurnState::Unknown;
     };
-    if let Some(cancelled) = turns.active.get(&id) {
-        if cancelled.load(Ordering::Acquire) {
+    if let Some(turn) = turns.active.get(&id) {
+        if turn.cancelled.load(Ordering::Acquire) {
             TurnState::CancelRequested
         } else {
             TurnState::Active
@@ -1159,6 +1508,22 @@ fn ensure_active(cancelled: Option<&AtomicBool>) -> io::Result<()> {
     } else {
         Ok(())
     }
+}
+
+/// Serialize a streamed answer chunk with delete-all's turn-admission fence.
+/// No engine lock is held while the client receives the chunk.
+fn emit_while_active(
+    config: &AgentConfig,
+    cancelled: Option<&AtomicBool>,
+    on_answer: &mut dyn FnMut(&str) -> io::Result<()>,
+    text: &str,
+) -> io::Result<()> {
+    let _emission = config
+        .emission_fence
+        .lock()
+        .map_err(|_| io::Error::other("Answer emission state poisoned"))?;
+    ensure_active(cancelled)?;
+    on_answer(text)
 }
 
 #[cfg(test)]
@@ -1258,6 +1623,8 @@ mod tests {
             stream_reasoning_effort: None,
             budget: ContextBudget::new(65536, 512, 512),
             memory_enabled: false,
+            memory_path: std::path::PathBuf::from("/nonexistent/unused-memory.db"),
+            emission_fence: Arc::new(Mutex::new(())),
             engine: std::sync::Arc::new(Mutex::new(
                 crate::context::engine::ContextEngine::transient().unwrap(),
             )),
@@ -1273,10 +1640,171 @@ mod tests {
     fn enabled_config(listener: &TcpListener, path: &Path) -> AgentConfig {
         let mut config = test_config(listener);
         config.memory_enabled = true;
+        config.memory_path = path.to_path_buf();
         config.engine = std::sync::Arc::new(Mutex::new(
             crate::context::engine::ContextEngine::open_at(path).unwrap(),
         ));
         config
+    }
+
+    #[test]
+    fn clear_survives_restart_and_next_fake_prompt_omits_old_implicit_context() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let path = dir.path().join("memory.db");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let config = enabled_config(&listener, &path);
+        config
+            .engine
+            .lock()
+            .unwrap()
+            .commit_exchange("The garden badge is violet", "old assistant reply", false)
+            .unwrap();
+        assert_eq!(memory_clear(&config).unwrap(), Response::MemoryCleared);
+        drop(config);
+        let restarted = enabled_config(&listener, &path);
+        assert!(
+            restarted
+                .engine
+                .lock()
+                .unwrap()
+                .recent_exchanges()
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            restarted
+                .engine
+                .lock()
+                .unwrap()
+                .search_recall("garden", true)
+                .unwrap()
+                .len(),
+            1
+        );
+        let server = thread::spawn(move || {
+            let (mut first, _) = listener.accept().unwrap();
+            let first_body = mock_request(&mut first).to_string();
+            assert!(!first_body.contains("violet"));
+            assert!(!first_body.contains("old assistant reply"));
+            mock_response(
+                &mut first,
+                "200 OK",
+                &text_reply("fresh answer").to_string(),
+            );
+            let (mut second, _) = listener.accept().unwrap();
+            let second_body = mock_request(&mut second).to_string();
+            assert!(second_body.contains("violet"));
+            assert!(!second_body.contains("old assistant reply"));
+            mock_response(
+                &mut second,
+                "200 OK",
+                &text_reply("recalled answer").to_string(),
+            );
+        });
+        assert_eq!(
+            ask(&restarted, "What is happening now?").unwrap(),
+            "fresh answer"
+        );
+        assert_eq!(
+            ask(&restarted, "Recall the garden badge").unwrap(),
+            "recalled answer"
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn delete_all_cancels_inflight_ask_before_old_answer_can_surface() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let config = Arc::new(test_config(&listener));
+        config
+            .engine
+            .lock()
+            .unwrap()
+            .commit_exchange("old context", "old reply", false)
+            .unwrap();
+        let (received_tx, received_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let server = thread::spawn(move || {
+            let (mut wire, _) = listener.accept().unwrap();
+            let _ = mock_request(&mut wire);
+            received_tx.send(()).unwrap();
+            release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            mock_response(&mut wire, "200 OK", &text_reply("stale answer").to_string());
+        });
+        let ask_config = Arc::clone(&config);
+        let ask_thread = thread::spawn(move || ask(&ask_config, "new question"));
+        received_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(
+            memory_delete_all(&config, false).unwrap(),
+            Response::MemoryAllDeleted {
+                target: crate::protocol::MemoryTarget::Active,
+            }
+        );
+        release_tx.send(()).unwrap();
+        assert!(ask_thread.join().unwrap().is_err());
+        server.join().unwrap();
+        assert!(
+            config
+                .engine
+                .lock()
+                .unwrap()
+                .list_page(None)
+                .unwrap()
+                .0
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn delete_all_discards_stream_chunks_arriving_after_the_transaction() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let config = Arc::new(test_config(&listener));
+        config
+            .engine
+            .lock()
+            .unwrap()
+            .commit_exchange("old context", "old reply", false)
+            .unwrap();
+        let (received_tx, received_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let server = thread::spawn(move || {
+            let (mut wire, _) = listener.accept().unwrap();
+            let _ = mock_request(&mut wire);
+            received_tx.send(()).unwrap();
+            release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let event = serde_json::json!({"choices":[{"index":0,"delta":{"content":"stale chunk"},"finish_reason":"stop"}]});
+            let payload = format!("data: {event}\n\ndata: [DONE]\n\n");
+            let _ = write!(
+                wire,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                payload.len()
+            );
+        });
+        let ask_config = Arc::clone(&config);
+        let ask_thread = thread::spawn(move || {
+            let mut chunks = String::new();
+            let result = ask_selected_stream(
+                &ask_config,
+                96_500,
+                "new question",
+                None,
+                None,
+                &mut |_| Ok(false),
+                &mut |chunk| {
+                    chunks.push_str(chunk);
+                    Ok(())
+                },
+            );
+            (result.is_err(), chunks)
+        });
+        received_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        memory_delete_all(&config, false).unwrap();
+        release_tx.send(()).unwrap();
+        let (failed, chunks) = ask_thread.join().unwrap();
+        assert!(failed);
+        assert!(chunks.is_empty());
+        server.join().unwrap();
     }
 
     #[test]
@@ -2189,6 +2717,51 @@ mod tests {
     }
 
     #[test]
+    fn delete_all_blocks_finished_answers_before_both_final_delivery_paths() {
+        for streaming in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let config = test_config(&listener);
+            let server = thread::spawn(move || {
+                let (mut wire, _) = listener.accept().unwrap();
+                let _request = mock_request(&mut wire);
+                if streaming {
+                    let body = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"old answer\"}}]}\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+                    write!(wire, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+                } else {
+                    mock_response(&mut wire, "200 OK", &text_reply("old answer").to_string());
+                }
+            });
+            let reply = if streaming {
+                ask_selected_stream_outcome(
+                    &config,
+                    90_500,
+                    "Explain the garden",
+                    None,
+                    None,
+                    &mut |_| panic!("No approval expected"),
+                    &mut |_| Ok(()),
+                )
+            } else {
+                ask_selected_outcome(&config, "Explain the garden", None, None, &mut |_| {
+                    panic!("No approval expected")
+                })
+            }
+            .unwrap();
+            server.join().unwrap();
+            assert_eq!(reply.text, "old answer");
+            memory_delete_all(&config, false).unwrap();
+            let mut delivered = false;
+            let error = deliver_ask_if_current(&config, reply.authority_epoch, || {
+                delivered = true;
+                Ok(())
+            })
+            .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+            assert!(!delivered);
+        }
+    }
+
+    #[test]
     fn complete_invalid_response_releases_lane_but_cut_off_transport_does_not() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let config = test_config(&listener);
@@ -2445,6 +3018,8 @@ mod tests {
             stream_reasoning_effort: None,
             budget: ContextBudget::new(65536, 512, 512),
             memory_enabled: false,
+            memory_path: std::path::PathBuf::from("/nonexistent/unused-memory.db"),
+            emission_fence: Arc::new(Mutex::new(())),
             engine: std::sync::Arc::new(Mutex::new(
                 crate::context::engine::ContextEngine::transient().unwrap(),
             )),
@@ -2638,6 +3213,8 @@ mod tests {
             stream_reasoning_effort: None,
             budget: ContextBudget::new(1, 0, 0),
             memory_enabled: false,
+            memory_path: std::path::PathBuf::from("/nonexistent/unused-memory.db"),
+            emission_fence: Arc::new(Mutex::new(())),
             engine: std::sync::Arc::new(Mutex::new(
                 crate::context::engine::ContextEngine::transient().unwrap(),
             )),

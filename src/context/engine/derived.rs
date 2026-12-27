@@ -3,7 +3,7 @@
 //! edges before a later worker may use them. No producer is wired here.
 
 use super::*;
-use crate::observation::StorageLease;
+use crate::observation::{ObservationLease, StorageLease};
 use crate::protocol::ObservationScope;
 
 const MAX_OBSERVATIONS: i64 = 256;
@@ -11,6 +11,13 @@ const MAX_EPISODES: i64 = 128;
 const MAX_KNOWLEDGE: i64 = 256;
 const MAX_TASKS: i64 = 128;
 const MAX_SOURCES: usize = 8;
+
+/// SQLite's signed INTEGER cannot hold every random u64 policy epoch. The
+/// separate random grant ID remains the primary identity; this positive key
+/// preserves adjacent epoch changes throughout ordinary daemon lifetimes.
+fn reuse_epoch_key(epoch: u64) -> i64 {
+    (epoch % i64::MAX as u64) as i64 + 1
+}
 
 /// The root origin is constructed from Rust-checked capture and provider
 /// state. It is never accepted from model JSON or changed by later reuse.
@@ -94,6 +101,7 @@ pub(crate) enum Attribution {
     DirectUser,
     UncertainInference,
     ExplicitObjective,
+    OwnerCorrection,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -103,6 +111,8 @@ struct DerivedPayload {
     text: String,
     attribution: Attribution,
     origin: Option<ObservationOrigin>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    replaces_id: Option<i64>,
 }
 
 /// A model can propose only `text`; the caller supplies kind, attribution,
@@ -178,16 +188,28 @@ fn validate_payload(
             }
         }
         DerivedKind::Episode
-            if payload.attribution == Attribution::Synthesis && payload.origin.is_none() => {}
+            if matches!(
+                payload.attribution,
+                Attribution::Synthesis | Attribution::OwnerCorrection
+            ) && payload.origin.is_none() => {}
         DerivedKind::Knowledge
             if matches!(
                 payload.attribution,
-                Attribution::DirectUser | Attribution::UncertainInference
+                Attribution::DirectUser
+                    | Attribution::UncertainInference
+                    | Attribution::OwnerCorrection
             ) && payload.origin.is_none() => {}
         DerivedKind::Task
-            if payload.attribution == Attribution::ExplicitObjective
-                && payload.origin.is_none() => {}
+            if matches!(
+                payload.attribution,
+                Attribution::ExplicitObjective | Attribution::OwnerCorrection
+            ) && payload.origin.is_none() => {}
         _ => return Err(invalid("Derived kind and attribution disagree")),
+    }
+    if (kind == DerivedKind::Observation && payload.replaces_id.is_some())
+        || payload.replaces_id.is_some_and(|id| id <= 0)
+    {
+        return Err(invalid("Invalid derived replacement origin"));
     }
     Ok(())
 }
@@ -200,6 +222,78 @@ fn parse_kind(value: &str) -> io::Result<DerivedKind> {
         "task" => Ok(DerivedKind::Task),
         _ => Err(invalid("Unknown derived kind")),
     }
+}
+
+/// Owner inspection reads the stored minimized claim and its structural
+/// provenance. This is deliberately separate from normal prompt eligibility.
+pub(super) fn owner_derived_description(
+    connection: &Connection,
+    id: i64,
+    raw_kind: &str,
+    encoded: &str,
+) -> io::Result<(String, String, String, String)> {
+    let kind = parse_kind(raw_kind)?;
+    let payload: DerivedPayload =
+        serde_json::from_str(encoded).map_err(|_| invalid("Invalid derived payload"))?;
+    validate_payload(connection, kind, &payload)?;
+    let uncertainty = match payload.attribution {
+        Attribution::UncertainVisual => "uncertain_visual",
+        Attribution::Synthesis => "synthesis",
+        Attribution::DirectUser => "direct_user",
+        Attribution::UncertainInference => "uncertain_inference",
+        Attribution::ExplicitObjective => "explicit_objective",
+        Attribution::OwnerCorrection => "owner_correction",
+    }
+    .to_string();
+    if let Some(origin) = payload.origin {
+        let ObservationScope::Window { id: window_id } = origin.scope else {
+            return Err(invalid("Observation root has no selected window"));
+        };
+        let provenance = format!(
+            "Captured {} in window #{}; app {} class {} PID {}; capture grant {} epoch {}; storage grant {} epoch {}; model {}; event revision {}",
+            origin.captured_at,
+            window_id,
+            origin.app_id,
+            origin.app_class,
+            origin.pid,
+            origin.capture_grant_id,
+            origin.capture_epoch,
+            origin.storage_grant_id,
+            origin.storage_epoch,
+            origin.model_id,
+            origin.source_revision,
+        );
+        return Ok((
+            payload.text,
+            uncertainty,
+            format!("window #{window_id}"),
+            provenance,
+        ));
+    }
+    let mut statement = connection.prepare(
+        "SELECT parent_id, parent_revision FROM derived_edges WHERE child_id = ?1 ORDER BY parent_id"
+    ).map_err(db_error)?;
+    let sources = statement
+        .query_map([id], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+        })
+        .map_err(db_error)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(db_error)?;
+    let provenance = sources
+        .into_iter()
+        .map(|(parent, revision)| format!("#{parent}/r{revision}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let replacement = payload
+        .replaces_id
+        .map_or_else(String::new, |old| format!("; replaces #{old}"));
+    Ok((
+        payload.text,
+        uncertainty,
+        "normal".into(),
+        format!("Evidence: {provenance}{replacement}"),
+    ))
 }
 
 /// Validate all stored derived rows and provenance before the file is opened
@@ -266,6 +360,22 @@ pub(super) fn validate_derived(connection: &Connection) -> io::Result<()> {
             .map_err(db_error)?;
         if expires_at > expiry_limit {
             return Err(invalid("Derived expiry exceeds kind age bound"));
+        }
+        if let Some(previous_id) = payload.replaces_id {
+            let previous: Option<(String, i64, String)> = connection
+                .query_row(
+                    "SELECT kind, revision, lifecycle FROM documents WHERE id = ?1",
+                    [previous_id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()
+                .map_err(db_error)?;
+            if previous_id >= id
+                || previous.as_ref()
+                    != Some(&(kind.label().into(), revision - 1, "superseded".into()))
+            {
+                return Err(invalid("Invalid derived replacement lineage"));
+            }
         }
         *counts.entry(raw_kind.clone()).or_default() += 1;
         *bytes.entry(raw_kind).or_default() += encoded.len() as i64;
@@ -435,6 +545,7 @@ fn validate_candidate(
         text: candidate.text.clone(),
         attribution: candidate.attribution,
         origin: candidate.origin.clone(),
+        replaces_id: None,
     };
     validate_payload(connection, candidate.kind, &payload)?;
     if candidate.kind == DerivedKind::Observation {
@@ -488,10 +599,12 @@ fn index_direct_user(
     id: i64,
     candidate: &DerivedCandidate,
 ) -> io::Result<()> {
-    if matches!(
-        candidate.attribution,
-        Attribution::DirectUser | Attribution::ExplicitObjective
-    ) {
+    if matches!(candidate.kind, DerivedKind::Knowledge | DerivedKind::Task)
+        && matches!(
+            candidate.attribution,
+            Attribution::DirectUser | Attribution::ExplicitObjective | Attribution::OwnerCorrection
+        )
+    {
         connection
             .execute(
                 "INSERT INTO derived_fts(rowid, text) VALUES (?1, ?2)",
@@ -520,7 +633,7 @@ fn expected_direct_index(connection: &Connection) -> io::Result<Vec<(i64, String
             serde_json::from_str(&encoded).map_err(|_| invalid("Invalid derived payload"))?;
         if matches!(
             payload.attribution,
-            Attribution::DirectUser | Attribution::ExplicitObjective
+            Attribution::DirectUser | Attribution::ExplicitObjective | Attribution::OwnerCorrection
         ) && eligible_source(connection, id, revision, None, &mut HashSet::new())?
         {
             expected.push((id, payload.text));
@@ -567,8 +680,10 @@ fn insert_candidate(
     candidate: &DerivedCandidate,
     revision: i64,
     authorized: Option<&StorageLease>,
+    replaces_id: Option<i64>,
 ) -> io::Result<i64> {
-    let payload = validate_candidate(connection, candidate, authorized)?;
+    let mut payload = validate_candidate(connection, candidate, authorized)?;
+    payload.replaces_id = replaces_id;
     let encoded = serde_json::to_string(&payload).map_err(io::Error::other)?;
     if encoded.len() > MAX_PAYLOAD_BYTES {
         return Err(input("Derived payload exceeds document limit"));
@@ -627,6 +742,228 @@ fn retain_derived(connection: &Connection) -> io::Result<()> {
 }
 
 impl ContextEngine {
+    /// An owner correction creates a new revision and keeps the superseded
+    /// claim attributable. It never edits an observation capture origin.
+    pub(crate) fn correct_derived(
+        &mut self,
+        id: i64,
+        expected_revision: i64,
+        claim: &str,
+        authorized: Option<&StorageLease>,
+    ) -> io::Result<i64> {
+        self.ensure_private()?;
+        let row: Option<(String, i64, String)> = self
+            .connection
+            .query_row(
+                "SELECT kind, revision, lifecycle FROM documents WHERE id = ?1",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()
+            .map_err(db_error)?;
+        let Some((raw_kind, revision, lifecycle)) = row else {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "Derived claim not found",
+            ));
+        };
+        let kind = parse_kind(&raw_kind)?;
+        if kind == DerivedKind::Observation
+            || revision != expected_revision
+            || lifecycle != "active"
+            || !eligible_source(
+                &self.connection,
+                id,
+                revision,
+                authorized,
+                &mut HashSet::new(),
+            )?
+        {
+            return Err(input(
+                "Derived claim is stale or unavailable for correction",
+            ));
+        }
+        let mut statement = self.connection.prepare(
+            "SELECT parent_id, parent_revision FROM derived_edges WHERE child_id = ?1 ORDER BY parent_id"
+        ).map_err(db_error)?;
+        let sources = statement
+            .query_map([id], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+            })
+            .map_err(db_error)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(db_error)?;
+        drop(statement);
+        let candidate = DerivedCandidate {
+            kind,
+            text: claim.into(),
+            attribution: Attribution::OwnerCorrection,
+            origin: None,
+            sources,
+        };
+        self.replace_derived(id, expected_revision, &candidate, authorized)
+    }
+
+    /// A selected older root gains one bounded reuse edge. Descendants are
+    /// never consulted here, so this action cannot revive their claims.
+    pub(crate) fn select_prior_observation(
+        &mut self,
+        id: i64,
+        expected_revision: i64,
+        capture: &ObservationLease,
+        storage: &StorageLease,
+    ) -> io::Result<()> {
+        self.ensure_private()?;
+        if self.path.is_none()
+            || id <= 0
+            || expected_revision <= 0
+            || capture.epoch != storage.epoch
+            || capture.scope != storage.scope
+            || !matches!(capture.scope, ObservationScope::Window { .. })
+            || capture.epoch == 0
+            || !valid_id(&capture.grant_id)
+            || !valid_id(&storage.grant_id)
+            || !valid_label(&capture.identity.instance, 64)
+            || !valid_label(&capture.identity.class, 64)
+        {
+            return Err(input(
+                "Prior observation selection requires active persistent grants",
+            ));
+        }
+        let next_epoch = self
+            .authority_epoch
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("Context epoch exhausted"))?;
+        let transaction = self.connection.transaction().map_err(db_error)?;
+        let row: Option<(String, i64, String, String, Option<String>)> = transaction.query_row(
+            "SELECT kind, revision, lifecycle, payload, expires_at FROM documents WHERE id = ?1",
+            [id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+        ).optional().map_err(db_error)?;
+        let Some((kind, revision, lifecycle, encoded, expiry)) = row else {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "Observation not found",
+            ));
+        };
+        let now = now_utc(&transaction)?;
+        if kind != "observation"
+            || revision != expected_revision
+            || lifecycle != "active"
+            || expiry.as_ref().is_none_or(|end| end <= &now)
+        {
+            return Err(input("Observation is stale, expired or not a root"));
+        }
+        let payload: DerivedPayload =
+            serde_json::from_str(&encoded).map_err(|_| invalid("Invalid observation payload"))?;
+        validate_payload(&transaction, DerivedKind::Observation, &payload)?;
+        let origin = payload
+            .origin
+            .ok_or_else(|| invalid("Observation origin missing"))?;
+        if capture.identity.instance != origin.app_id
+            || capture.identity.class != origin.app_class
+            || capture.identity.pid == 0
+            || capture.grant_id == origin.capture_grant_id
+            || storage.grant_id == origin.storage_grant_id
+        {
+            return Err(input(
+                "Selected application identity or grant does not match prior observation",
+            ));
+        }
+        let ObservationScope::Window { id: window_id } = &capture.scope else {
+            unreachable!()
+        };
+        transaction.execute(
+            "INSERT INTO observation_reuse(observation_id, grant_id, grant_epoch, app_id, window_id, expires_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, min(?6, strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '+1 day'))) \
+             ON CONFLICT(observation_id) DO UPDATE SET grant_id=excluded.grant_id, grant_epoch=excluded.grant_epoch, app_id=excluded.app_id, window_id=excluded.window_id, expires_at=excluded.expires_at",
+            params![id, storage.grant_id, reuse_epoch_key(storage.epoch), origin.app_id, window_id, expiry],
+        ).map_err(db_error)?;
+        transaction.commit().map_err(db_error)?;
+        self.authority_epoch = next_epoch;
+        Ok(())
+    }
+
+    /// Only the explicitly selected root may be read under this live grant.
+    /// Original descendants remain ineligible under a new grant.
+    #[allow(dead_code)] // P6/P7 consume selected roots in normal context.
+    pub(crate) fn selected_prior_observation(
+        &self,
+        id: i64,
+        capture: &ObservationLease,
+        storage: &StorageLease,
+    ) -> io::Result<Option<String>> {
+        self.ensure_private()?;
+        if self.path.is_none()
+            || capture.epoch != storage.epoch
+            || capture.scope != storage.scope
+            || !matches!(capture.scope, ObservationScope::Window { id } if id == capture.identity.id)
+        {
+            return Ok(None);
+        }
+        let row: Option<(String, String, String, i64, String, i64, String)> = self.connection.query_row(
+            "SELECT d.lifecycle, d.payload, r.grant_id, r.grant_epoch, r.app_id, r.window_id, r.expires_at \
+             FROM observation_reuse r JOIN documents d ON d.id = r.observation_id WHERE r.observation_id = ?1",
+            [id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?)),
+        ).optional().map_err(db_error)?;
+        let Some((lifecycle, encoded, grant_id, epoch, app_id, window_id, expiry)) = row else {
+            return Ok(None);
+        };
+        if lifecycle != "active"
+            || grant_id != storage.grant_id
+            || epoch != reuse_epoch_key(storage.epoch)
+            || app_id != capture.identity.instance
+            || window_id != i64::from(capture.identity.id)
+            || expiry <= now_utc(&self.connection)?
+        {
+            return Ok(None);
+        }
+        let payload: DerivedPayload =
+            serde_json::from_str(&encoded).map_err(|_| invalid("Invalid observation payload"))?;
+        let Some(origin) = payload.origin else {
+            return Err(invalid("Observation origin missing"));
+        };
+        if origin.app_id != capture.identity.instance || origin.app_class != capture.identity.class
+        {
+            return Ok(None);
+        }
+        Ok(Some(payload.text))
+    }
+
+    /// Delete all records and rebuildable indexes in this exact engine. The
+    /// transaction also returns the clear marker to its fresh-store state.
+    pub(crate) fn delete_all(&mut self) -> io::Result<()> {
+        self.ensure_private()?;
+        let next_epoch = self
+            .authority_epoch
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("Context epoch exhausted"))?;
+        let transaction = self.connection.transaction().map_err(db_error)?;
+        transaction
+            .execute("DELETE FROM derived_fts", [])
+            .map_err(db_error)?;
+        transaction
+            .execute("DELETE FROM document_fts", [])
+            .map_err(db_error)?;
+        transaction
+            .execute("DELETE FROM observation_reuse", [])
+            .map_err(db_error)?;
+        transaction
+            .execute("DELETE FROM derived_edges", [])
+            .map_err(db_error)?;
+        transaction
+            .execute("DELETE FROM documents", [])
+            .map_err(db_error)?;
+        transaction
+            .execute(
+                "UPDATE context_meta SET clear_cutoff = 0, generation = 0 WHERE id = 1",
+                [],
+            )
+            .map_err(db_error)?;
+        transaction.commit().map_err(db_error)?;
+        self.authority_epoch = next_epoch;
+        Ok(())
+    }
+
     /// The durable cutoff hides earlier turns from implicit recency. It does
     /// not delete evidence or suppress a later explicit topic search.
     #[allow(dead_code)] // P5 connects the owner clear action.
@@ -671,7 +1008,7 @@ impl ContextEngine {
             .checked_add(1)
             .ok_or_else(|| io::Error::other("Context epoch exhausted"))?;
         let transaction = self.connection.transaction().map_err(db_error)?;
-        let id = insert_candidate(&transaction, candidate, 1, authorized)?;
+        let id = insert_candidate(&transaction, candidate, 1, authorized, None)?;
         retain_derived(&transaction)?;
         transaction.commit().map_err(db_error)?;
         self.authority_epoch = next_epoch;
@@ -721,7 +1058,22 @@ impl ContextEngine {
         transaction
             .execute("DELETE FROM derived_fts WHERE rowid = ?1", [id])
             .map_err(db_error)?;
-        let new_id = insert_candidate(&transaction, candidate, next_revision, authorized)?;
+        // A correction removes dependent derived claims before it replaces
+        // the source; stale descendants cannot survive as active assertions.
+        let mut dependent = transaction
+            .prepare("SELECT child_id FROM derived_edges WHERE parent_id = ?1")
+            .map_err(db_error)?;
+        let children = dependent
+            .query_map([id], |row| row.get::<_, i64>(0))
+            .map_err(db_error)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(db_error)?;
+        drop(dependent);
+        for child in children {
+            delete_subtree(&transaction, child)?;
+        }
+        let new_id =
+            insert_candidate(&transaction, candidate, next_revision, authorized, Some(id))?;
         retain_derived(&transaction)?;
         rebuild_derived_index(&transaction)?;
         transaction.commit().map_err(db_error)?;
@@ -815,6 +1167,112 @@ mod tests {
             grant_id: "b".repeat(32),
             scope: ObservationScope::Window { id: 42 },
         }
+    }
+
+    fn renewed_grants(window_id: u32, app: &str) -> (ObservationLease, StorageLease) {
+        let scope = ObservationScope::Window { id: window_id };
+        (
+            ObservationLease {
+                epoch: 41,
+                grant_id: "c".repeat(32),
+                scope: scope.clone(),
+                identity: crate::screen_capture::WindowIdentity {
+                    id: window_id,
+                    root: 1,
+                    parent: 1,
+                    instance: app.into(),
+                    class: "Fixture".into(),
+                    pid: 456,
+                    x: 0,
+                    y: 0,
+                    width: 100,
+                    height: 100,
+                    depth: 24,
+                    visual: 1,
+                },
+                excluded_apps: Vec::new(),
+            },
+            StorageLease {
+                epoch: 41,
+                grant_id: "d".repeat(32),
+                scope,
+            },
+        )
+    }
+
+    #[test]
+    fn prior_observation_requires_explicit_selection_for_new_window_and_grants() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let path = dir.path().join("memory.db");
+        let mut engine = ContextEngine::open_at(&path).unwrap();
+        let root = engine
+            .insert_derived(
+                &DerivedCandidate {
+                    kind: DerivedKind::Observation,
+                    text: "Possibly a status badge".into(),
+                    attribution: Attribution::UncertainVisual,
+                    origin: Some(origin(&engine)),
+                    sources: Vec::new(),
+                },
+                Some(&storage_lease()),
+            )
+            .unwrap();
+        drop(engine);
+
+        let mut reopened = ContextEngine::open_at(&path).unwrap();
+        let (capture, storage) = renewed_grants(77, "fixture.app");
+        assert!(
+            reopened
+                .selected_prior_observation(root, &capture, &storage)
+                .unwrap()
+                .is_none()
+        );
+        let (wrong_app, _) = renewed_grants(77, "different.app");
+        assert!(
+            reopened
+                .select_prior_observation(root, 1, &wrong_app, &storage)
+                .is_err()
+        );
+        reopened
+            .select_prior_observation(root, 1, &capture, &storage)
+            .unwrap();
+        assert_eq!(
+            reopened
+                .selected_prior_observation(root, &capture, &storage)
+                .unwrap()
+                .as_deref(),
+            Some("Possibly a status badge")
+        );
+        let (another_window, _) = renewed_grants(78, "fixture.app");
+        assert!(
+            reopened
+                .selected_prior_observation(root, &another_window, &storage)
+                .unwrap()
+                .is_none()
+        );
+        let mut revoked_storage = storage.clone();
+        revoked_storage.grant_id = "e".repeat(32);
+        assert!(
+            reopened
+                .selected_prior_observation(root, &capture, &revoked_storage)
+                .unwrap()
+                .is_none()
+        );
+        reopened.forget(root).unwrap();
+        assert!(
+            reopened
+                .selected_prior_observation(root, &capture, &storage)
+                .unwrap()
+                .is_none()
+        );
+
+        let mut transient = ContextEngine::transient().unwrap();
+        assert!(
+            transient
+                .select_prior_observation(root, 1, &capture, &storage)
+                .is_err()
+        );
     }
 
     fn candidate(
@@ -998,6 +1456,170 @@ mod tests {
                 .unwrap(),
             0
         );
+    }
+
+    #[test]
+    fn owner_corrected_derived_claim_invalidates_dependents_and_forget_cascades() {
+        let mut engine = ContextEngine::transient().unwrap();
+        let source = engine
+            .commit_exchange("valve color", "blue", false)
+            .unwrap();
+        let claim = engine
+            .insert_derived(
+                &candidate(
+                    DerivedKind::Knowledge,
+                    Attribution::DirectUser,
+                    "Valve is blue",
+                    vec![(source, 1)],
+                ),
+                None,
+            )
+            .unwrap();
+        let dependent = engine
+            .insert_derived(
+                &candidate(
+                    DerivedKind::Episode,
+                    Attribution::Synthesis,
+                    "Inspect the blue valve",
+                    vec![(claim, 1)],
+                ),
+                None,
+            )
+            .unwrap();
+        let corrected = engine
+            .correct_derived(claim, 1, "Valve is red", None)
+            .unwrap();
+        assert_eq!(
+            engine.inspect_document(corrected).unwrap().uncertainty,
+            "owner_correction"
+        );
+        assert!(
+            engine
+                .inspect_document(corrected)
+                .unwrap()
+                .provenance
+                .contains(&format!("replaces #{claim}"))
+        );
+        assert!(engine.inspect_document(dependent).is_err());
+        assert_eq!(
+            engine.inspect_document(claim).unwrap().lifecycle,
+            "superseded"
+        );
+        let indexed = |term: &str| -> Vec<i64> {
+            engine
+                .connection
+                .prepare("SELECT rowid FROM derived_fts WHERE derived_fts MATCH ?1")
+                .unwrap()
+                .query_map([term], |row| row.get(0))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+        };
+        assert!(indexed("blue").is_empty());
+        assert_eq!(indexed("red"), [corrected]);
+        engine.forget(claim).unwrap();
+        assert!(engine.inspect_document(corrected).is_err());
+        let indexed: i64 = engine
+            .connection
+            .query_row(
+                "SELECT count(*) FROM derived_fts WHERE derived_fts MATCH 'red'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(indexed, 0);
+    }
+
+    #[test]
+    fn delete_all_resets_cutoff_documents_edges_and_indexes_atomically() {
+        let mut engine = ContextEngine::transient().unwrap();
+        let source = engine
+            .commit_exchange("keep nothing", "answer", false)
+            .unwrap();
+        let claim = engine
+            .insert_derived(
+                &candidate(
+                    DerivedKind::Knowledge,
+                    Attribution::DirectUser,
+                    "Minimized fact",
+                    vec![(source, 1)],
+                ),
+                None,
+            )
+            .unwrap();
+        engine
+            .correct_derived(claim, 1, "Corrected fact", None)
+            .unwrap();
+        engine.clear_working_context().unwrap();
+        assert!(
+            engine
+                .connection
+                .query_row("SELECT clear_cutoff FROM context_meta", [], |row| row
+                    .get::<_, i64>(0))
+                .unwrap()
+                > 0
+        );
+        engine.delete_all().unwrap();
+        for table in [
+            "documents",
+            "document_fts",
+            "derived_fts",
+            "derived_edges",
+            "observation_reuse",
+        ] {
+            let count: i64 = engine
+                .connection
+                .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(count, 0, "{table} was not emptied");
+        }
+        let cutoff: i64 = engine
+            .connection
+            .query_row("SELECT clear_cutoff FROM context_meta", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(cutoff, 0);
+        assert!(engine.recent_exchanges().unwrap().is_empty());
+    }
+
+    #[test]
+    fn failed_delete_all_rolls_back_primary_and_index_removal() {
+        let mut engine = ContextEngine::transient().unwrap();
+        let source = engine
+            .commit_exchange("rollback source", "answer", false)
+            .unwrap();
+        engine
+            .insert_derived(
+                &candidate(
+                    DerivedKind::Knowledge,
+                    Attribution::DirectUser,
+                    "Rollback claim",
+                    vec![(source, 1)],
+                ),
+                None,
+            )
+            .unwrap();
+        engine.connection.execute_batch(
+            "CREATE TEMP TRIGGER fail_delete BEFORE DELETE ON documents BEGIN SELECT RAISE(ABORT, 'injected delete failure'); END"
+        ).unwrap();
+        assert!(engine.delete_all().is_err());
+        assert_eq!(engine.list_page(None).unwrap().0.len(), 2);
+        let document_index: i64 = engine
+            .connection
+            .query_row("SELECT count(*) FROM document_fts", [], |row| row.get(0))
+            .unwrap();
+        let derived_index: i64 = engine
+            .connection
+            .query_row("SELECT count(*) FROM derived_fts", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!((document_index, derived_index), (1, 1));
+        engine
+            .connection
+            .execute_batch("DROP TRIGGER fail_delete")
+            .unwrap();
     }
 
     #[test]

@@ -226,6 +226,73 @@ fn main() -> ExitCode {
         Some("memory") => {
             let args: Vec<String> = env::args().skip(2).collect();
             match args.as_slice() {
+                [action] if action == "clear" => commands::ipc_action(Request::MemoryClear),
+                [action] if action == "delete-all" => {
+                    commands::ipc_action(Request::MemoryDeleteAll {
+                        target: crate::protocol::MemoryTarget::Active,
+                    })
+                }
+                [target, action] if target == "dormant" && action == "list" => {
+                    commands::ipc_action(Request::MemoryDormantList { before_id: None })
+                }
+                [target, action] if target == "dormant" && action == "delete-all" => {
+                    commands::ipc_action(Request::MemoryDeleteAll {
+                        target: crate::protocol::MemoryTarget::Dormant,
+                    })
+                }
+                [target, action, words @ ..]
+                    if target == "dormant" && action == "search" && !words.is_empty() =>
+                {
+                    commands::ipc_action(Request::MemoryDormantSearch {
+                        query: words.join(" "),
+                    })
+                }
+                [target, action, raw_id]
+                    if target == "dormant"
+                        && matches!(action.as_str(), "list" | "inspect" | "delete") =>
+                {
+                    match raw_id.parse::<i64>() {
+                        Ok(id) if id > 0 && action == "list" => {
+                            commands::ipc_action(Request::MemoryDormantList {
+                                before_id: Some(id),
+                            })
+                        }
+                        Ok(id) if id > 0 && action == "inspect" => {
+                            commands::ipc_action(Request::MemoryInspect {
+                                id,
+                                target: crate::protocol::MemoryTarget::Dormant,
+                            })
+                        }
+                        Ok(id) if id > 0 => {
+                            commands::ipc_action(Request::MemoryDormantDelete { id })
+                        }
+                        _ => {
+                            eprintln!("Memory ID must be a positive integer.");
+                            ExitCode::FAILURE
+                        }
+                    }
+                }
+                [action, raw_id] if action == "inspect" => match raw_id.parse::<i64>() {
+                    Ok(id) if id > 0 => commands::ipc_action(Request::MemoryInspect {
+                        id,
+                        target: crate::protocol::MemoryTarget::Active,
+                    }),
+                    _ => {
+                        eprintln!("Memory ID must be a positive integer.");
+                        ExitCode::FAILURE
+                    }
+                },
+                [action, raw_id, raw_revision] if action == "reuse" => {
+                    match (raw_id.parse::<i64>(), raw_revision.parse::<i64>()) {
+                        (Ok(id), Ok(revision)) if id > 0 && revision > 0 => {
+                            commands::memory_reuse(id, revision)
+                        }
+                        _ => {
+                            eprintln!("Observation ID and revision must be positive integers.");
+                            ExitCode::FAILURE
+                        }
+                    }
+                }
                 [action] if action == "list" => {
                     commands::ipc_action(Request::MemoryList { before_id: None })
                 }
@@ -269,7 +336,7 @@ fn main() -> ExitCode {
                 }
                 _ => {
                     eprintln!(
-                        "Usage: dope-agent memory list [before-id] | search <query> | correct <id> <revision> <claim> | delete <id>"
+                        "Usage: dope-agent memory list [before-id] | search <query> | inspect <id> | correct <id> <revision> <claim> | delete <id> | clear | delete-all | reuse <id> <revision> | dormant list [before-id] | dormant search <query> | dormant inspect <id> | dormant delete <id> | dormant delete-all"
                     );
                     ExitCode::FAILURE
                 }

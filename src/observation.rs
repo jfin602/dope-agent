@@ -117,6 +117,14 @@ impl ObservationPolicy {
         Ok(())
     }
 
+    /// A context clear or delete invalidates captured frames, queued hints
+    /// and in-flight leases without changing the owner's active grants.
+    pub(crate) fn invalidate_work(&mut self) -> io::Result<()> {
+        self.advance()?;
+        self.frame = None;
+        Ok(())
+    }
+
     /// Let the one-hint inbox discard a revoked epoch without waiting for its
     /// cadence or the reasoning lane. The signal never authorizes capture.
     pub(crate) fn epoch_signal(&self) -> Arc<AtomicU64> {

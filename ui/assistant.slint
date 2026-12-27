@@ -19,12 +19,17 @@ export struct MemoryRow {
     source-id: string,
     revision: string,
     lifecycle: string,
+    kind: string,
+    uncertainty: string,
+    scope: string,
+    provenance: string,
+    storage-consent: string,
 }
 
 export component AssistantWindow inherits Window {
     title: "Dope Agent";
     width: 460px;
-    height: root.window-height;
+    height: root.memory-open ? 600px : 420px;
     no-frame: true;
     background: #1f1f1f;
     always-on-top: root.pinned;
@@ -44,6 +49,10 @@ export component AssistantWindow inherits Window {
     callback search-memory();
     callback correct-memory();
     callback delete-memory();
+    callback inspect-memory();
+    callback clear-memory();
+    callback delete-all-memory();
+    callback reuse-memory();
     callback voice-press();
     callback voice-release();
     callback voice-cancel();
@@ -115,6 +124,11 @@ export component AssistantWindow inherits Window {
     in-out property <string> settings-voice-hotkey: "off";
     in-out property <bool> memory-busy: false;
     in-out property <bool> memory-confirming: false;
+    in-out property <string> memory-confirm-action: "";
+    in-out property <bool> memory-dormant: false;
+    in-out property <string> memory-detail: "";
+    in-out property <string> memory-selected-kind: "";
+    in-out property <string> memory-selected-uncertainty: "";
     in-out property <string> memory-status: "";
     in-out property <string> memory-selected-id: "";
     in-out property <string> memory-selected-revision: "";
@@ -440,43 +454,81 @@ export component AssistantWindow inherits Window {
             Button {
                 text: "Forget";
                 enabled: !root.memory-busy && root.memory-selected-id != "" && root.inference-state != "processing" && root.inference-state != "approval";
-                clicked => { root.memory-confirming = true; }
+                clicked => { root.memory-confirm-action = "forget"; root.memory-confirming = true; }
+            }
+        }
+
+        CheckBox {
+            x: 8px; y: 42px; width: parent.width - 16px; height: 27px;
+            text: "Existing dormant memory.db (only while saving is off)";
+            checked <=> root.memory-dormant;
+            toggled => { root.memory-confirming = false; root.memory-selected-id = ""; root.memory-detail = ""; root.load-memory(); }
+        }
+
+        HorizontalLayout {
+            x: 8px; y: 147px; width: parent.width - 16px; height: 30px; spacing: 5px;
+            Button {
+                text: "Clear working context";
+                enabled: !root.memory-dormant && !root.memory-busy && root.inference-state != "processing" && root.inference-state != "approval";
+                clicked => { root.memory-confirm-action = "clear"; root.memory-confirming = true; }
+            }
+            Button {
+                text: root.memory-dormant ? "Delete dormant file contents" : "Delete all context";
+                enabled: !root.memory-busy && root.inference-state != "processing" && root.inference-state != "approval";
+                clicked => { root.memory-confirm-action = "delete-all"; root.memory-confirming = true; }
+            }
+            Button {
+                text: "Select prior";
+                enabled: !root.memory-dormant && root.settings-memory-enabled && root.storage-phase == "armed" && root.observation-phase == "armed" && root.memory-selected-kind == "observation" && !root.memory-busy;
+                clicked => { root.memory-confirm-action = "reuse"; root.memory-confirming = true; }
             }
         }
 
         if root.memory-confirming: HorizontalLayout {
             x: 8px;
-            y: 114px;
+            y: 183px;
             width: parent.width - 16px;
             height: 30px;
             spacing: 5px;
-            Text { text: "Forget #" + root.memory-selected-id + "?"; color: #f2f4f8; font-size: 12px; vertical-alignment: center; }
+            Text {
+                text: root.memory-confirm-action == "forget" ? "Forget #" + root.memory-selected-id + " and dependents?" :
+                    (root.memory-confirm-action == "clear" ? "Clear recent context; keep stored records?" :
+                    (root.memory-confirm-action == "reuse" ? "Select uncertain #" + root.memory-selected-id + " r" + root.memory-selected-revision + "?" :
+                    (root.memory-dormant ? "Delete all dormant file contents?" : "Delete all active context?")));
+                color: #f2f4f8; font-size: 11px; vertical-alignment: center;
+            }
             Button { text: "Cancel"; clicked => { root.memory-confirming = false; } }
             Button {
-                text: "Confirm forget";
+                text: "Confirm";
                 enabled: !root.memory-busy && root.inference-state != "processing" && root.inference-state != "approval";
-                clicked => { root.memory-confirming = false; root.delete-memory(); }
+                clicked => {
+                    root.memory-confirming = false;
+                    if (root.memory-confirm-action == "forget") { root.delete-memory(); }
+                    else if (root.memory-confirm-action == "clear") { root.clear-memory(); }
+                    else if (root.memory-confirm-action == "reuse") { root.reuse-memory(); }
+                    else { root.delete-all-memory(); }
+                }
             }
         }
 
         HorizontalLayout {
-            x: 8px; y: 42px; width: parent.width - 16px; height: 30px; spacing: 5px;
-            LineEdit { text <=> root.memory-query; placeholder-text: "Search active context"; }
+            x: 8px; y: 77px; width: parent.width - 16px; height: 30px; spacing: 5px;
+            LineEdit { text <=> root.memory-query; placeholder-text: "Search this store, including uncertain records"; }
             Button { text: "Search"; enabled: !root.memory-busy; clicked => { root.search-memory(); } }
         }
         HorizontalLayout {
-            x: 8px; y: 78px; width: parent.width - 16px; height: 30px; spacing: 5px;
+            x: 8px; y: 112px; width: parent.width - 16px; height: 30px; spacing: 5px;
             LineEdit { text <=> root.memory-claim; placeholder-text: "Replacement claim"; }
             Button {
                 text: "Correct #" + root.memory-selected-id;
-                enabled: !root.memory-busy && root.memory-selected-id != "" && root.memory-claim != "" && root.inference-state != "processing" && root.inference-state != "approval";
+                enabled: !root.memory-dormant && !root.memory-busy && root.memory-selected-kind != "observation" && root.memory-selected-id != "" && root.memory-claim != "" && root.inference-state != "processing" && root.inference-state != "approval";
                 clicked => { root.correct-memory(); }
             }
         }
 
         Text {
             x: 10px;
-            y: root.memory-confirming ? 148px : 114px;
+            y: root.memory-confirming ? 218px : 183px;
             width: parent.width - 20px;
             height: 18px;
                 text: root.memory-busy ? "Loading context..." : root.memory-status;
@@ -487,35 +539,56 @@ export component AssistantWindow inherits Window {
 
         ScrollView {
             x: 8px;
-            y: root.memory-confirming ? 168px : 134px;
+            y: root.memory-confirming ? 241px : 205px;
             width: parent.width - 16px;
-            height: parent.height - self.y - 8px;
+            height: parent.height - self.y - 138px;
 
             VerticalLayout {
                 width: parent.width;
                 spacing: 4px;
                 for row in root.memory-rows: Rectangle {
-                    height: 57px;
-                    background: root.memory-selected-id == row.id ? #382c23 : #303030;
+                    height: 72px;
+                    background: root.memory-selected-id == row.id ? #3b4968 : #272c36;
                     border-radius: 5px;
                     Text {
                         x: 7px; y: 3px; width: parent.width - 14px; height: 16px;
-                        text: "#" + row.id + " r" + row.revision + (row.source-id != "" ? " ← #" + row.source-id : "") + " " + row.source + " " + row.lifecycle + (row.tool-backed ? "  tool" : "");
+                        text: "#" + row.id + " r" + row.revision + (row.source-id != "" ? " ← #" + row.source-id : "") + " " + row.kind + " " + row.lifecycle + (row.tool-backed ? "  tool" : "");
                         color: #f2f4f8; font-size: 11px; overflow: elide;
                     }
                     Text {
                         x: 7px; y: 20px; width: parent.width - 14px; height: 16px;
-                        text: "You: " + row.user-preview;
-                        color: #efefec; font-size: 11px; overflow: elide;
+                        text: "Text: " + row.user-preview;
+                        color: #c7d0df; font-size: 11px; overflow: elide;
                     }
                     Text {
                         x: 7px; y: 37px; width: parent.width - 14px; height: 16px;
-                        text: "Answer: " + row.answer-preview;
-                        color: #b4b4ae; font-size: 11px; overflow: elide;
+                        text: row.uncertainty + " · " + row.scope + " · " + row.provenance;
+                        color: #929eaf; font-size: 11px; overflow: elide;
+                    }
+                    Text {
+                        x: 7px; y: 54px; width: parent.width - 14px; height: 15px;
+                        text: "Stored: " + row.created-at + " · consent: " + row.storage-consent;
+                        color: #929eaf; font-size: 10px; overflow: elide;
                     }
                     TouchArea {
-                        clicked => { root.memory-selected-id = row.id; root.memory-selected-revision = row.revision; root.memory-confirming = false; }
+                        clicked => {
+                            root.memory-selected-id = row.id; root.memory-selected-revision = row.revision;
+                            root.memory-selected-kind = row.kind; root.memory-selected-uncertainty = row.uncertainty;
+                            root.memory-detail = row.provenance; root.memory-confirming = false; root.inspect-memory();
+                        }
                     }
+                }
+            }
+        }
+
+        ScrollView {
+            x: 10px; y: parent.height - 130px; width: parent.width - 20px; height: 124px;
+            VerticalLayout {
+                width: parent.width;
+                Text {
+                    width: parent.width;
+                    text: root.memory-detail == "" ? "Select a record for full provenance. Clear hides recent context; a named topic can still recall retained evidence. Deletion can leave SQLite backups or filesystem remnants." : root.memory-detail;
+                    color: #c7d0df; font-size: 10px; wrap: word-wrap;
                 }
             }
         }
