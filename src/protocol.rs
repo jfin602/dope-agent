@@ -248,6 +248,7 @@ pub struct ObservationStatus {
     pub storage_expires_in_seconds: Option<u32>,
     pub storage_grant_id: Option<String>,
     pub capture_supported: bool,
+    pub capture_grant_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

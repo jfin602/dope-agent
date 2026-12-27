@@ -1,0 +1,1292 @@
+//! Version-seven derived documents. All records share the primary `documents`
+//! table; these helpers validate typed payloads and their explicit evidence
+//! edges before a later worker may use them. No producer is wired here.
+
+use super::*;
+use crate::observation::StorageLease;
+use crate::protocol::ObservationScope;
+
+const MAX_OBSERVATIONS: i64 = 256;
+const MAX_EPISODES: i64 = 128;
+const MAX_KNOWLEDGE: i64 = 256;
+const MAX_TASKS: i64 = 128;
+const MAX_SOURCES: usize = 8;
+
+/// The root origin is constructed from Rust-checked capture and provider
+/// state. It is never accepted from model JSON or changed by later reuse.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ObservationOrigin {
+    pub(crate) captured_at: String,
+    pub(crate) scope: ObservationScope,
+    pub(crate) app_id: String,
+    pub(crate) app_class: String,
+    pub(crate) pid: u32,
+    pub(crate) capture_grant_id: String,
+    pub(crate) capture_epoch: u64,
+    pub(crate) storage_grant_id: String,
+    pub(crate) storage_epoch: u64,
+    pub(crate) model_id: String,
+    pub(crate) source_revision: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DerivedKind {
+    Observation,
+    Episode,
+    Knowledge,
+    Task,
+}
+
+impl DerivedKind {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Observation => "observation",
+            Self::Episode => "episode",
+            Self::Knowledge => "knowledge",
+            Self::Task => "task",
+        }
+    }
+
+    fn source(self) -> &'static str {
+        match self {
+            Self::Observation => "screen_observation",
+            Self::Episode => "derived_episode",
+            Self::Knowledge => "derived_knowledge",
+            Self::Task => "explicit_objective",
+        }
+    }
+
+    fn count_limit(self) -> i64 {
+        match self {
+            Self::Observation => MAX_OBSERVATIONS,
+            Self::Episode => MAX_EPISODES,
+            Self::Knowledge => MAX_KNOWLEDGE,
+            Self::Task => MAX_TASKS,
+        }
+    }
+
+    fn text_limit(self) -> usize {
+        match self {
+            Self::Observation => 512,
+            Self::Episode => 1024,
+            Self::Knowledge | Self::Task => 512,
+        }
+    }
+
+    fn days(self) -> u32 {
+        match self {
+            Self::Observation => 30,
+            Self::Episode => 90,
+            Self::Knowledge => 180,
+            Self::Task => 90,
+        }
+    }
+}
+
+/// Attribution cannot be upgraded by model text. DirectUser and Objective
+/// require eligible user-authored parents; Visual and Inference stay uncertain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Attribution {
+    UncertainVisual,
+    Synthesis,
+    DirectUser,
+    UncertainInference,
+    ExplicitObjective,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DerivedPayload {
+    version: u8,
+    text: String,
+    attribution: Attribution,
+    origin: Option<ObservationOrigin>,
+}
+
+/// A model can propose only `text`; the caller supplies kind, attribution,
+/// immutable origin and current evidence revisions from trusted Rust state.
+#[derive(Debug, Clone)]
+pub(crate) struct DerivedCandidate {
+    pub(crate) kind: DerivedKind,
+    pub(crate) text: String,
+    pub(crate) attribution: Attribution,
+    pub(crate) origin: Option<ObservationOrigin>,
+    pub(crate) sources: Vec<(i64, i64)>,
+}
+
+fn valid_id(value: &str) -> bool {
+    value.len() == 32
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+}
+
+fn valid_label(value: &str, max: usize) -> bool {
+    !value.trim().is_empty() && value.len() <= max && !value.chars().any(char::is_control)
+}
+
+fn valid_time(connection: &Connection, timestamp: &str) -> io::Result<bool> {
+    if timestamp.len() != 24 || !timestamp.ends_with('Z') {
+        return Ok(false);
+    }
+    let canonical: Option<String> = connection
+        .query_row(
+            "SELECT strftime('%Y-%m-%dT%H:%M:%fZ', ?1)",
+            [timestamp],
+            |row| row.get(0),
+        )
+        .map_err(db_error)?;
+    Ok(canonical.as_deref() == Some(timestamp))
+}
+
+fn validate_payload(
+    connection: &Connection,
+    kind: DerivedKind,
+    payload: &DerivedPayload,
+) -> io::Result<()> {
+    if payload.version != 1
+        || !valid_label(&payload.text, kind.text_limit())
+        || payload.text.lines().count() > 4
+    {
+        return Err(invalid("Invalid minimized derived text"));
+    }
+    match kind {
+        DerivedKind::Observation => {
+            if payload.attribution != Attribution::UncertainVisual {
+                return Err(invalid("Visual evidence cannot be a verified fact"));
+            }
+            let origin = payload
+                .origin
+                .as_ref()
+                .ok_or_else(|| invalid("Observation origin missing"))?;
+            if !matches!(origin.scope, ObservationScope::Window { id } if id > 0)
+                || !valid_label(&origin.app_id, 64)
+                || !valid_label(&origin.app_class, 64)
+                || origin.pid == 0
+                || origin.capture_epoch == 0
+                || origin.storage_epoch == 0
+                || origin.source_revision == 0
+                || !valid_id(&origin.capture_grant_id)
+                || !valid_id(&origin.storage_grant_id)
+                || !valid_label(&origin.model_id, 128)
+                || !valid_time(connection, &origin.captured_at)?
+                || origin.captured_at > now_utc(connection)?
+            {
+                return Err(invalid("Invalid observation root metadata"));
+            }
+        }
+        DerivedKind::Episode
+            if payload.attribution == Attribution::Synthesis && payload.origin.is_none() => {}
+        DerivedKind::Knowledge
+            if matches!(
+                payload.attribution,
+                Attribution::DirectUser | Attribution::UncertainInference
+            ) && payload.origin.is_none() => {}
+        DerivedKind::Task
+            if payload.attribution == Attribution::ExplicitObjective
+                && payload.origin.is_none() => {}
+        _ => return Err(invalid("Derived kind and attribution disagree")),
+    }
+    Ok(())
+}
+
+fn parse_kind(value: &str) -> io::Result<DerivedKind> {
+    match value {
+        "observation" => Ok(DerivedKind::Observation),
+        "episode" => Ok(DerivedKind::Episode),
+        "knowledge" => Ok(DerivedKind::Knowledge),
+        "task" => Ok(DerivedKind::Task),
+        _ => Err(invalid("Unknown derived kind")),
+    }
+}
+
+/// Validate all stored derived rows and provenance before the file is opened
+/// writable. An expired parent is structurally valid but cannot be retrieved.
+pub(super) fn validate_derived(connection: &Connection) -> io::Result<()> {
+    let mut statement = connection.prepare(
+        "SELECT id, kind, scope, source, revision, lifecycle, tool_backed, payload, expires_at, created_at, updated_at FROM documents WHERE kind IN ('observation', 'episode', 'knowledge', 'task') ORDER BY id"
+    ).map_err(db_error)?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, i64>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, i64>(6)?,
+                row.get::<_, String>(7)?,
+                row.get::<_, Option<String>>(8)?,
+                row.get::<_, String>(9)?,
+                row.get::<_, String>(10)?,
+            ))
+        })
+        .map_err(db_error)?;
+    let mut counts = HashMap::<String, i64>::new();
+    let mut bytes = HashMap::<String, i64>::new();
+    for row in rows {
+        let (
+            id,
+            raw_kind,
+            scope,
+            source,
+            revision,
+            lifecycle,
+            tool_backed,
+            encoded,
+            expires_at,
+            created_at,
+            updated_at,
+        ) = row.map_err(db_error)?;
+        let kind = parse_kind(&raw_kind)?;
+        let payload: DerivedPayload =
+            serde_json::from_str(&encoded).map_err(|_| invalid("Invalid derived payload"))?;
+        validate_payload(connection, kind, &payload)?;
+        if id <= 0
+            || revision <= 0
+            || scope != "normal"
+            || source != kind.source()
+            || !matches!(lifecycle.as_str(), "active" | "superseded")
+            || tool_backed != 0
+            || !valid_time(connection, &created_at)?
+            || !valid_time(connection, &updated_at)?
+            || !matches!(&expires_at, Some(time) if valid_time(connection, time)?)
+        {
+            return Err(invalid("Invalid derived document metadata"));
+        }
+        let expiry_limit: Option<String> = connection
+            .query_row(
+                "SELECT strftime('%Y-%m-%dT%H:%M:%fZ', ?1, ?2)",
+                params![created_at, format!("+{} days", kind.days())],
+                |row| row.get(0),
+            )
+            .map_err(db_error)?;
+        if expires_at > expiry_limit {
+            return Err(invalid("Derived expiry exceeds kind age bound"));
+        }
+        *counts.entry(raw_kind.clone()).or_default() += 1;
+        *bytes.entry(raw_kind).or_default() += encoded.len() as i64;
+        if counts[kind.label()] > kind.count_limit() {
+            return Err(invalid("Derived document count exceeds bound"));
+        }
+        if bytes[kind.label()] > kind.count_limit() * 2048 {
+            return Err(invalid("Derived kind payload budget exceeded"));
+        }
+        let edge_count: i64 = connection
+            .query_row(
+                "SELECT count(*) FROM derived_edges WHERE child_id = ?1",
+                [id],
+                |row| row.get(0),
+            )
+            .map_err(db_error)?;
+        if (kind == DerivedKind::Observation && edge_count != 0)
+            || (kind != DerivedKind::Observation && !(1..=MAX_SOURCES as i64).contains(&edge_count))
+        {
+            return Err(invalid("Invalid derived source count"));
+        }
+        if matches!(
+            payload.attribution,
+            Attribution::DirectUser | Attribution::ExplicitObjective
+        ) {
+            let non_user_edges: i64 = connection.query_row(
+                "SELECT count(*) FROM derived_edges e JOIN documents p ON p.id = e.parent_id WHERE e.child_id = ?1 AND p.kind NOT IN ('exchange', 'correction')",
+                [id], |row| row.get(0),
+            ).map_err(db_error)?;
+            if non_user_edges != 0 {
+                return Err(invalid("Direct user attribution has non-user evidence"));
+            }
+        }
+    }
+    let bad_edges: i64 = connection.query_row(
+        "SELECT count(*) FROM derived_edges e LEFT JOIN documents c ON c.id = e.child_id LEFT JOIN documents p ON p.id = e.parent_id WHERE c.id IS NULL OR c.kind NOT IN ('episode', 'knowledge', 'task') OR p.id IS NULL OR e.parent_id >= e.child_id OR e.parent_revision != p.revision",
+        [], |row| row.get(0),
+    ).map_err(db_error)?;
+    if bad_edges != 0 {
+        return Err(invalid("Invalid derived provenance edge"));
+    }
+    let bad_reuse: i64 = connection.query_row(
+        "SELECT count(*) FROM observation_reuse r LEFT JOIN documents d ON d.id = r.observation_id WHERE d.id IS NULL OR d.kind != 'observation' OR r.app_id != json_extract(d.payload, '$.origin.app_id') OR r.grant_id = json_extract(d.payload, '$.origin.storage_grant_id')",
+        [], |row| row.get(0),
+    ).map_err(db_error)?;
+    if bad_reuse != 0 {
+        return Err(invalid("Invalid observation reuse edge"));
+    }
+    let mut reuse = connection
+        .prepare(
+            "SELECT grant_id, grant_epoch, app_id, window_id, expires_at FROM observation_reuse",
+        )
+        .map_err(db_error)?;
+    let rows = reuse
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, String>(4)?,
+            ))
+        })
+        .map_err(db_error)?;
+    for row in rows {
+        let (grant_id, epoch, app_id, window_id, expiry) = row.map_err(db_error)?;
+        if !valid_id(&grant_id)
+            || epoch <= 0
+            || !valid_label(&app_id, 64)
+            || window_id <= 0
+            || !valid_time(connection, &expiry)?
+        {
+            return Err(invalid("Invalid observation reuse metadata"));
+        }
+    }
+    check_payload_budget(connection)?;
+    Ok(())
+}
+
+/// Check active revisions and every source edge. An observation may be used
+/// only under its original live grant in P4; P5 may add explicit reuse edges.
+fn eligible_source(
+    connection: &Connection,
+    id: i64,
+    revision: i64,
+    authorized: Option<&StorageLease>,
+    visited: &mut HashSet<i64>,
+) -> io::Result<bool> {
+    if !visited.insert(id) || visited.len() > 768 {
+        return Ok(false);
+    }
+    let row: Option<(String, String, i64, String, Option<String>, String)> = connection.query_row(
+        "SELECT kind, lifecycle, revision, payload, expires_at, source FROM documents WHERE id = ?1",
+        [id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)),
+    ).optional().map_err(db_error)?;
+    let Some((kind, lifecycle, actual_revision, payload, expiry, source)) = row else {
+        return Ok(false);
+    };
+    let now = now_utc(connection)?;
+    if lifecycle != "active"
+        || actual_revision != revision
+        || expiry.as_ref().is_some_and(|end| end <= &now)
+    {
+        return Ok(false);
+    }
+    match kind.as_str() {
+        "exchange" => Ok(source == "user_turn"),
+        "correction" => {
+            let correction = parse_correction(id, &payload)?;
+            let sql = format!("{LINEAGE_SQL} SELECT EXISTS(SELECT 1 FROM lineage WHERE id = ?2)");
+            connection
+                .query_row(&sql, params![now, id], |row| row.get(0))
+                .map_err(db_error)
+                .map(|valid: bool| valid && correction.source_id < id)
+        }
+        "observation" => {
+            let derived: DerivedPayload = serde_json::from_str(&payload)
+                .map_err(|_| invalid("Invalid observation payload"))?;
+            let origin = derived
+                .origin
+                .ok_or_else(|| invalid("Observation origin missing"))?;
+            Ok(authorized.is_some_and(|lease| {
+                lease.grant_id == origin.storage_grant_id
+                    && lease.epoch == origin.storage_epoch
+                    && lease.scope == origin.scope
+            }))
+        }
+        "episode" | "knowledge" | "task" => {
+            let mut statement = connection.prepare("SELECT parent_id, parent_revision FROM derived_edges WHERE child_id = ?1 ORDER BY parent_id").map_err(db_error)?;
+            let parents = statement
+                .query_map([id], |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+                })
+                .map_err(db_error)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(db_error)?;
+            if parents.is_empty() || parents.len() > MAX_SOURCES {
+                return Ok(false);
+            }
+            for (parent_id, parent_revision) in parents {
+                // Separate branches may share a root; a copy detects cycles
+                // on this branch without mistaking a diamond for a cycle.
+                let mut branch = visited.clone();
+                if !eligible_source(
+                    connection,
+                    parent_id,
+                    parent_revision,
+                    authorized,
+                    &mut branch,
+                )? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
+fn validate_candidate(
+    connection: &Connection,
+    candidate: &DerivedCandidate,
+    authorized: Option<&StorageLease>,
+) -> io::Result<DerivedPayload> {
+    let payload = DerivedPayload {
+        version: 1,
+        text: candidate.text.clone(),
+        attribution: candidate.attribution,
+        origin: candidate.origin.clone(),
+    };
+    validate_payload(connection, candidate.kind, &payload)?;
+    if candidate.kind == DerivedKind::Observation {
+        if !candidate.sources.is_empty() {
+            return Err(input("Observation root cannot cite a stored frame"));
+        }
+        let origin = candidate
+            .origin
+            .as_ref()
+            .ok_or_else(|| input("Observation origin missing"))?;
+        if !authorized.is_some_and(|lease| {
+            lease.grant_id == origin.storage_grant_id
+                && lease.epoch == origin.storage_epoch
+                && lease.scope == origin.scope
+        }) {
+            return Err(input("Observation grant is stale or absent"));
+        }
+    } else {
+        if !(1..=MAX_SOURCES).contains(&candidate.sources.len()) {
+            return Err(input("Derived source count is invalid"));
+        }
+        let mut seen = HashSet::new();
+        for (id, revision) in &candidate.sources {
+            if *id <= 0
+                || *revision <= 0
+                || !seen.insert(*id)
+                || !eligible_source(connection, *id, *revision, authorized, &mut HashSet::new())?
+            {
+                return Err(input("Derived source is stale or unauthorized"));
+            }
+            if matches!(
+                candidate.attribution,
+                Attribution::DirectUser | Attribution::ExplicitObjective
+            ) {
+                let kind: String = connection
+                    .query_row("SELECT kind FROM documents WHERE id = ?1", [id], |row| {
+                        row.get(0)
+                    })
+                    .map_err(db_error)?;
+                if !matches!(kind.as_str(), "exchange" | "correction") {
+                    return Err(input("User attribution requires direct user evidence"));
+                }
+            }
+        }
+    }
+    Ok(payload)
+}
+
+fn index_direct_user(
+    connection: &Connection,
+    id: i64,
+    candidate: &DerivedCandidate,
+) -> io::Result<()> {
+    if matches!(
+        candidate.attribution,
+        Attribution::DirectUser | Attribution::ExplicitObjective
+    ) {
+        connection
+            .execute(
+                "INSERT INTO derived_fts(rowid, text) VALUES (?1, ?2)",
+                params![id, candidate.text],
+            )
+            .map_err(db_error)?;
+    }
+    Ok(())
+}
+
+fn expected_direct_index(connection: &Connection) -> io::Result<Vec<(i64, String)>> {
+    let mut statement = connection.prepare("SELECT id, revision, payload FROM documents WHERE kind IN ('knowledge', 'task') AND lifecycle = 'active' ORDER BY id").map_err(db_error)?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })
+        .map_err(db_error)?;
+    let mut expected = Vec::new();
+    for row in rows {
+        let (id, revision, encoded) = row.map_err(db_error)?;
+        let payload: DerivedPayload =
+            serde_json::from_str(&encoded).map_err(|_| invalid("Invalid derived payload"))?;
+        if matches!(
+            payload.attribution,
+            Attribution::DirectUser | Attribution::ExplicitObjective
+        ) && eligible_source(connection, id, revision, None, &mut HashSet::new())?
+        {
+            expected.push((id, payload.text));
+        }
+    }
+    Ok(expected)
+}
+
+pub(super) fn validate_derived_index(connection: &Connection) -> io::Result<()> {
+    let mut statement = connection
+        .prepare("SELECT rowid, text FROM derived_fts ORDER BY rowid")
+        .map_err(db_error)?;
+    let actual = statement
+        .query_map([], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        })
+        .map_err(db_error)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(db_error)?;
+    if actual != expected_direct_index(connection)? {
+        return Err(invalid("Derived search index is inconsistent"));
+    }
+    Ok(())
+}
+
+pub(super) fn rebuild_derived_index(connection: &Connection) -> io::Result<()> {
+    let expected = expected_direct_index(connection)?;
+    connection
+        .execute("DELETE FROM derived_fts", [])
+        .map_err(db_error)?;
+    for (id, text) in expected {
+        connection
+            .execute(
+                "INSERT INTO derived_fts(rowid, text) VALUES (?1, ?2)",
+                params![id, text],
+            )
+            .map_err(db_error)?;
+    }
+    Ok(())
+}
+
+fn insert_candidate(
+    connection: &Connection,
+    candidate: &DerivedCandidate,
+    revision: i64,
+    authorized: Option<&StorageLease>,
+) -> io::Result<i64> {
+    let payload = validate_candidate(connection, candidate, authorized)?;
+    let encoded = serde_json::to_string(&payload).map_err(io::Error::other)?;
+    if encoded.len() > MAX_PAYLOAD_BYTES {
+        return Err(input("Derived payload exceeds document limit"));
+    }
+    let days = candidate.kind.days();
+    connection.execute(
+        "INSERT INTO documents(kind, scope, source, revision, lifecycle, tool_backed, payload, expires_at) VALUES (?1, 'normal', ?2, ?3, 'active', 0, ?4, strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ?5))",
+        params![candidate.kind.label(), candidate.kind.source(), revision, encoded, format!("+{days} days")],
+    ).map_err(db_error)?;
+    let id = connection.last_insert_rowid();
+    for (parent_id, parent_revision) in &candidate.sources {
+        connection.execute("INSERT INTO derived_edges(child_id, parent_id, parent_revision) VALUES (?1, ?2, ?3)", params![id, parent_id, parent_revision]).map_err(db_error)?;
+    }
+    index_direct_user(connection, id, candidate)?;
+    Ok(id)
+}
+
+fn retain_derived(connection: &Connection) -> io::Result<()> {
+    let now = now_utc(connection)?;
+    let mut expired = connection.prepare("SELECT id FROM documents WHERE kind IN ('observation', 'episode', 'knowledge', 'task') AND expires_at <= ?1 ORDER BY id").map_err(db_error)?;
+    let expired_ids = expired
+        .query_map([now], |row| row.get::<_, i64>(0))
+        .map_err(db_error)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(db_error)?;
+    drop(expired);
+    for id in expired_ids {
+        delete_subtree(connection, id)?;
+    }
+    for kind in [
+        DerivedKind::Observation,
+        DerivedKind::Episode,
+        DerivedKind::Knowledge,
+        DerivedKind::Task,
+    ] {
+        let mut old = connection
+            .prepare("SELECT id FROM documents WHERE kind = ?1 ORDER BY id DESC LIMIT -1 OFFSET ?2")
+            .map_err(db_error)?;
+        let old_ids = old
+            .query_map(params![kind.label(), kind.count_limit()], |row| {
+                row.get::<_, i64>(0)
+            })
+            .map_err(db_error)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(db_error)?;
+        drop(old);
+        for id in old_ids {
+            delete_subtree(connection, id)?;
+        }
+        let kind_bytes: i64 = connection.query_row("SELECT coalesce(sum(length(CAST(payload AS BLOB))), 0) FROM documents WHERE kind = ?1", [kind.label()], |row| row.get(0)).map_err(db_error)?;
+        if kind_bytes > kind.count_limit() * 2048 {
+            return Err(input("Derived kind payload budget exceeded"));
+        }
+    }
+    check_payload_budget(connection)
+}
+
+impl ContextEngine {
+    /// The durable cutoff hides earlier turns from implicit recency. It does
+    /// not delete evidence or suppress a later explicit topic search.
+    #[allow(dead_code)] // P5 connects the owner clear action.
+    pub(crate) fn clear_working_context(&mut self) -> io::Result<()> {
+        self.ensure_private()?;
+        let next_epoch = self
+            .authority_epoch
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("Context epoch exhausted"))?;
+        let transaction = self.connection.transaction().map_err(db_error)?;
+        transaction.execute("UPDATE context_meta SET clear_cutoff = (SELECT coalesce(max(id), 0) FROM documents), generation = generation + 1 WHERE id = 1", []).map_err(db_error)?;
+        transaction.commit().map_err(db_error)?;
+        self.authority_epoch = next_epoch;
+        Ok(())
+    }
+
+    /// A new summary of only pre-clear evidence is not new current context.
+    #[allow(dead_code)] // P5/P7 use this before implicit prompt selection.
+    pub(crate) fn implicit_current(&self, id: i64) -> io::Result<bool> {
+        let cutoff: i64 = self
+            .connection
+            .query_row(
+                "SELECT clear_cutoff FROM context_meta WHERE id = 1",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(db_error)?;
+        implicit_from(&self.connection, id, cutoff, &mut HashSet::new())
+    }
+
+    /// Transactional candidate insertion. The future producer must acquire and
+    /// recheck policy consent around model work before it calls this API.
+    #[allow(dead_code)] // P6/P7 connect validated proposals.
+    pub(crate) fn insert_derived(
+        &mut self,
+        candidate: &DerivedCandidate,
+        authorized: Option<&StorageLease>,
+    ) -> io::Result<i64> {
+        self.ensure_private()?;
+        let next_epoch = self
+            .authority_epoch
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("Context epoch exhausted"))?;
+        let transaction = self.connection.transaction().map_err(db_error)?;
+        let id = insert_candidate(&transaction, candidate, 1, authorized)?;
+        retain_derived(&transaction)?;
+        transaction.commit().map_err(db_error)?;
+        self.authority_epoch = next_epoch;
+        Ok(id)
+    }
+
+    /// Replacements retain the old row and ID as superseded provenance. A
+    /// visual root cannot be rewritten; a new capture must create a new root.
+    #[allow(dead_code)] // P7 uses this after validating source revisions.
+    pub(crate) fn replace_derived(
+        &mut self,
+        id: i64,
+        expected_revision: i64,
+        candidate: &DerivedCandidate,
+        authorized: Option<&StorageLease>,
+    ) -> io::Result<i64> {
+        if candidate.kind == DerivedKind::Observation || id <= 0 {
+            return Err(input("Observation origin cannot be replaced"));
+        }
+        self.ensure_private()?;
+        let next_epoch = self
+            .authority_epoch
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("Context epoch exhausted"))?;
+        let transaction = self.connection.transaction().map_err(db_error)?;
+        let old: Option<(String, i64, String)> = transaction
+            .query_row(
+                "SELECT kind, revision, lifecycle FROM documents WHERE id = ?1",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()
+            .map_err(db_error)?;
+        if old.as_ref()
+            != Some(&(
+                candidate.kind.label().into(),
+                expected_revision,
+                "active".into(),
+            ))
+        {
+            return Err(input("Derived replacement is stale"));
+        }
+        let next_revision = expected_revision
+            .checked_add(1)
+            .ok_or_else(|| input("Derived revision overflow"))?;
+        transaction.execute("UPDATE documents SET lifecycle = 'superseded', updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?1", [id]).map_err(db_error)?;
+        transaction
+            .execute("DELETE FROM derived_fts WHERE rowid = ?1", [id])
+            .map_err(db_error)?;
+        let new_id = insert_candidate(&transaction, candidate, next_revision, authorized)?;
+        retain_derived(&transaction)?;
+        rebuild_derived_index(&transaction)?;
+        transaction.commit().map_err(db_error)?;
+        self.authority_epoch = next_epoch;
+        Ok(new_id)
+    }
+}
+
+fn implicit_from(
+    connection: &Connection,
+    id: i64,
+    cutoff: i64,
+    seen: &mut HashSet<i64>,
+) -> io::Result<bool> {
+    if id <= cutoff || !seen.insert(id) || seen.len() > 768 {
+        return Ok(false);
+    }
+    let kind: Option<String> = connection
+        .query_row("SELECT kind FROM documents WHERE id = ?1", [id], |row| {
+            row.get(0)
+        })
+        .optional()
+        .map_err(db_error)?;
+    match kind.as_deref() {
+        Some("episode" | "knowledge" | "task") => {
+            let mut statement = connection
+                .prepare("SELECT parent_id FROM derived_edges WHERE child_id = ?1")
+                .map_err(db_error)?;
+            let parents = statement
+                .query_map([id], |row| row.get::<_, i64>(0))
+                .map_err(db_error)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(db_error)?;
+            for parent in parents {
+                let mut branch = seen.clone();
+                if implicit_from(connection, parent, cutoff, &mut branch)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        Some("correction") => {
+            let source: i64 = connection
+                .query_row(
+                    "SELECT json_extract(payload, '$.source_id') FROM documents WHERE id = ?1",
+                    [id],
+                    |row| row.get(0),
+                )
+                .map_err(db_error)?;
+            implicit_from(connection, source, cutoff, seen)
+        }
+        Some("exchange" | "observation") => Ok(true),
+        _ => Ok(false),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn primary_rows(connection: &Connection) -> Vec<String> {
+        connection
+            .prepare("SELECT json_array(id, kind, created_at, updated_at, scope, source, revision, lifecycle, tool_backed, hex(CAST(payload AS BLOB)), expires_at) FROM documents ORDER BY id")
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    }
+
+    fn origin(engine: &ContextEngine) -> ObservationOrigin {
+        ObservationOrigin {
+            captured_at: now_utc(&engine.connection).unwrap(),
+            scope: ObservationScope::Window { id: 42 },
+            app_id: "fixture.app".into(),
+            app_class: "Fixture".into(),
+            pid: 123,
+            capture_grant_id: "a".repeat(32),
+            capture_epoch: 7,
+            storage_grant_id: "b".repeat(32),
+            storage_epoch: 19,
+            model_id: "exact-local-model".into(),
+            source_revision: 1,
+        }
+    }
+
+    fn storage_lease() -> StorageLease {
+        StorageLease {
+            epoch: 19,
+            grant_id: "b".repeat(32),
+            scope: ObservationScope::Window { id: 42 },
+        }
+    }
+
+    fn candidate(
+        kind: DerivedKind,
+        attribution: Attribution,
+        text: &str,
+        sources: Vec<(i64, i64)>,
+    ) -> DerivedCandidate {
+        DerivedCandidate {
+            kind,
+            attribution,
+            text: text.into(),
+            origin: None,
+            sources,
+        }
+    }
+
+    #[test]
+    fn roots_lineage_clear_cutoff_and_direct_index_are_bounded() {
+        let mut engine = ContextEngine::transient().unwrap();
+        let old = engine
+            .commit_exchange("old garden objective", "reply", false)
+            .unwrap();
+        let root = DerivedCandidate {
+            kind: DerivedKind::Observation,
+            attribution: Attribution::UncertainVisual,
+            text: "Possibly a green status badge".into(),
+            origin: Some(origin(&engine)),
+            sources: Vec::new(),
+        };
+        assert!(engine.insert_derived(&root, None).is_err());
+        let observation = engine
+            .insert_derived(&root, Some(&storage_lease()))
+            .unwrap();
+        assert!(
+            engine
+                .insert_derived(
+                    &candidate(
+                        DerivedKind::Knowledge,
+                        Attribution::DirectUser,
+                        "verified green badge",
+                        vec![(observation, 1)]
+                    ),
+                    Some(&storage_lease())
+                )
+                .is_err()
+        );
+        let inferred = engine
+            .insert_derived(
+                &candidate(
+                    DerivedKind::Knowledge,
+                    Attribution::UncertainInference,
+                    "Maybe the status is healthy",
+                    vec![(observation, 1)],
+                ),
+                Some(&storage_lease()),
+            )
+            .unwrap();
+        assert!(engine.implicit_current(inferred).unwrap());
+        let indexed: i64 = engine
+            .connection
+            .query_row("SELECT count(*) FROM derived_fts", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(indexed, 0); // No uncertain visual text enters the direct-user index.
+
+        engine.clear_working_context().unwrap();
+        assert!(engine.recent_exchanges().unwrap().is_empty());
+        let later = engine
+            .insert_derived(
+                &candidate(
+                    DerivedKind::Episode,
+                    Attribution::Synthesis,
+                    "Earlier garden work",
+                    vec![(observation, 1)],
+                ),
+                Some(&storage_lease()),
+            )
+            .unwrap();
+        assert!(!engine.implicit_current(later).unwrap());
+        let fresh = engine
+            .commit_exchange("new objective", "reply", false)
+            .unwrap();
+        let direct = engine
+            .insert_derived(
+                &candidate(
+                    DerivedKind::Task,
+                    Attribution::ExplicitObjective,
+                    "Finish the new objective",
+                    vec![(fresh, 1)],
+                ),
+                None,
+            )
+            .unwrap();
+        assert!(engine.implicit_current(direct).unwrap());
+        assert_eq!(
+            engine
+                .recent_exchanges()
+                .unwrap()
+                .iter()
+                .map(|document| document.id)
+                .collect::<Vec<_>>(),
+            [fresh]
+        );
+        assert_eq!(
+            engine
+                .connection
+                .query_row("SELECT count(*) FROM derived_fts", [], |row| row
+                    .get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        assert!(
+            engine
+                .insert_derived(
+                    &candidate(
+                        DerivedKind::Task,
+                        Attribution::ExplicitObjective,
+                        "Old objective",
+                        vec![(old, 1)]
+                    ),
+                    None
+                )
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn correction_and_forget_deindex_and_cascade_derived_evidence() {
+        let mut engine = ContextEngine::transient().unwrap();
+        let source = engine
+            .commit_exchange("the valve is blue", "reply", false)
+            .unwrap();
+        let direct = engine
+            .insert_derived(
+                &candidate(
+                    DerivedKind::Knowledge,
+                    Attribution::DirectUser,
+                    "Valve is blue",
+                    vec![(source, 1)],
+                ),
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            engine
+                .connection
+                .query_row("SELECT count(*) FROM derived_fts", [], |row| row
+                    .get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        let correction = engine.correct(source, 1, "the valve is red").unwrap();
+        assert_eq!(
+            engine
+                .connection
+                .query_row("SELECT count(*) FROM derived_fts", [], |row| row
+                    .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        assert!(
+            !eligible_source(&engine.connection, direct, 1, None, &mut HashSet::new()).unwrap()
+        );
+        engine.forget(source).unwrap();
+        assert_eq!(
+            engine
+                .connection
+                .query_row(
+                    "SELECT count(*) FROM documents WHERE id IN (?1, ?2, ?3)",
+                    params![source, direct, correction],
+                    |row| row.get::<_, i64>(0)
+                )
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            engine
+                .connection
+                .query_row("SELECT count(*) FROM derived_edges", [], |row| row
+                    .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn rejected_write_rolls_back_replacement_and_bad_root_metadata() {
+        let mut engine = ContextEngine::transient().unwrap();
+        let source = engine
+            .commit_exchange("a direct fact", "reply", false)
+            .unwrap();
+        let original = candidate(
+            DerivedKind::Knowledge,
+            Attribution::DirectUser,
+            "A direct fact",
+            vec![(source, 1)],
+        );
+        let id = engine.insert_derived(&original, None).unwrap();
+        let before = primary_rows(&engine.connection);
+        let index_before: i64 = engine
+            .connection
+            .query_row("SELECT count(*) FROM derived_fts", [], |row| row.get(0))
+            .unwrap();
+        let invalid = candidate(
+            DerivedKind::Knowledge,
+            Attribution::DirectUser,
+            "Changed fact",
+            vec![(source, 2)],
+        );
+        assert!(engine.replace_derived(id, 1, &invalid, None).is_err());
+        assert_eq!(primary_rows(&engine.connection), before);
+        assert_eq!(
+            engine
+                .connection
+                .query_row("SELECT count(*) FROM derived_fts", [], |row| row
+                    .get::<_, i64>(0))
+                .unwrap(),
+            index_before
+        );
+
+        let mut bad_origin = origin(&engine);
+        bad_origin.capture_grant_id = "not-a-grant".into();
+        let bad_root = DerivedCandidate {
+            kind: DerivedKind::Observation,
+            text: "Possibly a status indicator".into(),
+            attribution: Attribution::UncertainVisual,
+            origin: Some(bad_origin),
+            sources: Vec::new(),
+        };
+        assert!(
+            engine
+                .insert_derived(&bad_root, Some(&storage_lease()))
+                .is_err()
+        );
+        assert_eq!(primary_rows(&engine.connection), before);
+    }
+
+    #[test]
+    fn malformed_v7_origin_and_reuse_are_rejected_without_rewriting_file() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let path = dir.path().join("memory.db");
+        let mut engine = ContextEngine::open_at(&path).unwrap();
+        let root = DerivedCandidate {
+            kind: DerivedKind::Observation,
+            text: "Possibly a status indicator".into(),
+            attribution: Attribution::UncertainVisual,
+            origin: Some(origin(&engine)),
+            sources: Vec::new(),
+        };
+        let id = engine
+            .insert_derived(&root, Some(&storage_lease()))
+            .unwrap();
+        engine.connection.execute(
+            "UPDATE documents SET payload = json_set(payload, '$.origin.capture_grant_id', 'bad') WHERE id = ?1",
+            [id],
+        ).unwrap();
+        drop(engine);
+        let before = std::fs::read(&path).unwrap();
+        assert!(ContextEngine::open_at(&path).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+
+        let connection = Connection::open(&path).unwrap();
+        connection.execute("UPDATE documents SET payload = json_set(payload, '$.origin.capture_grant_id', ?1) WHERE id = ?2", params!["a".repeat(32), id]).unwrap();
+        connection.execute("INSERT INTO observation_reuse(observation_id, grant_id, grant_epoch, app_id, window_id, expires_at) VALUES (?1, ?2, 1, 'wrong.app', 42, '2027-01-01T00:00:00.000Z')", params![id, "c".repeat(32)]).unwrap();
+        drop(connection);
+        let before = std::fs::read(&path).unwrap();
+        assert!(ContextEngine::open_at(&path).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+
+        let connection = Connection::open(&path).unwrap();
+        connection
+            .execute("DELETE FROM observation_reuse", [])
+            .unwrap();
+        connection
+            .execute(
+                "UPDATE context_meta SET clear_cutoff = 1000, generation = 1",
+                [],
+            )
+            .unwrap();
+        drop(connection);
+        let before = std::fs::read(&path).unwrap();
+        assert!(ContextEngine::open_at(&path).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+
+    #[test]
+    fn derived_index_rebuilds_from_eligible_minimized_text() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let path = dir.path().join("memory.db");
+        let mut engine = ContextEngine::open_at(&path).unwrap();
+        let source = engine
+            .commit_exchange("direct owner evidence", "reply", false)
+            .unwrap();
+        let id = engine
+            .insert_derived(
+                &candidate(
+                    DerivedKind::Knowledge,
+                    Attribution::DirectUser,
+                    "Minimized direct evidence",
+                    vec![(source, 1)],
+                ),
+                None,
+            )
+            .unwrap();
+        engine
+            .connection
+            .execute("DELETE FROM derived_fts WHERE rowid = ?1", [id])
+            .unwrap();
+        drop(engine);
+        let reopened = ContextEngine::open_at(&path).unwrap();
+        let indexed: String = reopened
+            .connection
+            .query_row(
+                "SELECT text FROM derived_fts WHERE rowid = ?1",
+                [id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(indexed, "Minimized direct evidence");
+        assert_eq!(
+            reopened
+                .connection
+                .query_row("SELECT count(*) FROM derived_fts", [], |row| row
+                    .get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+    }
+
+    #[test]
+    fn observation_count_retention_cascades_to_its_derived_child() {
+        let mut engine = ContextEngine::transient().unwrap();
+        let root = DerivedCandidate {
+            kind: DerivedKind::Observation,
+            text: "Possibly an indicator".into(),
+            attribution: Attribution::UncertainVisual,
+            origin: Some(origin(&engine)),
+            sources: Vec::new(),
+        };
+        let first = engine
+            .insert_derived(&root, Some(&storage_lease()))
+            .unwrap();
+        let child = engine
+            .insert_derived(
+                &candidate(
+                    DerivedKind::Episode,
+                    Attribution::Synthesis,
+                    "Uncertain episode",
+                    vec![(first, 1)],
+                ),
+                Some(&storage_lease()),
+            )
+            .unwrap();
+        for _ in 0..MAX_OBSERVATIONS {
+            engine
+                .insert_derived(&root, Some(&storage_lease()))
+                .unwrap();
+        }
+        assert_eq!(
+            engine
+                .connection
+                .query_row(
+                    "SELECT count(*) FROM documents WHERE kind = 'observation'",
+                    [],
+                    |row| row.get::<_, i64>(0)
+                )
+                .unwrap(),
+            MAX_OBSERVATIONS
+        );
+        assert_eq!(
+            engine
+                .connection
+                .query_row(
+                    "SELECT count(*) FROM documents WHERE id IN (?1, ?2)",
+                    params![first, child],
+                    |row| row.get::<_, i64>(0)
+                )
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            engine
+                .connection
+                .query_row("SELECT count(*) FROM derived_edges", [], |row| row
+                    .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn v6_upgrade_rolls_back_then_preserves_primary_bytes_ids_and_cutoff() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let path = dir.path().join("memory.db");
+        let mut connection = Connection::open(&path).unwrap();
+        create_schema_for_version(&mut connection, PREVIOUS_VERSION).unwrap();
+        let maximum = "x".repeat(MAX_REQUEST_BYTES);
+        for (request, tool_backed) in [
+            ("first", 0),
+            ("deleted", 0),
+            (maximum.as_str(), 0),
+            ("tool request", 1),
+        ] {
+            let payload =
+                serde_json::to_string(&ExchangePayload::new(request, "answer").unwrap()).unwrap();
+            connection.execute("INSERT INTO documents(kind, scope, source, revision, lifecycle, tool_backed, payload) VALUES ('exchange', 'normal', 'user_turn', 1, 'active', ?1, ?2)", params![tool_backed, payload]).unwrap();
+        }
+        connection
+            .execute("DELETE FROM documents WHERE id = 2", [])
+            .unwrap();
+        let correction =
+            serde_json::to_string(&CorrectionPayload::new(1, "corrected first request").unwrap())
+                .unwrap();
+        connection
+            .execute(
+                "UPDATE documents SET lifecycle = 'superseded' WHERE id = 1",
+                [],
+            )
+            .unwrap();
+        connection.execute("INSERT INTO documents(kind, scope, source, revision, lifecycle, tool_backed, payload) VALUES ('correction', 'normal', 'user_correction', 2, 'active', 0, ?1)", [correction]).unwrap();
+        connection.execute("UPDATE documents SET created_at = '2026-01-01T00:00:00.000Z', updated_at = '2026-01-01T00:00:00.000Z' WHERE id IN (1, 3)", []).unwrap();
+        let before_rows = primary_rows(&connection);
+        let before_bytes = std::fs::read(&path).unwrap();
+        assert!(
+            upgrade_v6_steps(&mut connection, || Err(io::Error::other(
+                "injected migration failure"
+            )))
+            .is_err()
+        );
+        assert_eq!(database_version(&connection).unwrap(), PREVIOUS_VERSION);
+        drop(connection);
+        assert_eq!(std::fs::read(&path).unwrap(), before_bytes);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let mut engine = ContextEngine::open_at(&path).unwrap();
+        let after_rows = primary_rows(&engine.connection);
+        assert_eq!(after_rows, before_rows);
+        assert_eq!(database_version(&engine.connection).unwrap(), VERSION);
+        assert_eq!(
+            engine
+                .connection
+                .query_row("SELECT clear_cutoff FROM context_meta", [], |row| row
+                    .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        engine.clear_working_context().unwrap();
+        assert!(engine.recent_exchanges().unwrap().is_empty());
+        let cutoff: i64 = engine
+            .connection
+            .query_row("SELECT clear_cutoff FROM context_meta", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(cutoff, 5);
+        drop(engine);
+        let mut reopened = ContextEngine::open_at(&path).unwrap();
+        assert_eq!(database_version(&reopened.connection).unwrap(), VERSION);
+        assert!(reopened.recent_exchanges().unwrap().is_empty());
+        let fresh = reopened
+            .commit_exchange("after clear", "reply", false)
+            .unwrap();
+        assert_eq!(
+            reopened
+                .recent_exchanges()
+                .unwrap()
+                .iter()
+                .map(|document| document.id)
+                .collect::<Vec<_>>(),
+            [fresh]
+        );
+    }
+}

@@ -25,6 +25,7 @@ const MAX_APP_BYTES: usize = 64;
 #[allow(dead_code)] // P3 connects turn leases to on-demand capture.
 pub(crate) struct ObservationLease {
     pub(crate) epoch: u64,
+    pub(crate) grant_id: String,
     pub(crate) scope: ObservationScope,
     pub(crate) identity: WindowIdentity,
     pub(crate) excluded_apps: Vec<String>,
@@ -49,6 +50,7 @@ pub(crate) struct ObservationPolicy {
     excluded_apps: Vec<String>,
     expires_at: Option<Instant>,
     identity: Option<WindowIdentity>,
+    capture_grant_id: Option<String>,
     frame: Option<Frame>,
     storage_phase: StoragePhase,
     storage_scope: Option<ObservationScope>,
@@ -83,6 +85,7 @@ impl ObservationPolicy {
             excluded_apps: Vec::new(),
             expires_at: None,
             identity: None,
+            capture_grant_id: None,
             frame: None,
             storage_phase: StoragePhase::Off,
             storage_scope: None,
@@ -98,7 +101,7 @@ impl ObservationPolicy {
         self.storage_grant_id = None;
     }
 
-    fn fresh_storage_id() -> io::Result<String> {
+    fn fresh_grant_id() -> io::Result<String> {
         let mut bytes = [0_u8; 16];
         File::open("/dev/urandom")?.read_exact(&mut bytes)?;
         Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
@@ -147,6 +150,7 @@ impl ObservationPolicy {
             self.expires_at = None;
             self.frame = None;
             self.identity = None;
+            self.capture_grant_id = None;
             self.reset_storage(StoragePhase::Off);
         }
         Ok(())
@@ -176,6 +180,7 @@ impl ObservationPolicy {
             }),
             storage_grant_id: self.storage_grant_id.clone(),
             capture_supported: self.identity.is_some(),
+            capture_grant_id: self.capture_grant_id.clone(),
         })
     }
 
@@ -204,9 +209,11 @@ impl ObservationPolicy {
                         "Observation grant duration must be 1 to 900 seconds",
                     ));
                 }
+                let grant_id = Self::fresh_grant_id()?;
                 self.advance()?;
                 self.scope = Some(scope);
                 self.identity = None;
+                self.capture_grant_id = Some(grant_id);
                 self.frame = None;
                 self.reset_storage(StoragePhase::Off);
                 self.excluded_apps = excluded_apps;
@@ -246,6 +253,7 @@ impl ObservationPolicy {
                 self.phase = ObservationPhase::Off;
                 self.scope = None;
                 self.identity = None;
+                self.capture_grant_id = None;
                 self.frame = None;
                 self.excluded_apps.clear();
                 self.expires_at = None;
@@ -268,7 +276,7 @@ impl ObservationPolicy {
                     self.expires_at
                         .ok_or_else(|| io::Error::other("Capture expiry missing"))?,
                 );
-                let grant_id = Self::fresh_storage_id()?;
+                let grant_id = Self::fresh_grant_id()?;
                 self.advance()?;
                 self.frame = None;
                 self.storage_phase = StoragePhase::Armed;
@@ -591,6 +599,10 @@ impl ObservationPolicy {
         }
         Ok(ObservationLease {
             epoch: self.epoch,
+            grant_id: self
+                .capture_grant_id
+                .clone()
+                .ok_or_else(|| io::Error::other("Capture grant identity missing"))?,
             scope: requested.clone(),
             identity: self.identity.clone().ok_or_else(|| {
                 io::Error::new(
@@ -611,6 +623,7 @@ impl ObservationPolicy {
         ) || self.epoch != lease.epoch
             || self.scope.as_ref() != Some(&lease.scope)
             || self.identity.as_ref() != Some(&lease.identity)
+            || self.capture_grant_id.as_ref() != Some(&lease.grant_id)
         {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,

@@ -1,0 +1,26 @@
+# Stack 4 P4 — versioned derived context records
+
+Status: **source/fixture PASS; owner controls, producer, native capture, real provider and installed gates OPEN**, 2026-12-26. Base revision: `5b7d111` (Stack 4 P3). Branch: `codex/mvp5-stack4-run`. This receipt belongs to the P4 commit; the next receipt records its hash.
+
+## Visible result and authority
+
+Accepted version-6 stores upgrade in one SQLite transaction to schema version 7. The upgrade adds metadata, evidence edges, an observation reuse-edge table and a rebuildable derived FTS5 index without changing accepted primary document IDs, fields or payload bytes. A failed upgrade rolls back to the byte-identical version-6 file. The same schema runs in transient `:memory:` engines. Version 1, unknown and corrupt stores still fail closed. Version-5 stores first take their existing version-5-to-6 upgrade; the two upgrades are separate transactions.
+
+The primary `documents` table can now hold four typed, minimized kinds: uncertain visual observation roots, episodes, knowledge and explicit-objective tasks. A root stores canonical capture time, selected window scope, validated application labels and PID, restart-distinct capture and storage grant IDs/epochs, exact model ID string and event revision. It stores no frame or raw OCR placeholder. Later records cite eligible primary IDs and revisions; direct-user knowledge/tasks require user-authored exchange or correction evidence. Expired, corrected, superseded, forgotten or unauthorized ancestors cannot qualify for later derived insertion or indexed recall. Source forget and retention cascade through dependent edges. Original observation origins cannot be replaced.
+
+Observation, episode, knowledge and task rows have respective maxima of 256/128/256/128 and 30/90/180/90-day expiry. Minimized text is limited to 512/1024/512/512 bytes and four lines; every derived row has at most eight evidence parents. Per-kind JSON and total 16 MiB logical payload budgets are checked transactionally. Expired rows become ineligible immediately and are pruned on a later derived write. Only eligible direct-user knowledge and explicit-objective text enters derived FTS; uncertain visual and inference text is excluded. The index is reconstructed from validated primary records on reopen.
+
+Versioned `context_meta` holds a durable clear cutoff and generation. Clear hides earlier exchanges from implicit recency without deleting them. Derived records above the cutoff remain outside implicit current context when their eligible source lineage is wholly earlier than the cutoff. An explicit eligible topic search can still find retained old evidence. A fresh store, including `:memory:`, starts at cutoff zero; a persistent cutoff survives reopen. P5 must connect the owner clear and delete-all controls and reset metadata when delete-all creates a fresh store.
+
+There is **no automatic producer or native background capture** in P4. The transactional insert/replace API takes a `StorageLease`, checks matching scope, grant identity and epoch, and validates record structure and evidence. It cannot independently attest caller-built capture identity or exact model output. P6 must construct origin from trusted capture/provider state, acquire and recheck live `ObservationPolicy` consent with general persistence immediately before commit, and reject revoked/private/stale work. No model proposal may attest to its own origin. P5 must implement owner inspection, forget/delete-all and explicit bounded reuse before any normal screen-derived retrieval.
+
+## Checks and evidence level
+
+- `cargo test context::engine::derived --quiet` — targeted migration, provenance, rollback, corruption, index, cutoff and retention fixtures passed.
+- Final `make verify` — formatting, all-target compile, strict Clippy and all source tests passed: **232 passed, 0 failed, 5 intentionally ignored**.
+- Read-only independent review found no migration/data-loss blocker; it identified trusted origin construction and live lease recheck as an explicit P6 gate. Its final review found no additional P4 blocker.
+- `git diff --check` and scoped staged diff check are required before this commit.
+
+Temporary fixtures cover version-6 ID gaps, corrections, tied timestamps, a retained tool-backed exchange and maximum request payload. They compare every accepted primary field and payload byte after upgrade and reopen, inject migration and replacement-write failures, and verify rollback. Other fixtures reject malformed root and reuse metadata without rewriting the file, rebuild a damaged derived index, prove correction/forget deindex and cascade, retain only the newest 256 observation roots, and verify cutoff lineage after persistent reopen. Existing v1 rejection, private/disposable engine and ordinary memory tests remain in the full suite.
+
+These are source and fixture results only. The 16 MiB and per-kind caps bound logical payload, not SQLite physical pages, indexes, rollback journals, backups or recoverable deleted bytes. No owner `memory.db`, live screen, microphone, configured model, installed service, deployment or network push was used. P5 begins with owner controls and must not treat typed storage as permission for automatic observation.

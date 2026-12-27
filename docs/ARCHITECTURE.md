@@ -10,7 +10,7 @@ This document separates observed source behavior, the immediate desktop MVP, and
 | `src/agent.rs` | Daemon loop, startup configuration, IPC polling and signal shutdown |
 | `src/ipc.rs`, `src/protocol.rs` | JSON-over-Unix-socket request/response and approval exchange, same-UID peer check, mode-0600 socket, bounded framing, one daemon lock, up to eight workers |
 | `src/context/agent_context.rs`, `src/context/context_budget.rs` | Immutable per-turn prompt snapshot formatting and estimated budget; complete latest request |
-| `src/context/engine.rs` | One version-6 SQLite exchange/correction authority on disk or `:memory:`; validation, retention, retrieval and owner controls |
+| `src/context/engine.rs`, `src/context/engine/derived.rs` | One version-7 SQLite authority on disk or `:memory:`; exchanges, corrections, typed bounded derived records, evidence edges and working-context cutoff. Derived records have no automatic producer yet |
 | `src/inference/mod.rs`, `src/inference/request.rs`, `src/inference/provider.rs` | Turn ordering, budgeted chat-completion JSON, blocking local HTTP, structured tool parsing, typed preflight and bounded sequential loop |
 | `src/tools/read.rs` | Exact selected-file grant, bounded UTF-8 prefix read and model-argument validation |
 | `src/tools/inspect.rs`, `src/tools/open.rs`, `src/tools/write.rs` | Read-only Linux facts, validated launch targets and scoped text writes |

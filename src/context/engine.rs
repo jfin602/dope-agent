@@ -14,8 +14,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::AgentPaths;
 
-const VERSION: i64 = 6;
-const PREVIOUS_VERSION: i64 = 5;
+mod derived;
+use derived::{rebuild_derived_index, validate_derived, validate_derived_index};
+
+const VERSION: i64 = 7;
+const PREVIOUS_VERSION: i64 = 6;
+const LEGACY_VERSION: i64 = 5;
 const SCHEMA: &str = "CREATE TABLE documents (\
     id INTEGER PRIMARY KEY AUTOINCREMENT, \
     kind TEXT NOT NULL, \
@@ -32,6 +36,12 @@ const INDEX: &str = "CREATE INDEX documents_scope_id ON documents(scope, id)";
 const EXPIRY_COLUMN: &str = "ALTER TABLE documents ADD COLUMN expires_at TEXT";
 const FTS_SCHEMA: &str =
     "CREATE VIRTUAL TABLE document_fts USING fts5(request_text, tokenize='unicode61')";
+const DERIVED_SCHEMA: &str = "CREATE TABLE context_meta (id INTEGER PRIMARY KEY CHECK(id = 1), clear_cutoff INTEGER NOT NULL CHECK(clear_cutoff >= 0), generation INTEGER NOT NULL CHECK(generation >= 0));\
+INSERT INTO context_meta(id, clear_cutoff, generation) VALUES (1, 0, 0);\
+CREATE TABLE derived_edges (child_id INTEGER NOT NULL, parent_id INTEGER NOT NULL, parent_revision INTEGER NOT NULL CHECK(parent_revision > 0), PRIMARY KEY(child_id, parent_id));\
+CREATE INDEX derived_edges_parent ON derived_edges(parent_id);\
+CREATE TABLE observation_reuse (observation_id INTEGER PRIMARY KEY, grant_id TEXT NOT NULL, grant_epoch INTEGER NOT NULL CHECK(grant_epoch > 0), app_id TEXT NOT NULL, window_id INTEGER NOT NULL CHECK(window_id > 0), expires_at TEXT NOT NULL);\
+CREATE VIRTUAL TABLE derived_fts USING fts5(text, tokenize='unicode61')";
 const MAX_REQUEST_BYTES: usize = 4096;
 const MAX_ANSWER_BYTES: usize = 32 * 1024;
 const MAX_CORRECTION_BYTES: usize = 2048;
@@ -259,13 +269,17 @@ impl ContextEngine {
             // never be the sole basis for changing an existing file.
             validate_existing(&connection)?;
             match database_version(&connection)? {
-                PREVIOUS_VERSION => upgrade_v5(&mut connection)?,
+                LEGACY_VERSION => {
+                    upgrade_v5(&mut connection)?;
+                    upgrade_v6(&mut connection)?;
+                }
+                PREVIOUS_VERSION => upgrade_v6(&mut connection)?,
                 VERSION => {
-                    if validate_v6_index(&connection).is_err() {
+                    if validate_v7_index(&connection).is_err() {
                         // The primary records were validated read-only above. A derived
                         // index can be rebuilt without changing their identity or bytes.
                         rebuild_fts(&mut connection)?;
-                        validate_v6_index(&connection)?;
+                        validate_v7_index(&connection)?;
                     }
                 }
                 _ => return Err(invalid("Unsupported context database version")),
@@ -421,6 +435,7 @@ impl ContextEngine {
                 params![id, claim],
             )
             .map_err(db_error)?;
+        rebuild_derived_index(&transaction)?;
         check_payload_budget(&transaction)?;
         transaction.commit().map_err(db_error)?;
         self.authority_epoch = next_epoch;
@@ -567,7 +582,7 @@ impl ContextEngine {
         self.ensure_private()?;
         let now = now_utc(&self.connection)?;
         let mut statement = self.connection.prepare(
-            "SELECT id, created_at, tool_backed, payload FROM documents WHERE kind = 'exchange' AND scope = 'normal' AND source = 'user_turn' AND revision = 1 AND lifecycle = 'active' AND (expires_at IS NULL OR (strftime('%Y-%m-%dT%H:%M:%fZ', expires_at) = expires_at AND expires_at > ?1)) ORDER BY id DESC LIMIT ?2"
+            "SELECT id, created_at, tool_backed, payload FROM documents WHERE kind = 'exchange' AND scope = 'normal' AND source = 'user_turn' AND revision = 1 AND lifecycle = 'active' AND id > (SELECT clear_cutoff FROM context_meta WHERE id = 1) AND (expires_at IS NULL OR (strftime('%Y-%m-%dT%H:%M:%fZ', expires_at) = expires_at AND expires_at > ?1)) ORDER BY id DESC LIMIT ?2"
         ).map_err(db_error)?;
         let rows = statement
             .query_map(params![now, MAX_RECENT], |row| {
@@ -894,7 +909,7 @@ fn parse_recall(
 /// Recursive deletion also runs during exchange retention, avoiding orphans.
 fn delete_subtree(connection: &Connection, id: i64) -> io::Result<()> {
     let mut statement = connection.prepare(
-        "WITH RECURSIVE descendants(id) AS (SELECT ?1 UNION ALL SELECT d.id FROM documents d JOIN descendants p ON d.kind = 'correction' AND json_extract(d.payload, '$.source_id') = p.id) SELECT id FROM descendants"
+        "WITH RECURSIVE descendants(id) AS (SELECT ?1 UNION SELECT d.id FROM documents d JOIN descendants p ON d.kind = 'correction' AND json_extract(d.payload, '$.source_id') = p.id UNION SELECT e.child_id FROM derived_edges e JOIN descendants p ON e.parent_id = p.id) SELECT id FROM descendants"
     ).map_err(db_error)?;
     let ids = statement
         .query_map([id], |row| row.get::<_, i64>(0))
@@ -903,6 +918,21 @@ fn delete_subtree(connection: &Connection, id: i64) -> io::Result<()> {
         .map_err(db_error)?;
     drop(statement);
     for child in ids.into_iter().rev() {
+        connection
+            .execute("DELETE FROM derived_fts WHERE rowid = ?1", [child])
+            .map_err(db_error)?;
+        connection
+            .execute(
+                "DELETE FROM observation_reuse WHERE observation_id = ?1",
+                [child],
+            )
+            .map_err(db_error)?;
+        connection
+            .execute(
+                "DELETE FROM derived_edges WHERE child_id = ?1 OR parent_id = ?1",
+                [child],
+            )
+            .map_err(db_error)?;
         connection
             .execute("DELETE FROM document_fts WHERE rowid = ?1", [child])
             .map_err(db_error)?;
@@ -1161,6 +1191,10 @@ fn activity_overlap(text: &str, terms: &[String]) -> usize {
 }
 
 fn create_schema(connection: &mut Connection) -> io::Result<()> {
+    create_schema_for_version(connection, VERSION)
+}
+
+fn create_schema_for_version(connection: &mut Connection, version: i64) -> io::Result<()> {
     let transaction = connection.transaction().map_err(db_error)?;
     let count: i64 = transaction
         .query_row("SELECT count(*) FROM sqlite_master", [], |row| row.get(0))
@@ -1172,8 +1206,13 @@ fn create_schema(connection: &mut Connection) -> io::Result<()> {
     transaction.execute_batch(INDEX).map_err(db_error)?;
     transaction.execute_batch(EXPIRY_COLUMN).map_err(db_error)?;
     transaction.execute_batch(FTS_SCHEMA).map_err(db_error)?;
+    if version == VERSION {
+        transaction
+            .execute_batch(DERIVED_SCHEMA)
+            .map_err(db_error)?;
+    }
     transaction
-        .execute_batch(&format!("PRAGMA user_version = {VERSION}"))
+        .execute_batch(&format!("PRAGMA user_version = {version}"))
         .map_err(db_error)?;
     transaction.commit().map_err(db_error)
 }
@@ -1189,12 +1228,18 @@ fn validate_existing(connection: &Connection) -> io::Result<()> {
     if version == 1 {
         return Err(invalid("Legacy v1 database requires explicit retirement"));
     }
-    if version != PREVIOUS_VERSION && version != VERSION {
+    if !matches!(version, LEGACY_VERSION | PREVIOUS_VERSION | VERSION) {
         return Err(invalid("Unsupported context database version"));
     }
     if version == VERSION {
+        validate_v7_schema(connection)?;
+        validate_documents(connection, true, true)?;
+        validate_derived(connection)?;
+        return Ok(());
+    }
+    if version == PREVIOUS_VERSION {
         validate_v6_schema(connection)?;
-        validate_documents(connection, true)?;
+        validate_documents(connection, true, false)?;
         return Ok(());
     }
     let mut statement = connection.prepare("SELECT type, name, sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY name").map_err(db_error)?;
@@ -1216,7 +1261,7 @@ fn validate_existing(connection: &Connection) -> io::Result<()> {
     {
         return Err(invalid("Unexpected context database schema"));
     }
-    validate_documents(connection, false)
+    validate_documents(connection, false, false)
 }
 
 fn database_version(connection: &Connection) -> io::Result<i64> {
@@ -1234,7 +1279,11 @@ fn now_utc(connection: &Connection) -> io::Result<String> {
 }
 
 /// Validate primary records before trusting them as a source for an index rebuild.
-fn validate_documents(connection: &Connection, has_expiry: bool) -> io::Result<()> {
+fn validate_documents(
+    connection: &Connection,
+    has_expiry: bool,
+    allow_derived: bool,
+) -> io::Result<()> {
     let expiry = if has_expiry { ", expires_at" } else { "" };
     let mut rows = connection
         .prepare(&format!("SELECT id, kind, scope, source, revision, lifecycle, created_at, updated_at, tool_backed, payload{expiry} FROM documents"))
@@ -1274,6 +1323,14 @@ fn validate_documents(connection: &Connection, has_expiry: bool) -> io::Result<(
             payload,
             expires_at,
         ) = record.map_err(db_error)?;
+        if allow_derived
+            && matches!(
+                kind.as_str(),
+                "observation" | "episode" | "knowledge" | "task"
+            )
+        {
+            continue;
+        }
         if (!has_expiry && kind == "correction")
             || !((kind == "exchange" && source == "user_turn" && revision == 1)
                 || (kind == "correction"
@@ -1354,7 +1411,7 @@ fn upgrade_v5_steps(
     backfill_fts(&transaction)?;
     before_commit()?;
     transaction
-        .execute_batch(&format!("PRAGMA user_version = {VERSION}"))
+        .execute_batch(&format!("PRAGMA user_version = {PREVIOUS_VERSION}"))
         .map_err(db_error)?;
     transaction.commit().map_err(db_error)
 }
@@ -1392,13 +1449,15 @@ fn backfill_fts(connection: &Connection) -> io::Result<()> {
 
 /// Rebuild only from validated primary rows, and roll back on any FTS failure.
 fn rebuild_fts(connection: &mut Connection) -> io::Result<()> {
-    validate_v6_schema(connection)?;
-    validate_documents(connection, true)?;
+    validate_v7_schema(connection)?;
+    validate_documents(connection, true, true)?;
+    validate_derived(connection)?;
     let transaction = connection.transaction().map_err(db_error)?;
     transaction
         .execute("DELETE FROM document_fts", [])
         .map_err(db_error)?;
     backfill_fts(&transaction)?;
+    rebuild_derived_index(&transaction)?;
     transaction.commit().map_err(db_error)
 }
 
@@ -1413,16 +1472,79 @@ fn schema_objects(connection: &Connection) -> io::Result<Vec<(String, String, St
 
 fn validate_v6_schema(connection: &Connection) -> io::Result<()> {
     let mut expected = Connection::open_in_memory().map_err(db_error)?;
-    create_schema(&mut expected)?;
+    create_schema_for_version(&mut expected, PREVIOUS_VERSION)?;
     if schema_objects(connection)? != schema_objects(&expected)? {
         return Err(invalid("Unexpected context database schema"));
     }
     Ok(())
 }
 
-fn validate_v6_index(connection: &Connection) -> io::Result<()> {
-    validate_v6_schema(connection)?;
-    validate_documents(connection, true)?;
+fn validate_v7_schema(connection: &Connection) -> io::Result<()> {
+    let mut expected = Connection::open_in_memory().map_err(db_error)?;
+    create_schema(&mut expected)?;
+    if schema_objects(connection)? != schema_objects(&expected)? {
+        return Err(invalid("Unexpected context database schema"));
+    }
+    let metadata: (i64, i64, i64) = connection
+        .query_row(
+            "SELECT id, clear_cutoff, generation FROM context_meta",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .map_err(db_error)?;
+    let highest_assigned_id: i64 = connection
+        .query_row(
+            "SELECT coalesce((SELECT seq FROM sqlite_sequence WHERE name = 'documents'), 0)",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(db_error)?;
+    if metadata.0 != 1
+        || metadata.1 < 0
+        || metadata.2 < 0
+        || metadata.1 > highest_assigned_id
+        || (metadata.2 == 0 && metadata.1 != 0)
+        || connection
+            .query_row("SELECT count(*) FROM context_meta", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .map_err(db_error)?
+            != 1
+    {
+        return Err(invalid("Invalid context metadata"));
+    }
+    Ok(())
+}
+
+fn upgrade_v6(connection: &mut Connection) -> io::Result<()> {
+    upgrade_v6_steps(connection, || Ok(()))
+}
+
+fn upgrade_v6_steps(
+    connection: &mut Connection,
+    before_commit: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    let transaction = connection.transaction().map_err(db_error)?;
+    transaction
+        .execute_batch(DERIVED_SCHEMA)
+        .map_err(db_error)?;
+    // Existing v6 search data is derived state. Rebuild it inside the
+    // migration so an interrupted or stale index cannot outlive the upgrade.
+    transaction
+        .execute("DELETE FROM document_fts", [])
+        .map_err(db_error)?;
+    backfill_fts(&transaction)?;
+    before_commit()?;
+    transaction
+        .execute_batch(&format!("PRAGMA user_version = {VERSION}"))
+        .map_err(db_error)?;
+    transaction.commit().map_err(db_error)
+}
+
+fn validate_v7_index(connection: &Connection) -> io::Result<()> {
+    validate_v7_schema(connection)?;
+    validate_documents(connection, true, true)?;
+    validate_derived(connection)?;
     let mut statement = connection
         .prepare("SELECT rowid, request_text FROM document_fts ORDER BY rowid")
         .map_err(db_error)?;
@@ -1461,6 +1583,7 @@ fn validate_v6_index(connection: &Connection) -> io::Result<()> {
     if indexed != expected {
         return Err(invalid("Context search index is inconsistent"));
     }
+    validate_derived_index(connection)?;
     Ok(())
 }
 
@@ -1626,7 +1749,7 @@ mod tests {
         let before_bytes = fs::read(&path).unwrap();
         let mut connection = Connection::open(&path).unwrap();
         assert!(upgrade_v5_steps(&mut connection, || Err(io::Error::other("injected"))).is_err());
-        assert_eq!(database_version(&connection).unwrap(), PREVIOUS_VERSION);
+        assert_eq!(database_version(&connection).unwrap(), LEGACY_VERSION);
         assert_eq!(schema_objects(&connection).unwrap().len(), 2);
         drop(connection);
         assert_eq!(fs::read(&path).unwrap(), before_bytes);
