@@ -3,18 +3,193 @@
 //! X11 metadata is used to reject accidental target changes; it is not an
 //! authentication mechanism or a reliable way to detect sensitive content.
 use std::io;
+use std::io::IoSlice;
+use std::os::fd::AsRawFd;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 use std::time::Instant;
 
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{
     AtomEnum, ConnectionExt as _, ImageFormat, ImageOrder, MapState, VisualClass,
 };
+use x11rb::reexports::x11rb_protocol::{parse_display, xauth};
+use x11rb::rust_connection::{DefaultStream, PollMode, RustConnection, Stream};
+use x11rb::utils::RawFdContainer;
 use x11rb::x11_utils::TryParse;
 
 pub(crate) const MAX_WIDTH: u16 = 1024;
 pub(crate) const MAX_HEIGHT: u16 = 768;
 pub(crate) const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
-const MAX_CAPTURE_TIME: std::time::Duration = std::time::Duration::from_secs(5);
+const MAX_CAPTURE_TIME: Duration = Duration::from_secs(5);
+const MAX_X11_SETUP_BYTES: usize = 64 * 1024;
+const MAX_X11_PACKET_BYTES: usize = MAX_FRAME_BYTES + 32;
+const MAX_X11_CONNECTION_BYTES: usize = 2 * MAX_X11_PACKET_BYTES;
+
+/// x11rb allocates a packet from its untrusted length field as soon as it sees
+/// the first 32 bytes. This stream holds that header until the length is
+/// checked, then lets x11rb receive only the approved packet. The deadline
+/// covers every receive poll on this short-lived connection.
+struct BoundedStream {
+    inner: DefaultStream,
+    deadline: Instant,
+    packets: Mutex<PacketGate>,
+    active: AtomicBool,
+}
+
+#[derive(Default)]
+struct PacketGate {
+    header: [u8; 32],
+    header_len: usize,
+    body_left: usize,
+    received: usize,
+}
+
+impl PacketGate {
+    fn checked_packet_len(&self) -> io::Result<usize> {
+        let kind = self.header[0];
+        let words = if kind == 1 || kind & 0x7f == 35 {
+            u32::from_ne_bytes(self.header[4..8].try_into().unwrap()) as usize
+        } else {
+            0
+        };
+        let length = words
+            .checked_mul(4)
+            .and_then(|extra| extra.checked_add(32))
+            .ok_or_else(|| rejected("X11 reply length overflow"))?;
+        if length > MAX_X11_PACKET_BYTES {
+            return Err(rejected("X11 reply exceeds preallocation limit"));
+        }
+        Ok(length)
+    }
+}
+
+impl BoundedStream {
+    fn new(inner: DefaultStream) -> Self {
+        Self {
+            inner,
+            deadline: Instant::now() + MAX_CAPTURE_TIME,
+            packets: Mutex::new(PacketGate::default()),
+            active: AtomicBool::new(false),
+        }
+    }
+
+    fn activate(&self) {
+        self.active.store(true, Ordering::Release);
+    }
+
+    fn time_left(&self) -> io::Result<Duration> {
+        self.deadline
+            .checked_duration_since(Instant::now())
+            .filter(|left| !left.is_zero())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "X11 receive deadline exceeded"))
+    }
+}
+
+impl Stream for BoundedStream {
+    fn poll(&self, mode: PollMode) -> io::Result<()> {
+        let mut flags = 0;
+        if mode.readable() {
+            flags |= libc::POLLIN;
+        }
+        if mode.writable() {
+            flags |= libc::POLLOUT;
+        }
+        loop {
+            let left = self.time_left()?;
+            let timeout = left.as_millis().min(i32::MAX as u128).max(1) as i32;
+            let mut fd = libc::pollfd {
+                fd: self.inner.as_raw_fd(),
+                events: flags,
+                revents: 0,
+            };
+            // libc::poll is used only to put a deadline on x11rb's otherwise
+            // unbounded poll. It never receives or copies private pixels.
+            let result = unsafe { libc::poll(&mut fd, 1, timeout) };
+            if result > 0 {
+                return Ok(());
+            }
+            if result == 0 {
+                continue;
+            }
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::Interrupted {
+                return Err(error);
+            }
+        }
+    }
+
+    fn read(&self, buf: &mut [u8], fds: &mut Vec<RawFdContainer>) -> io::Result<usize> {
+        self.time_left()?;
+        let mut gate = self
+            .packets
+            .lock()
+            .map_err(|_| io::Error::other("X11 packet gate poisoned"))?;
+        if gate.body_left > 0 {
+            let limit = buf.len().min(gate.body_left);
+            let count = self.inner.read(&mut buf[..limit], fds)?;
+            if count == 0 {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            gate.body_left -= count;
+            gate.received += count;
+            return Ok(count);
+        }
+        // The setup reply has an eight-byte length header. Guard it too:
+        // x11rb would reserve its declared body as soon as it sees byte eight.
+        let header_size = if self.active.load(Ordering::Acquire) {
+            32
+        } else {
+            8
+        };
+        if buf.len() < header_size {
+            return Err(rejected("X11 packet buffer is too small"));
+        }
+        while gate.header_len < header_size {
+            let header_len = gate.header_len;
+            let count = self
+                .inner
+                .read(&mut gate.header[header_len..header_size], fds)?;
+            if count == 0 {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            gate.header_len += count;
+        }
+        let length = if header_size == 32 {
+            gate.checked_packet_len()?
+        } else {
+            let words = u16::from_ne_bytes(gate.header[6..8].try_into().unwrap()) as usize;
+            let length = 8 + words * 4;
+            if length > MAX_X11_SETUP_BYTES {
+                return Err(rejected("X11 setup exceeds preallocation limit"));
+            }
+            length
+        };
+        if gate.received.saturating_add(length) > MAX_X11_CONNECTION_BYTES {
+            return Err(rejected("X11 connection exceeds receive budget"));
+        }
+        buf[..header_size].copy_from_slice(&gate.header[..header_size]);
+        gate.header_len = 0;
+        gate.body_left = length - header_size;
+        gate.received += header_size;
+        Ok(header_size)
+    }
+
+    fn write(&self, buf: &[u8], fds: &mut Vec<RawFdContainer>) -> io::Result<usize> {
+        self.time_left()?;
+        self.inner.write(buf, fds)
+    }
+
+    fn write_vectored(
+        &self,
+        bufs: &[IoSlice<'_>],
+        fds: &mut Vec<RawFdContainer>,
+    ) -> io::Result<usize> {
+        self.time_left()?;
+        self.inner.write_vectored(bufs, fds)
+    }
+}
 
 /// Metadata bound at grant time and compared on both sides of image retrieval.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -57,8 +232,7 @@ pub(crate) fn foreground_window_visible(id: u32, peer_pid: u32) -> io::Result<()
     if id == 0 || peer_pid == 0 || std::env::var("XDG_SESSION_TYPE").as_deref() != Ok("x11") {
         return Err(rejected("Foreground X11 window is unavailable"));
     }
-    let (conn, screen) = x11rb::connect(None).map_err(x11_error)?;
-    let root = conn.setup().roots[screen].root;
+    let (conn, root) = connect()?;
     let tree = conn
         .query_tree(id)
         .map_err(x11_error)?
@@ -82,7 +256,12 @@ pub(crate) fn foreground_window_visible(id: u32, peer_pid: u32) -> io::Result<()
         .map_err(x11_error)?
         .reply()
         .map_err(x11_error)?;
-    let screen = &conn.setup().roots[screen];
+    let screen = conn
+        .setup()
+        .roots
+        .iter()
+        .find(|screen| screen.root == root)
+        .ok_or_else(|| rejected("X11 root is unavailable"))?;
     let right = i32::from(location.dst_x) + i32::from(geometry.width);
     let bottom = i32::from(location.dst_y) + i32::from(geometry.height);
     if geometry.width == 0
@@ -248,14 +427,32 @@ fn identify_on(
     })
 }
 
-fn connect() -> io::Result<(x11rb::rust_connection::RustConnection, u32)> {
+fn connect() -> io::Result<(RustConnection<BoundedStream>, u32)> {
     if std::env::var("XDG_SESSION_TYPE").as_deref() != Ok("x11") {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "Screen capture requires X11",
         ));
     }
-    let (conn, screen) = x11rb::connect(None).map_err(x11_error)?;
+    let display = parse_display::parse_display(None).map_err(x11_error)?;
+    // A remote X server is outside the local Mint/X11 capture contract.
+    let address = display
+        .connect_instruction()
+        .find(|address| matches!(address, parse_display::ConnectAddress::Socket(_)))
+        .ok_or_else(|| rejected("A local X11 socket is required"))?;
+    let (stream, (family, peer)) = DefaultStream::connect(&address).map_err(x11_error)?;
+    let (auth_name, auth_data) = xauth::get_auth(family, &peer, display.display)
+        .map_err(x11_error)?
+        .unwrap_or_else(|| (Vec::new(), Vec::new()));
+    let conn = RustConnection::connect_to_stream_with_auth_info(
+        BoundedStream::new(stream),
+        usize::from(display.screen),
+        auth_name,
+        auth_data,
+    )
+    .map_err(x11_error)?;
+    conn.stream().activate();
+    let screen = usize::from(display.screen);
     if conn.setup().image_byte_order != ImageOrder::LSB_FIRST {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
@@ -359,5 +556,72 @@ impl ScreenSource for FixtureSource {
             captured_at: Instant::now(),
             epoch: 0,
         })
+    }
+}
+
+#[cfg(test)]
+mod bounded_transport_tests {
+    use super::*;
+    use std::io::Write;
+    use std::os::unix::net::UnixStream;
+
+    fn pair() -> (BoundedStream, UnixStream) {
+        let (client, server) = UnixStream::pair().unwrap();
+        let (stream, _) = DefaultStream::from_unix_stream(client).unwrap();
+        let bounded = BoundedStream::new(stream);
+        bounded.activate();
+        (bounded, server)
+    }
+
+    #[test]
+    fn reply_length_is_checked_before_x11rb_can_allocate() {
+        let (bounded, mut server) = pair();
+        let mut header = [0; 32];
+        header[0] = 1;
+        header[4..8].copy_from_slice(&u32::MAX.to_ne_bytes());
+        server.write_all(&header).unwrap();
+        let error = bounded.read(&mut [0; 4096], &mut Vec::new()).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    fn setup_length_is_checked_before_x11rb_can_allocate() {
+        let (bounded, mut server) = pair();
+        bounded.active.store(false, Ordering::Release);
+        let mut header = [0; 8];
+        header[6..8].copy_from_slice(&u16::MAX.to_ne_bytes());
+        server.write_all(&header).unwrap();
+        let error = bounded.read(&mut [0; 8], &mut Vec::new()).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    fn truncated_reply_fails_after_bounded_header() {
+        let (bounded, mut server) = pair();
+        let mut header = [0; 32];
+        header[0] = 1;
+        header[4..8].copy_from_slice(&1u32.to_ne_bytes());
+        server.write_all(&header).unwrap();
+        drop(server);
+        assert_eq!(bounded.read(&mut [0; 4096], &mut Vec::new()).unwrap(), 32);
+        let error = bounded.read(&mut [0; 4096], &mut Vec::new()).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+    }
+
+    #[test]
+    fn stalled_reply_has_a_receive_deadline() {
+        let (mut bounded, _server) = pair();
+        bounded.deadline = Instant::now() + Duration::from_millis(25);
+        let error = bounded.poll(PollMode::Readable).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn malformed_image_reply_is_rejected_by_parser() {
+        let (bounded, mut server) = pair();
+        server.write_all(&[0; 32]).unwrap();
+        let mut raw = [0; 32];
+        assert_eq!(bounded.read(&mut raw, &mut Vec::new()).unwrap(), 32);
+        assert!(x11rb::protocol::xproto::GetImageReply::try_parse(&raw).is_err());
     }
 }
