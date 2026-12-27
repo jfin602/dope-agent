@@ -1,6 +1,4 @@
-#[allow(dead_code)]
-// P7 source seam stays disconnected until the integrated source gate.
-mod consolidation;
+pub(crate) mod consolidation;
 pub(crate) mod coordinator;
 mod image;
 #[allow(dead_code)]

@@ -1,5 +1,5 @@
-//! One idle maintenance unit against the sole context engine. No daemon loop
-//! or native observation source is connected at this source boundary.
+//! One idle maintenance unit against the sole context engine. The daemon
+//! schedules only direct-user text sources while native observation is gated.
 
 use std::io;
 use std::time::{Duration, Instant};
@@ -71,6 +71,12 @@ impl ConsolidationWorker {
 
     pub(crate) fn queue_len(&self) -> usize {
         usize::from(self.pending.is_some())
+    }
+
+    /// A changed owner context or foreground turn invalidates the queued
+    /// snapshot. The next idle scan may select a fresh eligible source.
+    pub(crate) fn discard_pending(&mut self) {
+        self.pending = None;
     }
 
     /// The caller supplies an explicitly selected old observation ID only

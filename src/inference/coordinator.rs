@@ -73,6 +73,9 @@ struct State {
     waiters: VecDeque<Waiter>,
     next_ticket: u64,
     shutdown: bool,
+    last_interactive: Instant,
+    foreground_generation: u64,
+    consolidation_pending: usize,
 }
 
 /// A settling lane is deliberately unavailable. A transport abort does not
@@ -90,6 +93,9 @@ impl ReasoningCoordinator {
                 waiters: VecDeque::new(),
                 next_ticket: 1,
                 shutdown: false,
+                last_interactive: Instant::now(),
+                foreground_generation: 0,
+                consolidation_pending: 0,
             }),
             changed: Condvar::new(),
         }
@@ -145,6 +151,11 @@ impl ReasoningCoordinator {
             kind,
             arrived: Instant::now(),
         });
+        if kind == WorkKind::Interactive {
+            // Even a cancelled or private turn invalidates a queued
+            // maintenance snapshot before it can become model work.
+            state.foreground_generation = state.foreground_generation.wrapping_add(1);
+        }
         loop {
             if state.shutdown
                 || state.lane == LaneState::Settling
@@ -184,6 +195,9 @@ impl ReasoningCoordinator {
                     WorkKind::Observation => LaneState::Observation,
                     WorkKind::Consolidation => LaneState::Consolidation,
                 };
+                if kind == WorkKind::Interactive {
+                    state.last_interactive = Instant::now();
+                }
                 return Ok(ReasoningLease {
                     coordinator: self,
                     provider_started: false,
@@ -230,7 +244,11 @@ impl ReasoningCoordinator {
                 .iter()
                 .filter(|waiter| waiter.kind == WorkKind::Observation)
                 .count(),
-            consolidation_waiting: state
+            consolidation_waiting: if state.lane == LaneState::Consolidation {
+                0
+            } else {
+                state.consolidation_pending
+            } + state
                 .waiters
                 .iter()
                 .filter(|waiter| waiter.kind == WorkKind::Consolidation)
@@ -240,6 +258,37 @@ impl ReasoningCoordinator {
                 .front()
                 .map_or(Duration::ZERO, |waiter| waiter.arrived.elapsed()),
         })
+    }
+
+    /// A daemon scheduler admits background work only after a quiet period.
+    /// Admission itself is checked again atomically by `try_enter_background`.
+    pub(crate) fn idle_for(&self, duration: Duration) -> io::Result<bool> {
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| io::Error::other("Reasoning state poisoned"))?;
+        Ok(!state.shutdown
+            && state.lane == LaneState::Idle
+            && state.waiters.is_empty()
+            && state.last_interactive.elapsed() >= duration)
+    }
+
+    pub(crate) fn foreground_generation(&self) -> io::Result<u64> {
+        self.state
+            .lock()
+            .map(|state| state.foreground_generation)
+            .map_err(|_| io::Error::other("Reasoning state poisoned"))
+    }
+
+    /// The daemon owns at most one queued consolidation source. Its count is
+    /// reported alongside coordinator waiters without exposing source text.
+    pub(crate) fn set_consolidation_pending(&self, pending: usize) -> io::Result<()> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| io::Error::other("Reasoning state poisoned"))?;
+        state.consolidation_pending = pending.min(1);
+        Ok(())
     }
 
     /// Only a separately observed backend completion may clear uncertainty.
@@ -290,6 +339,9 @@ impl ReasoningLease<'_> {
         }
         self.released = true;
         if let Ok(mut state) = self.coordinator.state.lock() {
+            if state.lane == LaneState::Interactive {
+                state.last_interactive = Instant::now();
+            }
             state.lane = if self.provider_started && !self.provider_settled {
                 LaneState::Settling
             } else {

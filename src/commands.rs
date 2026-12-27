@@ -107,6 +107,11 @@ pub fn ipc_action(request: Request) -> ExitCode {
             println!(
                 "Reasoning: {lane}; waiting: {interactive_waiting} interactive, {observation_waiting} observation, {consolidation_waiting} consolidation; longest wait: {longest_wait_ms} ms"
             );
+            if lane == "settling" {
+                println!(
+                    "Blocked: provider completion is unverified; no automatic recovery is available"
+                );
+            }
             ExitCode::SUCCESS
         }
 
