@@ -329,22 +329,19 @@ fn handle_client(
                 action,
             }) => {
                 // Do not hold the policy lock while waiting for the owner's confirmation.
-                let approved = if let ObservationAction::Grant {
-                    ref scope,
-                    ref excluded_apps,
-                    seconds,
-                } = action
-                {
-                    approval(
+                let approved = match &action {
+                    ObservationAction::Grant { scope, excluded_apps, seconds } => approval(
                         &mut stream,
                         &format!(
                             "Allow on-demand screen observation of {scope:?} for {seconds} seconds; excluded apps: {}",
                             if excluded_apps.is_empty() { "none".to_owned() } else { excluded_apps.join(", ") }
                         ),
-                    )
-                    .unwrap_or(false)
-                } else {
-                    true
+                    ).unwrap_or(false),
+                    ObservationAction::StoreGrant { scope, seconds } => approval(
+                        &mut stream,
+                        &format!("Separately allow future minimized screen interpretations from {scope:?} to be saved for up to {seconds} seconds while capture and general memory remain enabled. Existing records require Forget to remove."),
+                    ).unwrap_or(false),
+                    _ => true,
                 };
                 if !approved {
                     Response::Error {
@@ -1897,7 +1894,9 @@ mod tests {
 
     #[test]
     fn observation_ipc_requires_same_user_and_fresh_confirmed_grant() {
-        use crate::protocol::{ObservationAction, ObservationPhase, ObservationScope};
+        use crate::protocol::{
+            ObservationAction, ObservationPhase, ObservationScope, StoragePhase,
+        };
 
         let server = RunningServer::new();
         let Response::ObservationStatus { status: initial } =
@@ -1934,8 +1933,57 @@ mod tests {
             Response::Error { .. }
         ));
 
-        let pause = server.request(&Request::ObservationChange {
+        let store_grant = Request::ObservationChange {
             expected_epoch: armed.epoch,
+            action: ObservationAction::StoreGrant {
+                scope: ObservationScope::Window { id: 42 },
+                seconds: 30,
+            },
+        };
+        assert!(matches!(
+            server.request(&store_grant),
+            Response::Error { .. }
+        ));
+        let confirmed_storage =
+            request_at_with_approval(&store_grant, &server.socket.path, &mut |_, summary| {
+                assert!(summary.contains("Separately allow"));
+                assert!(summary.contains("Existing records require Forget"));
+                Ok(true)
+            })
+            .unwrap();
+        let Response::ObservationStatus { status: stored } = confirmed_storage else {
+            panic!("missing storage status")
+        };
+        assert_eq!(stored.storage_phase, StoragePhase::Armed);
+        assert!(stored.interpretation_storage_enabled);
+        assert!(stored.storage_grant_id.is_some());
+        assert!(matches!(
+            server.request(&store_grant),
+            Response::Error { .. }
+        ));
+        let store_pause = server.request(&Request::ObservationChange {
+            expected_epoch: stored.epoch,
+            action: ObservationAction::StorePause,
+        });
+        let Response::ObservationStatus {
+            status: store_paused,
+        } = store_pause
+        else {
+            panic!("missing paused storage status")
+        };
+        assert_eq!(store_paused.storage_phase, StoragePhase::Paused);
+        assert!(!store_paused.interpretation_storage_enabled);
+        let store_revoke = server.request(&Request::ObservationChange {
+            expected_epoch: store_paused.epoch,
+            action: ObservationAction::StoreRevoke,
+        });
+        let Response::ObservationStatus { status: store_off } = store_revoke else {
+            panic!("missing revoked storage status")
+        };
+        assert_eq!(store_off.storage_phase, StoragePhase::Off);
+
+        let pause = server.request(&Request::ObservationChange {
+            expected_epoch: store_off.epoch,
             action: ObservationAction::Pause,
         });
         let Response::ObservationStatus { status: paused } = pause else {

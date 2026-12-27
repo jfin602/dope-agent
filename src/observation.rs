@@ -6,9 +6,13 @@
 
 use std::fs::File;
 use std::io::{self, Read};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use crate::protocol::{ObservationAction, ObservationPhase, ObservationScope, ObservationStatus};
+use crate::protocol::{
+    ObservationAction, ObservationPhase, ObservationScope, ObservationStatus, StoragePhase,
+};
 use crate::screen_capture::{Frame, MAX_FRAME_BYTES, ScreenSource, WindowIdentity};
 
 const MAX_FRAME_AGE: Duration = Duration::from_secs(5);
@@ -26,15 +30,30 @@ pub(crate) struct ObservationLease {
     pub(crate) excluded_apps: Vec<String>,
 }
 
+/// A derived write must present the live grant identity it received before
+/// model I/O. The random identity is never restored after daemon restart.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)] // P4/P6 will use this write lease after derived records exist.
+pub(crate) struct StorageLease {
+    pub(crate) epoch: u64,
+    pub(crate) grant_id: String,
+    pub(crate) scope: ObservationScope,
+}
+
 /// Live permission lives only in the daemon. No startup setting restores a grant.
 pub(crate) struct ObservationPolicy {
     epoch: u64,
+    epoch_signal: Arc<AtomicU64>,
     phase: ObservationPhase,
     scope: Option<ObservationScope>,
     excluded_apps: Vec<String>,
     expires_at: Option<Instant>,
     identity: Option<WindowIdentity>,
     frame: Option<Frame>,
+    storage_phase: StoragePhase,
+    storage_scope: Option<ObservationScope>,
+    storage_expires_at: Option<Instant>,
+    storage_grant_id: Option<String>,
 }
 
 impl ObservationPolicy {
@@ -58,13 +77,31 @@ impl ObservationPolicy {
     fn with_epoch(epoch: u64) -> Self {
         Self {
             epoch,
+            epoch_signal: Arc::new(AtomicU64::new(epoch)),
             phase: ObservationPhase::Off,
             scope: None,
             excluded_apps: Vec::new(),
             expires_at: None,
             identity: None,
             frame: None,
+            storage_phase: StoragePhase::Off,
+            storage_scope: None,
+            storage_expires_at: None,
+            storage_grant_id: None,
         }
+    }
+
+    fn reset_storage(&mut self, phase: StoragePhase) {
+        self.storage_phase = phase;
+        self.storage_scope = None;
+        self.storage_expires_at = None;
+        self.storage_grant_id = None;
+    }
+
+    fn fresh_storage_id() -> io::Result<String> {
+        let mut bytes = [0_u8; 16];
+        File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+        Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
     }
 
     fn advance(&mut self) -> io::Result<()> {
@@ -72,10 +109,30 @@ impl ObservationPolicy {
             .epoch
             .checked_add(1)
             .ok_or_else(|| io::Error::other("Observation epoch exhausted; restart the daemon"))?;
+        // This is a queue invalidation hint; policy checks remain authoritative.
+        self.epoch_signal.store(self.epoch, Ordering::Release);
         Ok(())
     }
 
+    /// Let the one-hint inbox discard a revoked epoch without waiting for its
+    /// cadence or the reasoning lane. The signal never authorizes capture.
+    pub(crate) fn epoch_signal(&self) -> Arc<AtomicU64> {
+        self.epoch_signal.clone()
+    }
+
     fn expire_if_needed(&mut self) -> io::Result<()> {
+        if self
+            .storage_expires_at
+            .is_some_and(|end| Instant::now() >= end)
+            && matches!(
+                self.storage_phase,
+                StoragePhase::Armed | StoragePhase::Paused
+            )
+        {
+            self.advance()?;
+            self.reset_storage(StoragePhase::Expired);
+            self.frame = None;
+        }
         if self.expires_at.is_some_and(|end| Instant::now() >= end)
             && matches!(
                 self.phase,
@@ -90,6 +147,7 @@ impl ObservationPolicy {
             self.expires_at = None;
             self.frame = None;
             self.identity = None;
+            self.reset_storage(StoragePhase::Off);
         }
         Ok(())
     }
@@ -107,8 +165,16 @@ impl ObservationPolicy {
                     .as_secs()
                     .min(u64::from(u32::MAX)) as u32
             }),
-            // Stack 3 deliberately provides no interpretation-storage grant or write path.
-            interpretation_storage_enabled: false,
+            interpretation_storage_enabled: self.storage_phase == StoragePhase::Armed
+                && self.phase == ObservationPhase::Armed,
+            storage_phase: self.storage_phase,
+            storage_scope: self.storage_scope.clone(),
+            storage_expires_in_seconds: self.storage_expires_at.map(|end| {
+                end.saturating_duration_since(Instant::now())
+                    .as_secs()
+                    .min(u64::from(u32::MAX)) as u32
+            }),
+            storage_grant_id: self.storage_grant_id.clone(),
             capture_supported: self.identity.is_some(),
         })
     }
@@ -142,6 +208,7 @@ impl ObservationPolicy {
                 self.scope = Some(scope);
                 self.identity = None;
                 self.frame = None;
+                self.reset_storage(StoragePhase::Off);
                 self.excluded_apps = excluded_apps;
                 self.expires_at = Some(Instant::now() + Duration::from_secs(u64::from(seconds)));
                 self.phase = ObservationPhase::Armed;
@@ -161,6 +228,7 @@ impl ObservationPolicy {
                 self.advance()?;
                 self.phase = ObservationPhase::Paused;
                 self.frame = None;
+                self.reset_storage(StoragePhase::Off);
             }
             ObservationAction::Resume => {
                 if self.phase != ObservationPhase::Paused {
@@ -171,6 +239,7 @@ impl ObservationPolicy {
                 }
                 self.advance()?;
                 self.phase = ObservationPhase::Armed;
+                self.reset_storage(StoragePhase::Off);
             }
             ObservationAction::Revoke => {
                 self.advance()?;
@@ -180,9 +249,126 @@ impl ObservationPolicy {
                 self.frame = None;
                 self.excluded_apps.clear();
                 self.expires_at = None;
+                self.reset_storage(StoragePhase::Off);
+            }
+            ObservationAction::StoreGrant { scope, seconds } => {
+                if self.phase != ObservationPhase::Armed
+                    || self.scope.as_ref() != Some(&scope)
+                    || self.identity.is_none()
+                    || !(1..=MAX_GRANT_SECONDS).contains(&seconds)
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "Active exact-window capture grant required for storage consent",
+                    ));
+                }
+                // The requested duration is capped by the already-running
+                // capture grant. Consent can never extend capture authority.
+                let until = (Instant::now() + Duration::from_secs(u64::from(seconds))).min(
+                    self.expires_at
+                        .ok_or_else(|| io::Error::other("Capture expiry missing"))?,
+                );
+                let grant_id = Self::fresh_storage_id()?;
+                self.advance()?;
+                self.frame = None;
+                self.storage_phase = StoragePhase::Armed;
+                self.storage_scope = Some(scope);
+                self.storage_expires_at = Some(until);
+                self.storage_grant_id = Some(grant_id);
+            }
+            ObservationAction::StorePause => {
+                if self.storage_phase != StoragePhase::Armed {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "Storage consent is not active",
+                    ));
+                }
+                self.advance()?;
+                self.storage_phase = StoragePhase::Paused;
+                self.frame = None;
+                if matches!(
+                    self.phase,
+                    ObservationPhase::Capturing | ObservationPhase::SendingImage
+                ) {
+                    self.phase = ObservationPhase::Armed;
+                }
+            }
+            ObservationAction::StoreResume => {
+                if self.storage_phase != StoragePhase::Paused
+                    || self.phase != ObservationPhase::Armed
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "Storage consent cannot resume",
+                    ));
+                }
+                self.advance()?;
+                self.storage_phase = StoragePhase::Armed;
+            }
+            ObservationAction::StoreRevoke => {
+                self.advance()?;
+                self.reset_storage(StoragePhase::Off);
+                self.frame = None;
+                if matches!(
+                    self.phase,
+                    ObservationPhase::Capturing | ObservationPhase::SendingImage
+                ) {
+                    self.phase = ObservationPhase::Armed;
+                }
             }
         }
         self.status()
+    }
+
+    /// All three independent switches must still agree immediately before a
+    /// derived write. A stale grant identity or epoch cannot authorize it.
+    #[allow(dead_code)] // P4/P6 use this at the derived write boundary.
+    pub(crate) fn storage_lease(
+        &mut self,
+        persistence_enabled: bool,
+        private: bool,
+    ) -> io::Result<StorageLease> {
+        self.expire_if_needed()?;
+        if private
+            || !persistence_enabled
+            || self.phase != ObservationPhase::Armed
+            || self.storage_phase != StoragePhase::Armed
+            || self.scope != self.storage_scope
+            || self.identity.is_none()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Derived storage is not permitted",
+            ));
+        }
+        Ok(StorageLease {
+            epoch: self.epoch,
+            grant_id: self
+                .storage_grant_id
+                .clone()
+                .ok_or_else(|| io::Error::other("Storage grant identity missing"))?,
+            scope: self
+                .scope
+                .clone()
+                .ok_or_else(|| io::Error::other("Capture scope missing"))?,
+        })
+    }
+
+    #[allow(dead_code)] // P4/P6 recheck after model I/O.
+    pub(crate) fn validate_storage_lease(
+        &mut self,
+        lease: &StorageLease,
+        persistence_enabled: bool,
+        private: bool,
+    ) -> io::Result<()> {
+        let current = self.storage_lease(persistence_enabled, private)?;
+        if &current != lease {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Storage consent changed",
+            ));
+        }
+        Ok(())
     }
 
     /// Bind an identified target while the grant transition is still under the policy lock.
@@ -656,6 +842,101 @@ mod capture_tests {
         assert!(state.bind_window(replacement).is_err());
         assert_eq!(state.identity.as_ref(), Some(&original));
         assert!(state.bind_window(original).is_ok());
+    }
+
+    #[test]
+    fn derived_write_requires_three_live_grants_and_rejects_stale_work() {
+        let policy = armed();
+        let mut state = policy.lock().unwrap();
+        let mut writes = 0;
+        assert!(state.storage_lease(true, false).is_err());
+        assert_eq!(writes, 0);
+        let epoch = state.status().unwrap().epoch;
+        let status = state
+            .change(
+                epoch,
+                ObservationAction::StoreGrant {
+                    scope: scope(42),
+                    seconds: 30,
+                },
+            )
+            .unwrap();
+        assert!(status.interpretation_storage_enabled);
+        let lease = state.storage_lease(true, false).unwrap();
+        assert!(state.validate_storage_lease(&lease, false, false).is_err());
+        assert!(state.validate_storage_lease(&lease, true, true).is_err());
+        assert_eq!(writes, 0);
+        assert!(state.validate_storage_lease(&lease, true, false).is_ok());
+        writes += 1;
+        assert_eq!(writes, 1);
+
+        let epoch = state.status().unwrap().epoch;
+        state.change(epoch, ObservationAction::StorePause).unwrap();
+        assert!(state.validate_storage_lease(&lease, true, false).is_err());
+        let epoch = state.status().unwrap().epoch;
+        state.change(epoch, ObservationAction::StoreResume).unwrap();
+        assert!(state.validate_storage_lease(&lease, true, false).is_err());
+        let new_lease = state.storage_lease(true, false).unwrap();
+        let epoch = state.status().unwrap().epoch;
+        state.change(epoch, ObservationAction::Revoke).unwrap();
+        assert!(
+            state
+                .validate_storage_lease(&new_lease, true, false)
+                .is_err()
+        );
+        assert_eq!(writes, 1);
+    }
+
+    #[test]
+    fn storage_grants_are_restart_off_unique_and_exact_scoped() {
+        let first = armed();
+        let second = armed();
+        let mut first = first.lock().unwrap();
+        let mut second = second.lock().unwrap();
+        let wrong_scope_epoch = first.status().unwrap().epoch;
+        assert!(
+            first
+                .change(
+                    wrong_scope_epoch,
+                    ObservationAction::StoreGrant {
+                        scope: scope(43),
+                        seconds: 20
+                    }
+                )
+                .is_err()
+        );
+        let first_epoch = first.status().unwrap().epoch;
+        let first_status = first
+            .change(
+                first_epoch,
+                ObservationAction::StoreGrant {
+                    scope: scope(42),
+                    seconds: 20,
+                },
+            )
+            .unwrap();
+        let first_id = first_status.storage_grant_id.unwrap();
+        let second_epoch = second.status().unwrap().epoch;
+        let second_status = second
+            .change(
+                second_epoch,
+                ObservationAction::StoreGrant {
+                    scope: scope(42),
+                    seconds: 20,
+                },
+            )
+            .unwrap();
+        assert_ne!(first_id, second_status.storage_grant_id.unwrap());
+        let restarted = ObservationPolicy::new().unwrap();
+        assert_eq!(restarted.storage_phase, StoragePhase::Off);
+        assert!(
+            first
+                .change(first_epoch, ObservationAction::StoreRevoke)
+                .is_err()
+        );
+        first.storage_expires_at = Some(Instant::now() - Duration::from_millis(1));
+        assert_eq!(first.status().unwrap().storage_phase, StoragePhase::Expired);
+        assert!(first.storage_lease(true, false).is_err());
     }
 
     #[test]

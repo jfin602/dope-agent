@@ -1,6 +1,21 @@
 use crate::protocol::{ObservationAction, ObservationScope, ObservationStatus, Request, Response};
-use std::io::{self, IsTerminal, Write};
+use std::io::{self, BufRead, IsTerminal, Write};
 use std::process::ExitCode;
+
+/// Live capture and storage grants require a person at a terminal. A piped
+/// answer must never turn a consent request into a scripted background grant.
+fn confirm_live_grant(summary: &str, terminal: bool, input: &mut dyn BufRead) -> io::Result<bool> {
+    if !terminal {
+        eprintln!(
+            "Screen and interpretation-storage grants require an interactive terminal confirmation."
+        );
+        return Ok(false);
+    }
+    eprint!("{summary}? Type yes to confirm: ");
+    io::stderr().flush()?;
+    let mut answer = String::new();
+    Ok(input.read_line(&mut answer)? > 0 && answer.trim() == "yes")
+}
 
 pub fn ipc_action(request: Request) -> ExitCode {
     let delete_id = match &request {
@@ -10,7 +25,7 @@ pub fn ipc_action(request: Request) -> ExitCode {
     let observation_grant = matches!(
         &request,
         Request::ObservationChange {
-            action: ObservationAction::Grant { .. },
+            action: ObservationAction::Grant { .. } | ObservationAction::StoreGrant { .. },
             ..
         }
     );
@@ -26,14 +41,7 @@ pub fn ipc_action(request: Request) -> ExitCode {
             return Ok(io::stdin().read_line(&mut answer)? > 0 && answer.trim() == "yes");
         }
         if observation_grant {
-            if !io::stdin().is_terminal() {
-                eprintln!("Screen observation requires an interactive terminal confirmation.");
-                return Ok(false);
-            }
-            eprint!("{summary}? Type yes to confirm: ");
-            io::stderr().flush()?;
-            let mut answer = String::new();
-            return Ok(io::stdin().read_line(&mut answer)? > 0 && answer.trim() == "yes");
+            return confirm_live_grant(summary, io::stdin().is_terminal(), &mut io::stdin().lock());
         }
         println!("\nDope Agent proposes:\n{summary}\nApprove this action once? [y/N] ");
         io::stdout().flush()?;
@@ -158,7 +166,7 @@ pub(crate) fn observation_status_text(status: &ObservationStatus) -> String {
         status.excluded_apps.join(", ")
     };
     format!(
-        "Screen observation: {:?}; scope: {scope}; excluded apps: {excluded}; expires in: {}; capture supported: {}; interpretation storage: off; epoch: {}",
+        "Screen capture: {:?}; scope: {scope}; excluded apps: {excluded}; expires in: {}; capture supported: {}; epoch: {}\nInterpretation storage consent: {:?}; expires in: {}; durable writes also require general memory. Pause/revoke capture stops new capture and normal screen-derived recall; stop storage consent stops future derived writes and normal recall; Forget deletes retained records. Existing records remain inspectable until deleted.",
         status.phase,
         status.expires_in_seconds.map_or_else(
             || "none".into(),
@@ -171,7 +179,11 @@ pub(crate) fn observation_status_text(status: &ObservationStatus) -> String {
             }
         ),
         status.capture_supported,
-        status.epoch
+        status.epoch,
+        status.storage_phase,
+        status
+            .storage_expires_in_seconds
+            .map_or_else(|| "none".into(), |seconds| format!("{seconds} seconds"))
     )
 }
 
@@ -216,10 +228,23 @@ pub fn help() {
             "reasoning status       Show model lane and queue counts\n",
             "observe grant-window <id> <seconds> [excluded-app ...]  Confirm a selected X11 window\n",
             "observe pause|resume|revoke  Change live screen permission\n",
+            "observe storage grant <seconds>|pause|resume|revoke  Change separate live interpretation storage consent\n",
             "ping     Check the agent connection\n",
             "uptime   Show agent uptime\n",
             "version  Show package version\n",
             "help     Show this help message"
         )
     );
+}
+
+#[cfg(test)]
+mod consent_tests {
+    use super::*;
+
+    #[test]
+    fn scripted_yes_cannot_confirm_live_storage_grant() {
+        let mut piped = io::Cursor::new(b"yes\n");
+        assert!(!confirm_live_grant("Save screen interpretations", false, &mut piped).unwrap());
+        assert_eq!(piped.position(), 0);
+    }
 }

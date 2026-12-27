@@ -95,6 +95,48 @@ fn main() -> ExitCode {
                 [action] if action == "revoke" => {
                     commands::observation_action(ObservationAction::Revoke)
                 }
+                [group, action, raw_seconds] if group == "storage" && action == "grant" => {
+                    match raw_seconds.parse::<u32>() {
+                        Ok(seconds) => {
+                            let status = ipc::request_with_approval(
+                                &Request::ObservationStatus,
+                                &mut |_, _| Ok(false),
+                            );
+                            match status {
+                                Ok(protocol::Response::ObservationStatus {
+                                    status:
+                                        protocol::ObservationStatus {
+                                            scope: Some(scope), ..
+                                        },
+                                }) => commands::observation_action(ObservationAction::StoreGrant {
+                                    scope,
+                                    seconds,
+                                }),
+                                _ => {
+                                    eprintln!(
+                                        "An active selected-window capture grant is required."
+                                    );
+                                    ExitCode::FAILURE
+                                }
+                            }
+                        }
+                        Err(_) => {
+                            eprintln!(
+                                "Storage consent duration must be a valid number of seconds."
+                            );
+                            ExitCode::FAILURE
+                        }
+                    }
+                }
+                [group, action] if group == "storage" && action == "pause" => {
+                    commands::observation_action(ObservationAction::StorePause)
+                }
+                [group, action] if group == "storage" && action == "resume" => {
+                    commands::observation_action(ObservationAction::StoreResume)
+                }
+                [group, action] if group == "storage" && action == "revoke" => {
+                    commands::observation_action(ObservationAction::StoreRevoke)
+                }
                 [action, raw_id, raw_seconds, excluded @ ..] if action == "grant-window" => {
                     let id = raw_id
                         .strip_prefix("0x")
@@ -115,7 +157,7 @@ fn main() -> ExitCode {
                 }
                 _ => {
                     eprintln!(
-                        "Usage: dope-agent observe status | grant-window <id> <seconds> [excluded-app ...] | pause | resume | revoke. Display capture is unavailable."
+                        "Usage: dope-agent observe status | grant-window <id> <seconds> [excluded-app ...] | pause | resume | revoke | storage grant <seconds> | storage pause | storage resume | storage revoke. Display capture is unavailable."
                     );
                     ExitCode::FAILURE
                 }

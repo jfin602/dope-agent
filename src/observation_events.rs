@@ -4,7 +4,9 @@
 
 use std::hash::{Hash, Hasher};
 use std::io;
+use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::inference::coordinator::{
@@ -31,6 +33,7 @@ pub(crate) struct ObservationEvent {
 
 struct Pending {
     event: ObservationEvent,
+    epoch_signal: Arc<AtomicU64>,
     retries: u32,
     ready_at: Instant,
 }
@@ -70,8 +73,17 @@ impl ObservationInbox {
         }
     }
 
-    pub(crate) fn queue_len(&self) -> usize {
+    pub(crate) fn queue_len(&mut self) -> usize {
+        self.prune_stale();
         usize::from(self.pending.is_some())
+    }
+
+    fn prune_stale(&mut self) {
+        if self.pending.as_ref().is_some_and(|pending| {
+            pending.epoch_signal.load(Ordering::Acquire) != pending.event.epoch
+        }) {
+            self.pending = None;
+        }
     }
 
     /// Admission checks current policy and client visibility, then coalesces
@@ -93,7 +105,9 @@ impl ObservationInbox {
             Ok(lease) if lease.epoch == event.epoch => (),
             _ => return Ok(false),
         }
+        let epoch_signal = state.epoch_signal();
         drop(state);
+        self.prune_stale();
         if check_visible().is_err() {
             self.consume(&event);
             Self::clear_frame(policy)?;
@@ -111,6 +125,7 @@ impl ObservationInbox {
         }
         self.pending = Some(Pending {
             event,
+            epoch_signal,
             retries: 0,
             ready_at: Instant::now(),
         });
@@ -169,6 +184,7 @@ impl ObservationInbox {
             .lock()
             .map_err(|_| io::Error::other("Observation state unavailable"))?
             .status()?;
+        self.prune_stale();
         let Some(pending) = self.pending.as_ref() else {
             return Ok(CaptureOutcome::NoWork);
         };
@@ -333,6 +349,7 @@ impl ObservationInbox {
                 {
                     self.pending = Some(Pending {
                         event,
+                        epoch_signal: pending.epoch_signal,
                         retries: pending.retries + 1,
                         ready_at: Instant::now() + background_retry_delay(pending.retries),
                     });
@@ -484,7 +501,7 @@ mod tests {
             .unwrap()
             .change(epoch, ObservationAction::Pause)
             .unwrap();
-        assert!(
+        assert!(matches!(
             inbox
                 .capture_next(
                     &policy,
@@ -493,8 +510,9 @@ mod tests {
                     &mut visible,
                     &mut acknowledged
                 )
-                .is_err()
-        );
+                .unwrap(),
+            CaptureOutcome::NoWork
+        ));
         assert_eq!(source.captures.load(Ordering::Acquire), 0);
         let epoch = policy.lock().unwrap().status().unwrap().epoch;
         policy
@@ -513,7 +531,7 @@ mod tests {
             .unwrap()
             .change(epoch, ObservationAction::Revoke)
             .unwrap();
-        assert!(
+        assert!(matches!(
             inbox
                 .capture_next(
                     &policy,
@@ -522,8 +540,9 @@ mod tests {
                     &mut visible,
                     &mut acknowledged
                 )
-                .is_err()
-        );
+                .unwrap(),
+            CaptureOutcome::NoWork
+        ));
         assert_eq!(source.captures.load(Ordering::Acquire), 0);
 
         let expiring = armed(Vec::new(), 1);
@@ -533,7 +552,7 @@ mod tests {
                 .unwrap()
         );
         thread::sleep(Duration::from_millis(1_010));
-        assert!(
+        assert!(matches!(
             inbox
                 .capture_next(
                     &expiring,
@@ -542,8 +561,53 @@ mod tests {
                     &mut visible,
                     &mut acknowledged
                 )
-                .is_err()
+                .unwrap(),
+            CaptureOutcome::NoWork
+        ));
+        assert_eq!(source.captures.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn storage_revoke_invalidates_queued_capture_without_source_work() {
+        let policy = armed(Vec::new(), 30);
+        let source = FakeSource::new();
+        let coordinator = ReasoningCoordinator::new();
+        let mut inbox = ObservationInbox::new();
+        assert!(
+            inbox
+                .offer(&policy, event(&policy, 1), false, &mut visible)
+                .unwrap()
         );
+        {
+            let mut state = policy.lock().unwrap();
+            let epoch = state.status().unwrap().epoch;
+            state
+                .change(
+                    epoch,
+                    ObservationAction::StoreGrant {
+                        scope: ObservationScope::Window { id: 42 },
+                        seconds: 20,
+                    },
+                )
+                .unwrap();
+            let epoch = state.status().unwrap().epoch;
+            state.change(epoch, ObservationAction::StoreRevoke).unwrap();
+        }
+        // Revocation makes the queue empty before a worker can run again.
+        assert_eq!(inbox.queue_len(), 0);
+        assert!(matches!(
+            inbox
+                .capture_next(
+                    &policy,
+                    &source,
+                    &coordinator,
+                    &mut visible,
+                    &mut acknowledged
+                )
+                .unwrap(),
+            CaptureOutcome::NoWork
+        ));
+        assert_eq!(inbox.queue_len(), 0);
         assert_eq!(source.captures.load(Ordering::Acquire), 0);
     }
 

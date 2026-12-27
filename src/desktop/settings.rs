@@ -93,6 +93,9 @@ fn refresh_observed_status(window: slint::Weak<AssistantWindow>, endpoint: Strin
 }
 
 fn show_observation_status(ui: &AssistantWindow, status: &ObservationStatus) {
+    if ui.get_observation_epoch() != status.epoch.to_string() {
+        ui.set_storage_confirming(false);
+    }
     let phase = observation_phase_label(status.phase);
     ui.set_observation_phase(phase.into());
     ui.set_observation_active_window_id(match &status.scope {
@@ -104,6 +107,7 @@ fn show_observation_status(ui: &AssistantWindow, status: &ObservationStatus) {
         _ => "".into(),
     });
     ui.set_observation_epoch(status.epoch.to_string().into());
+    ui.set_storage_phase(storage_phase_label(status.storage_phase).into());
     let current = crate::commands::observation_status_text(status);
     let error = ui.get_observation_error();
     ui.set_observation_status(if error.is_empty() {
@@ -111,6 +115,15 @@ fn show_observation_status(ui: &AssistantWindow, status: &ObservationStatus) {
     } else {
         format!("{error}\n{current}").into()
     });
+}
+
+fn storage_phase_label(phase: crate::protocol::StoragePhase) -> &'static str {
+    match phase {
+        crate::protocol::StoragePhase::Off => "off",
+        crate::protocol::StoragePhase::Armed => "armed",
+        crate::protocol::StoragePhase::Paused => "paused",
+        crate::protocol::StoragePhase::Expired => "expired",
+    }
 }
 
 pub(super) fn observation_phase_label(phase: ObservationPhase) -> &'static str {
@@ -144,14 +157,18 @@ fn fetch_observation_status(window: slint::Weak<AssistantWindow>, generation: Ar
                     }
                     Ok(Response::Error { message }) => {
                         ui.set_observation_phase("unavailable".into());
+                        ui.set_storage_phase("unavailable".into());
                         ui.set_observation_epoch("".into());
+                        ui.set_observation_active_window_id("".into());
                         ui.set_observation_status(
                             format!("Screen status unavailable: {message}").into(),
                         );
                     }
                     _ => {
                         ui.set_observation_phase("unavailable".into());
+                        ui.set_storage_phase("unavailable".into());
                         ui.set_observation_epoch("".into());
+                        ui.set_observation_active_window_id("".into());
                         ui.set_observation_status(
                             "Screen status unavailable: agent not responding".into(),
                         );
@@ -401,14 +418,35 @@ pub(super) fn install(
             "pause" => ObservationAction::Pause,
             "resume" => ObservationAction::Resume,
             "revoke" => ObservationAction::Revoke,
+            "storage-grant" => {
+                let (Ok(id), Ok(seconds)) = (
+                    ui.get_storage_confirm_window_id().parse::<u32>(),
+                    ui.get_storage_confirm_seconds().parse::<u32>(),
+                ) else {
+                    ui.set_observation_error("Active selected window and duration required.".into());
+                    return;
+                };
+                if ui.get_observation_active_window_id() != id.to_string() {
+                    ui.set_observation_error("Selected window changed; confirm storage again.".into());
+                    return;
+                }
+                ObservationAction::StoreGrant { scope: ObservationScope::Window { id }, seconds }
+            }
+            "storage-pause" => ObservationAction::StorePause,
+            "storage-resume" => ObservationAction::StoreResume,
+            "storage-revoke" => ObservationAction::StoreRevoke,
             _ => return,
         };
-        let expected_summary = if let ObservationAction::Grant { ref scope, ref excluded_apps, seconds } = action {
-            Some(format!(
+        let expected_summary = match &action {
+            ObservationAction::Grant { scope, excluded_apps, seconds } => Some(format!(
                 "Allow on-demand screen observation of {scope:?} for {seconds} seconds; excluded apps: {}",
                 if excluded_apps.is_empty() { "none".to_owned() } else { excluded_apps.join(", ") }
-            ))
-        } else { None };
+            )),
+            ObservationAction::StoreGrant { scope, seconds } => Some(format!(
+                "Separately allow future minimized screen interpretations from {scope:?} to be saved for up to {seconds} seconds while capture and general memory remain enabled. Existing records require Forget to remove."
+            )),
+            _ => None,
+        };
         ui.set_observation_busy(true);
         ui.set_observation_error("".into());
         ui.set_observation_status("Updating screen permission...".into());
@@ -511,6 +549,7 @@ pub(super) fn install(
             return;
         }
         ui.set_observation_confirming(false);
+        ui.set_storage_confirming(false);
         ui.set_settings_status("Loading settings...".into());
         let result = AgentPaths::new()
             .map_err(io::Error::other)

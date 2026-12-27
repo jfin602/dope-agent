@@ -205,6 +205,13 @@ pub enum ObservationAction {
     Pause,
     Resume,
     Revoke,
+    StoreGrant {
+        scope: ObservationScope,
+        seconds: u32,
+    },
+    StorePause,
+    StoreResume,
+    StoreRevoke,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -218,6 +225,15 @@ pub enum ObservationPhase {
     Expired,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StoragePhase {
+    Off,
+    Armed,
+    Paused,
+    Expired,
+}
+
 /// Only the daemon's current status can authorize a capture attempt.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ObservationStatus {
@@ -227,6 +243,10 @@ pub struct ObservationStatus {
     pub excluded_apps: Vec<String>,
     pub expires_in_seconds: Option<u32>,
     pub interpretation_storage_enabled: bool,
+    pub storage_phase: StoragePhase,
+    pub storage_scope: Option<ObservationScope>,
+    pub storage_expires_in_seconds: Option<u32>,
+    pub storage_grant_id: Option<String>,
     pub capture_supported: bool,
 }
 
