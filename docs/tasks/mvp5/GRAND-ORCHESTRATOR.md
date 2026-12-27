@@ -6,9 +6,11 @@ Status: prepared coordination prompt, not implementation authorization. Use this
 
 **Stack 3 authorization:** the prepared [Stack 3 whole-stack orchestrator](stacks/03-permissioned-screen-grounding/ORCHESTRATOR.md) covers five implementation boundaries when invoked and likewise continues after each passing source gate and scoped commit. Its permission and evidence rules govern that run. Writing it does not grant live screen/microphone access or execute the prompts. The one-boundary stop below still applies when no whole-stack orchestrator is invoked.
 
+**Stack 4 authorization:** the prepared [Stack 4 whole-stack orchestrator](stacks/04-background-context/ORCHESTRATOR.md) covers eight source implementation boundaries when invoked. Its separate storage consent, owner-control and interactive-priority gates govern that run; it may continue after each accepted scoped commit. Writing it does not execute it or authorize a live screen, model load, owner database or installed-service operation.
+
 ## Mission
 
-Deliver the [five-stack roadmap](ROADMAP.md) in order while establishing one authoritative context engine and preserving user control and the existing voice/tool safety behavior. The v1 transcript and five-exchange buffer are disposable placeholders; an existing real database is never changed without a separate operator action. Select **one** authorized prompt, establish its baseline, execute only its scope, verify its gate, record its receipt, commit that accepted boundary, report the result and stop. Resume at the next boundary only after a new explicit request or a clearly authorized continuation that respects the learner's one-exercise-at-a-time contract.
+Deliver the [five-stack roadmap](ROADMAP.md) in order while establishing one authoritative context engine and preserving user control and the existing voice/tool safety behavior. The v1 transcript and five-exchange buffer are disposable placeholders; an existing real database is never changed without a separate operator action. Without an invoked whole-stack orchestrator, select **one** authorized prompt, establish its baseline, execute only its scope, verify its gate, record its receipt, commit that accepted boundary, report the result and stop. An invoked Stack 2, 3 or 4 orchestrator supplies the clearly authorized continuation after each passing boundary commit.
 
 ## Start of every run
 

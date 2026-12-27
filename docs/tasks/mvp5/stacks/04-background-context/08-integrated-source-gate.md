@@ -1,0 +1,13 @@
+# S4-P8 — integrated source gate
+
+Status: prepared, not executed. Continue from accepted P7 under the [whole-stack authorization](ORCHESTRATOR.md). This is a qualification and handoff boundary, not permission to start Stack 5.
+
+## Prompt
+
+Read the Stack 4 index/orchestrator, all P1–P7 receipts, all prior Stack 1–3 handoff receipts, `docs/PRINCIPLES.md`, `docs/CONTEXT.md`, `docs/MEMORY.md`, `docs/COURSE.md` and current source. Run an integrated isolated scenario: normal text/finalized voice responsiveness, A → B → A recall, an approved visible event, one uncertain minimized observation, a later eligible summary, correction/forget, clear followed by consolidation, pause/revoke, delete-all and restart with explicit selected prior-observation reuse. Capture exact fake-provider inputs and document IDs/revisions without private payloads in the receipt. Repair only defects exposed by this gate within P8's scope; do not implement Stack 5 or rewrite historical receipts.
+
+Measure fixture queue depth, observation cadence, frame age, bounded RAM, logical SQLite payload, snapshot size, interactive wait and idle/active CPU where source-built instrumentation allows. Compare observation disabled/enabled under the same fake workload; label all numbers fixture-only. Check no capture/compute when off, no duplicate backlog, no competing model requests, no lock across I/O, no raw media on disk, source/epoch recheck, tool-free background prompts, private isolation, correction/forget/delete-all cascade and no reappearance after restart. Run focused checks and `make verify`; record exact commands/results and intentionally ignored tests.
+
+The real configured model was absent from the Phase 3 model list; verify fresh identity before any bounded synthetic real-image probe and never load/substitute it silently. Native X11 capture/visible status, physical voice, installed service and real latency require their own authorized evidence. If unavailable, mark those gates OPEN while source work can pass. A source-qualified stack must not be described as live background awareness.
+
+Write `docs/tasks/mvp5/qualification/stack-04-p08.md` with every P1–P8 accepted commit, PASS/PARTIAL/FAIL by evidence tier and Stack 5 dependencies. Reconcile only current roadmap, architecture, memory, course and README status without claiming old lesson passes. Commit this accepted source gate as `MVP5 S4 P8: qualify background context source`. If any source safety gate remains partial/failed, keep Stack 5 held; otherwise report Stack 4 source qualification and remaining real-provider/native/installed work separately.
