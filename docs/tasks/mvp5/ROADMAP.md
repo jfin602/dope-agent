@@ -1,6 +1,6 @@
 # MVP 5 — five-stack delivery roadmap
 
-Status: Stacks 1–4 source-qualified through scoped boundary receipts; [Stack 5 P1](qualification/stack-05-p01.md) records the current qualification baseline. The remaining Stack 5 gates are not accepted by that inventory. This roadmap organizes the owner-approved [context](../../CONTEXT.md) and [memory](../../MEMORY.md) contracts. The [Stack 5 orchestrator](stacks/05-integrated-qualification/ORCHESTRATOR.md) governs its ten ordered boundaries.
+Status: Stacks 1–4 source-qualified through scoped boundary receipts; [Stack 5 P10](qualification/stack-05-p10.md) adjudicates P1–P9 as PARTIAL. The source and external gates remain separate. This roadmap organizes the owner-approved [context](../../CONTEXT.md) and [memory](../../MEMORY.md) contracts. The [Stack 5 orchestrator](stacks/05-integrated-qualification/ORCHESTRATOR.md) governs its ten ordered boundaries.
 
 | Order | Stack and user-visible result | Planned prompt boundaries | Gate before the next stack |
 | --- | --- | --- | --- |
@@ -22,6 +22,6 @@ Status: Stacks 1–4 source-qualified through scoped boundary receipts; [Stack 5
 
 The [S1-P1 contract](stacks/01-data-and-authority/contract.md) traced the former dual-authority flow and chose a fresh document identity, disposable private turns and unchanged legacy-file rejection. Informational denied/failed-action outcomes return to the client without entering future context. S1-P2 through P4 implemented and source-qualified that decision; live and installed evidence remain separate.
 
-## Planned handoffs
+## Handoffs and remaining gates
 
-Stack 2 consumed Stack 1's version-5 envelope, upgraded accepted version-5 stores transactionally to version 6 and added eligible recall, correction and owner controls. The owner-released v1 store remains rejected unchanged. Stack 3 supplies source-qualified runtime permission, freshness and image-request contracts, while real-provider/native gates remain open. Stack 4 source-qualifies separately consented derived context and fixture-only workers through the same engine. Stack 5 must connect production work behind native safety, then establish exact-provider, opted-in desktop/voice, installed and resource evidence without erasing earlier partial or failed results. The original [eight-task drafts](README.md) remain historical reference material.
+Stack 2 consumed Stack 1's version-5 envelope, upgraded accepted version-5 stores transactionally to version 6 and added eligible recall, correction and owner controls. The owner-released v1 store remains rejected unchanged. Stack 3 supplies source-qualified runtime permission, freshness and image-request contracts, while real-provider/native gates remain open. Stack 4 source-qualifies separately consented derived context and fixture-only workers through the same engine. Stack 5 connected only text-based daemon maintenance behind its existing guards, added bounded X11 transport and derived recall, and left native background observation disabled. Exact-provider, opted-in desktop/voice, installed and resource evidence remains open without erasing earlier partial or failed results. The original [eight-task drafts](README.md) remain historical reference material.

@@ -14,4 +14,4 @@ The grounded Ask path buffers a tool-free provider answer and checks the selecte
 
 ## Boundary
 
-Source privacy repairs and the isolated text/maintenance path passed their focused checks. The P6 integrated acceptance remains PARTIAL. Production observation remains disabled. P7 may inventory the exact provider independently; P8/P9 cannot inherit a screen or installed-service pass from this receipt. No real screen, microphone, model POST, owner database/service, deploy or push was used.
+Source privacy repairs and the isolated text/maintenance path passed their focused checks. The P6 integrated acceptance remains PARTIAL. Production observation remains disabled. P7 may inventory the exact provider independently; P8/P9 cannot inherit a screen or installed-service pass from this receipt. No real screen, microphone, real-provider POST, owner database/service, deploy or push was used.

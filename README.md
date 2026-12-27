@@ -6,7 +6,7 @@ The first target is a Linux Mint/Cinnamon/X11 desktop assistant built with **Sli
 
 ## Selected architecture — unified context (Stack 1 implemented)
 
-Dope Agent uses one SQLite-backed document-relational engine for completed text and finalized voice exchanges and explicit user corrections. With persistence disabled, the same engine uses in-memory SQLite; private turns are isolated. Indexed eligible recall and a bounded read-only activity projection are built for each request. Later MVP 5 stacks add other document kinds, permissioned screen interpretation and background scheduling. Raw screenshots and audio are not durable memory by default. See [context contract](docs/CONTEXT.md), [memory contract](docs/MEMORY.md) and [MVP 5 implementation prompts](docs/tasks/mvp5/README.md). The old five-exchange transcript was retired from source; an existing v1 database is left untouched until a separate operator action retires it.
+Dope Agent uses one SQLite-backed document-relational engine for completed text and finalized voice exchanges and explicit user corrections. With persistence disabled, the same engine uses in-memory SQLite; private turns are isolated. Indexed eligible recall and a bounded read-only activity projection are built for each request. Stack 4 adds bounded derived document kinds and fixture-only screen interpretation. Stack 5 adds text-only daemon maintenance and eligible derived recall; native background observation remains disabled and full MVP 5 qualification is partial. Raw screenshots and audio are not durable memory by default. See [context contract](docs/CONTEXT.md), [memory contract](docs/MEMORY.md) and [MVP 5 implementation prompts](docs/tasks/mvp5/README.md). The old five-exchange transcript was retired from source; an existing v1 database is left untouched until a separate operator action retires it.
 
 ## Mentor Mode — project-scoped teaching (planned)
 
@@ -92,7 +92,7 @@ This formats source, checks and lints all targets, and runs tests. Use `cargo fm
 - [Filesystem and configuration contract](docs/CONFIG.md): locked single agent-home layout, env-file design and implementation milestones.
 - [Memory and context](docs/MEMORY.md): current version-8 context engine, historical v1 behavior and derived-record lifecycle.
 - [Context engine](docs/CONTEXT.md): sole memory authority, retrieval, screen grounding and scheduling.
-- [MVP 5 implementation prompts](docs/tasks/mvp5/README.md): Stacks 1–4 source-qualified; final Stack 5 prompts prepared for native, real-provider and installed gates. P6 observation and P7 consolidation workers are fixture-only and are not connected to native capture or daemon scheduling; live screen and provider acceptance remain open.
+- [MVP 5 implementation prompts](docs/tasks/mvp5/README.md): Stacks 1–4 source-qualified; [Stack 5 P10](docs/tasks/mvp5/qualification/stack-05-p10.md) records partial qualification. Text-only consolidation is daemon-connected; native observation is disconnected. Exact image provider, live screen, physical voice and installed acceptance remain open.
 - [Tool contracts and agent loop](docs/TOOLS.md): four-tool protocol, authorization and limits.
 - [Rust course](docs/COURSE.md): feature-first exercises, historical checkpoint and post-MVP backlog.
 - [Instructor contract](AGENTS.md): how AI assistance supports the learner without doing the exercises for them.
