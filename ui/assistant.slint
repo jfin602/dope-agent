@@ -29,7 +29,7 @@ export struct MemoryRow {
 export component AssistantWindow inherits Window {
     title: "Dope Agent";
     width: 460px;
-    height: root.memory-open ? 600px : 420px;
+    height: root.window-height;
     no-frame: true;
     background: #1f1f1f;
     always-on-top: root.pinned;
@@ -69,6 +69,7 @@ export component AssistantWindow inherits Window {
     in-out property <bool> window-extended: false;
     in-out property <length> window-height: 420px;
     in-out property <[string]> model-options: [];
+    in-out property <string> configured-model: "";
     in-out property <string> selected-model: "";
     in-out property <string> image-path: "";
     in-out property <string> attachment-name: "";
@@ -179,14 +180,6 @@ export component AssistantWindow inherits Window {
             font-size: 14px;
             font-weight: 700;
         }
-
-        Text {
-            x: 52px;
-            y: 28px;
-            text: "Screen consent: " + root.observation-phase;
-            color: #929eaf;
-            font-size: 11px;
-        }
     }
 
     Rectangle {
@@ -227,7 +220,11 @@ export component AssistantWindow inherits Window {
             if (root.inference-state != "approval") {
                 root.memory-open = !root.memory-open;
                 root.memory-confirming = false;
-                if (root.memory-open) { root.settings-open = false; root.load-memory(); }
+                if (root.memory-open) {
+                    root.settings-open = false;
+                    if (!root.window-extended) { root.toggle-window-mode(); }
+                    root.load-memory();
+                }
             }
         }
 
@@ -244,7 +241,11 @@ export component AssistantWindow inherits Window {
             clicked => {
                 root.memory-open = !root.memory-open;
                 root.memory-confirming = false;
-                if (root.memory-open) { root.settings-open = false; root.load-memory(); }
+                if (root.memory-open) {
+                    root.settings-open = false;
+                    if (!root.window-extended) { root.toggle-window-mode(); }
+                    root.load-memory();
+                }
             }
         }
     }
@@ -306,7 +307,7 @@ export component AssistantWindow inherits Window {
         background: window-mode-touch.has-hover ? #484848 : #262626;
         accessible-role: button;
         accessible-label: root.window-extended ? "Switch to Mini window" : "Switch to Extended window";
-        accessible-action-default => { root.toggle-window-mode(); }
+        accessible-action-default => { if (!root.memory-open) { root.toggle-window-mode(); } }
 
         Text {
             text: root.window-extended ? "▯" : "▭";
@@ -317,6 +318,7 @@ export component AssistantWindow inherits Window {
         }
 
         window-mode-touch := TouchArea {
+            enabled: !root.memory-open;
             clicked => { root.toggle-window-mode(); }
         }
     }
@@ -348,7 +350,7 @@ export component AssistantWindow inherits Window {
         x: 10px;
         y: 48px;
         width: root.width - 20px;
-        height: root.height - root.composer-height - (root.inference-state == "approval" ? 159px : 82px);
+        height: root.height - root.composer-height - (root.inference-state == "approval" ? 159px : (root.attachment-name != "" ? 108px : 82px));
         background: #262626;
         border-color: #484848;
         border-width: 1px;
@@ -436,7 +438,7 @@ export component AssistantWindow inherits Window {
         x: 10px;
         y: 48px;
         width: root.width - 20px;
-        height: root.height - root.composer-height - 82px;
+        height: root.height - root.composer-height - (root.attachment-name != "" ? 108px : 82px);
         background: #262626;
         border-color: #484848;
         border-width: 1px;
@@ -548,17 +550,17 @@ export component AssistantWindow inherits Window {
                 spacing: 4px;
                 for row in root.memory-rows: Rectangle {
                     height: 72px;
-                    background: root.memory-selected-id == row.id ? #3b4968 : #272c36;
+                    background: root.memory-selected-id == row.id ? #382c23 : #303030;
                     border-radius: 5px;
                     Text {
                         x: 7px; y: 3px; width: parent.width - 14px; height: 16px;
                         text: "#" + row.id + " r" + row.revision + (row.source-id != "" ? " ← #" + row.source-id : "") + " " + row.kind + " " + row.lifecycle + (row.tool-backed ? "  tool" : "");
-                        color: #f2f4f8; font-size: 11px; overflow: elide;
+                        color: #efefec; font-size: 11px; overflow: elide;
                     }
                     Text {
                         x: 7px; y: 20px; width: parent.width - 14px; height: 16px;
                         text: "Text: " + row.user-preview;
-                        color: #c7d0df; font-size: 11px; overflow: elide;
+                        color: #b4b4ae; font-size: 11px; overflow: elide;
                     }
                     Text {
                         x: 7px; y: 37px; width: parent.width - 14px; height: 16px;
@@ -595,8 +597,8 @@ export component AssistantWindow inherits Window {
     }
 
     Text {
-        x: 18px;
-        y: root.height - 84px;
+        x: 14px;
+        y: root.height - root.composer-height - 32px;
         width: root.width - 278px;
         height: 19px;
         text: root.voice-state == "settling" ? root.voice-status : (root.inference-state == "approval" ? "Approve or deny this exact action (expires in 60s)" : (root.voice-state == "listening" ? "Listening... release to send" : (root.voice-state == "transcribing" ? "Transcribing..." : (root.voice-state == "synthesizing" || root.voice-state == "speaking" ? root.voice-status : (root.inference-state == "processing" ? "Waiting for the agent response..." : (root.voice-status != "" ? root.voice-status : root.status))))));
@@ -608,7 +610,7 @@ export component AssistantWindow inherits Window {
 
     CheckBox {
         x: root.width - 247px;
-        y: root.height - 84px;
+        y: root.height - root.composer-height - 32px;
         width: 110px;
         height: 20px;
         text: "Screen next";
@@ -618,12 +620,37 @@ export component AssistantWindow inherits Window {
 
     CheckBox {
         x: root.width - 132px;
-        y: root.height - 84px;
+        y: root.height - root.composer-height - 32px;
         width: 116px;
         height: 20px;
         text: "Private next";
         checked <=> root.private-next;
         enabled: root.inference-state != "processing" && root.inference-state != "approval";
+    }
+
+    if root.attachment-name != "" && root.inference-state != "approval": Text {
+        x: 14px;
+        y: root.height - root.composer-height - 58px;
+        width: root.width - 48px;
+        height: 19px;
+        text: "Attached: " + root.attachment-name;
+        color: #ffb15c;
+        font-size: 11px;
+        overflow: elide;
+        vertical-alignment: center;
+    }
+
+    if root.attachment-name != "" && root.inference-state != "approval": Rectangle {
+        x: root.width - 29px;
+        y: root.height - root.composer-height - 56px;
+        width: 16px;
+        height: 16px;
+        background: #383838;
+        accessible-role: button;
+        accessible-label: "Remove attached file";
+        accessible-action-default => { root.clear-attachment(); }
+        Text { text: "×"; color: #efefec; font-size: 14px; horizontal-alignment: center; vertical-alignment: center; }
+        TouchArea { clicked => { root.clear-attachment(); } }
     }
 
     Rectangle {
@@ -682,6 +709,34 @@ export component AssistantWindow inherits Window {
             height: 24px;
             border-radius: 5px;
             background: root.attachment-name != "" ? #ff7a1a : (attachment-touch.has-hover ? #484848 : #383838);
+            accessible-role: button;
+            accessible-label: root.picking-attachment ? "File picker open" : "Attach a file or image";
+            accessible-action-default => { if (!root.picking-attachment) { root.pick-attachment(); } }
+            Text { text: "+"; color: root.attachment-name != "" ? #1f1f1f : #efefec; font-size: 18px; horizontal-alignment: center; vertical-alignment: center; }
+            attachment-touch := TouchArea {
+                enabled: !root.picking-attachment;
+                clicked => { root.pick-attachment(); }
+            }
+        }
+
+        ComboBox {
+            x: 40px;
+            y: parent.height - 30px;
+            width: parent.width - (root.voice-muted ? 78px : 110px);
+            height: 24px;
+            model: root.model-options;
+            current-value <=> root.selected-model;
+            enabled: root.model-options.length > 0 && root.inference-state != "processing" && root.inference-state != "approval" && root.inference-state != "settling";
+            accessible-label: "Model for next response";
+        }
+
+        if !root.voice-muted: Rectangle {
+            x: parent.width - 62px;
+            y: parent.height - 30px;
+            width: 24px;
+            height: 24px;
+            border-radius: 5px;
+            background: root.voice-state == "starting" || root.voice-state == "listening" ? #c75100 : (voice-touch.has-hover && root.voice-available ? #ffb15c : #484848);
             accessible-role: button;
             accessible-label: root.picking-attachment ? "File picker open" : "Attach a file or image";
             accessible-action-default => { if (!root.picking-attachment) { root.pick-attachment(); } }
@@ -806,26 +861,26 @@ export component AssistantWindow inherits Window {
                 Text { text: "Paths grant access only for the next request, then clear."; color: #b4b4ae; font-size: 11px; height: 30px; wrap: word-wrap; }
                 Text { text: "Audio"; color: #efefec; font-size: 13px; font-weight: 600; height: 22px; }
                 CheckBox { text: "Enable push-to-talk voice"; checked <=> root.settings-voice-enabled; }
-                Text { text: "Speech source"; color: #c7d0df; font-size: 11px; height: 18px; }
+                Text { text: "Speech source"; color: #efefec; font-size: 11px; height: 18px; }
                 ComboBox { model: ["Bundled Balanced", "External Voice Lab", "Mixed (preserve)"]; current-value <=> root.settings-speech-source; }
-                Text { text: root.settings-speech-status; color: #929eaf; font-size: 11px; height: 84px; wrap: word-wrap; }
-                Text { text: "Microphone"; color: #c7d0df; font-size: 11px; height: 18px; }
+                Text { text: root.settings-speech-status; color: #b4b4ae; font-size: 11px; height: 84px; wrap: word-wrap; }
+                Text { text: "Microphone"; color: #efefec; font-size: 11px; height: 18px; }
                 ComboBox { model: root.settings-input-options; current-value <=> root.settings-audio-input; }
                 Text { text: "Speakers"; color: #efefec; font-size: 11px; height: 18px; }
                 ComboBox { model: root.settings-output-options; current-value <=> root.settings-audio-output; }
-                Text { text: root.settings-device-help; color: #929eaf; font-size: 11px; height: 64px; wrap: word-wrap; }
+                Text { text: root.settings-device-help; color: #b4b4ae; font-size: 11px; height: 64px; wrap: word-wrap; }
                 if root.settings-speech-source != "Bundled Balanced": SettingsTextField { label: "Speech recognition URL"; value <=> root.settings-stt-endpoint; }
                 if root.settings-speech-source != "Bundled Balanced": SettingsTextField { label: "Speech playback URL"; value <=> root.settings-tts-endpoint; }
-                Text { text: "Speech voice"; color: #c7d0df; font-size: 11px; height: 18px; }
+                Text { text: "Speech voice"; color: #efefec; font-size: 11px; height: 18px; }
                 ComboBox { model: ["alba", "anna"]; current-value <=> root.settings-tts-voice; }
                 SettingsTextField { label: "Voice shortcut (off or X11 keycode chord)"; value <=> root.settings-voice-hotkey; }
-                Text { text: "Selected: Moonshine English Small Streaming; Pocket english_18m_2026-10, CPU."; color: #929eaf; font-size: 11px; height: 36px; wrap: word-wrap; }
+                Text { text: "Selected: Moonshine English Small Streaming; Pocket english_18m_2026-10, CPU."; color: #b4b4ae; font-size: 11px; height: 36px; wrap: word-wrap; }
 
                 Text { text: "Local model"; color: #efefec; font-size: 13px; font-weight: 600; height: 22px; }
                 SettingsTextField { label: "Loaded model ID"; value <=> root.settings-model; }
                 SettingsTextField { label: "Model server URL"; value <=> root.settings-endpoint; }
-                Text { text: root.settings-reasoning-status; color: #929eaf; font-size: 11px; height: 40px; wrap: word-wrap; }
-                Text { text: "Reasoning for voice stream"; color: #c7d0df; font-size: 11px; height: 18px; }
+                Text { text: root.settings-reasoning-status; color: #b4b4ae; font-size: 11px; height: 40px; wrap: word-wrap; }
+                Text { text: "Reasoning for voice stream"; color: #efefec; font-size: 11px; height: 18px; }
                 ComboBox { model: ["default", "none"]; current-value <=> root.settings-reasoning; }
                 Text { text: "none speaks the first sentence early, then groups two sentences; default waits for the final answer."; color: #b4b4ae; font-size: 11px; height: 42px; wrap: word-wrap; }
                 SettingsTextField { label: "Context tokens"; value <=> root.settings-context-tokens; }

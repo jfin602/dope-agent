@@ -220,7 +220,8 @@ pub fn ipc_action(request: Request) -> ExitCode {
             | Response::SpeechTranscript { .. }
             | Response::SpeechAudio { .. }
             | Response::SpeechCancelled { .. }
-            | Response::SpeechError { .. },
+            | Response::SpeechError { .. }
+            | Response::Models { .. },
         ) => ExitCode::FAILURE,
 
         Ok(Response::Error { message }) => {

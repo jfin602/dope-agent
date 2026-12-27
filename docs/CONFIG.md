@@ -46,6 +46,8 @@ DOPE_MEMORY_ENABLED=false
 
 Current resolution: built-in defaults are overridden by values in `config.env`; the loader does **not** apply process-environment overrides for these settings. `DOPE_MEMORY_ENABLED` accepts only `true` or `false` and defaults to `false`. To enable durable transcripts, put `DOPE_MEMORY_ENABLED=true` in `~/.config/dope-agent/config.env` and start a source-built daemon with that setting. The loader validates keys, numeric values and the local HTTP endpoint at daemon startup. The built-in `8192` context setting is an estimate, not a detected or guaranteed model-server limit. Future environment override precedence remains an open decision.
 
+The desktop model selector supplies an optional override for one normal request; it does not edit `config.env` or change the daemon's configured default. Image attachments require the configured model and its live image-capability proof.
+
 `AgentPaths` in `src/config.rs` derives the persistent home and child paths from `HOME`; the runtime socket is resolved separately. Keep the simple parser unless a concrete feature needs more.
 
 ## Persistence and security

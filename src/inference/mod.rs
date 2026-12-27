@@ -27,6 +27,27 @@ use coordinator::{ReasoningLease, WorkKind};
 
 type AgentResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
 
+/// Explicit selections apply only to the current interactive turn.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct TurnSelection<'a> {
+    pub(crate) read_path: Option<&'a Path>,
+    pub(crate) write_path: Option<&'a Path>,
+    pub(crate) model: Option<&'a str>,
+    pub(crate) image_path: Option<&'a Path>,
+}
+
+pub(crate) fn models(config: &AgentConfig) -> Vec<String> {
+    let mut available = vec![config.model.clone()];
+    if let Ok(listed) = provider::list_models(&config.endpoint) {
+        for model in listed {
+            if !available.contains(&model) {
+                available.push(model);
+            }
+        }
+    }
+    available
+}
+
 /// Restore Armed after any provider, encoding, cancellation or client error.
 /// A changed epoch remains revoked/paused and cannot be restored by this guard.
 struct ImageSendGuard<'a> {
@@ -453,11 +474,28 @@ pub(crate) fn ask_selected_outcome(
     write_path: Option<&Path>,
     confirm: &mut dyn FnMut(&str) -> io::Result<bool>,
 ) -> AgentResult<AskOutcome> {
+    ask_selected_context_outcome(
+        config,
+        prompt,
+        TurnSelection {
+            read_path,
+            write_path,
+            ..TurnSelection::default()
+        },
+        confirm,
+    )
+}
+
+pub(crate) fn ask_selected_context_outcome(
+    config: &AgentConfig,
+    prompt: &str,
+    selection: TurnSelection<'_>,
+    confirm: &mut dyn FnMut(&str) -> io::Result<bool>,
+) -> AgentResult<AskOutcome> {
     ask_selected_inner(
         config,
         prompt,
-        read_path,
-        write_path,
+        selection,
         AskMode {
             turn_id: None,
             private: false,
@@ -488,8 +526,11 @@ pub(crate) fn ask_private_outcome(
     ask_selected_inner(
         config,
         prompt,
-        read_path,
-        write_path,
+        TurnSelection {
+            read_path,
+            write_path,
+            ..TurnSelection::default()
+        },
         AskMode {
             turn_id: None,
             private: true,
@@ -514,6 +555,7 @@ pub(crate) fn ask_selected_stream(
     .map(|reply| reply.text)
 }
 
+#[cfg(test)]
 pub(crate) fn ask_selected_stream_outcome(
     config: &AgentConfig,
     turn_id: u64,
@@ -523,12 +565,33 @@ pub(crate) fn ask_selected_stream_outcome(
     confirm: &mut dyn FnMut(&str) -> io::Result<bool>,
     on_answer: &mut dyn FnMut(&str) -> io::Result<()>,
 ) -> AgentResult<AskOutcome> {
+    ask_selected_stream_context_outcome(
+        config,
+        turn_id,
+        prompt,
+        TurnSelection {
+            read_path,
+            write_path,
+            ..TurnSelection::default()
+        },
+        confirm,
+        on_answer,
+    )
+}
+
+pub(crate) fn ask_selected_stream_context_outcome(
+    config: &AgentConfig,
+    turn_id: u64,
+    prompt: &str,
+    selection: TurnSelection<'_>,
+    confirm: &mut dyn FnMut(&str) -> io::Result<bool>,
+    on_answer: &mut dyn FnMut(&str) -> io::Result<()>,
+) -> AgentResult<AskOutcome> {
     ask_selected_inner(
         config,
         turn_id,
         prompt,
-        read_path,
-        write_path,
+        selection,
         AskMode {
             turn_id: Some(turn_id),
             private: false,
@@ -566,8 +629,11 @@ pub(crate) fn ask_private_stream_outcome(
     ask_selected_inner(
         config,
         prompt,
-        read_path,
-        write_path,
+        TurnSelection {
+            read_path,
+            write_path,
+            ..TurnSelection::default()
+        },
         AskMode {
             turn_id: Some(turn_id),
             private: true,
@@ -842,12 +908,21 @@ pub(crate) fn grounded_ask_with_provenance(
 fn ask_selected_inner(
     config: &AgentConfig,
     prompt: &str,
-    read_path: Option<&Path>,
-    write_path: Option<&Path>,
+    selection: TurnSelection<'_>,
     mode: AskMode,
     confirm: &mut dyn FnMut(&str) -> io::Result<bool>,
     on_answer: &mut dyn FnMut(&str) -> io::Result<()>,
 ) -> AgentResult<AskOutcome> {
+    let TurnSelection {
+        read_path,
+        write_path,
+        model,
+        image_path,
+    } = selection;
+    let model = model.unwrap_or(&config.model);
+    if model.is_empty() || model.len() > 128 || model.chars().any(char::is_control) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "Invalid model ID").into());
+    }
     let AskMode { turn_id, private } = mode;
     let lease = match turn_id {
         Some(id) => TurnLease::start_for_config(id, config)?,
@@ -856,10 +931,24 @@ fn ask_selected_inner(
     let cancelled = Some(lease.cancelled.as_ref());
     let mut reasoning = config.reasoning.enter(WorkKind::Interactive, cancelled)?;
     ensure_active(cancelled)?;
+    let image = image_path.map(image::selected_data_url).transpose()?;
+    // Image turns use the same exact configured-model proof as screen grounding.
+    // A per-turn model override must not bypass that capability check.
+    if image.is_some() {
+        if model != config.model {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Image attachment requires the configured reasoning model",
+            )
+            .into());
+        }
+        image::verify_provider(config, Some(&mut reasoning))?;
+        ensure_active(cancelled)?;
+    }
     // This instance is scoped to one request and cannot see or mutate normal records.
     let mut private_engine = private.then(ContextEngine::transient).transpose()?;
-    let local_capabilities =
-        capability_question(prompt) || (read_path.is_none() && file_open_request(prompt));
+    let local_capabilities = image.is_none()
+        && (capability_question(prompt) || (read_path.is_none() && file_open_request(prompt)));
     let mut grant = if local_capabilities {
         None
     } else {
@@ -971,10 +1060,14 @@ fn ask_selected_inner(
     } else {
         run_agent_with_status(
             config,
-            prompt,
-            &messages,
+            AgentRequest {
+                model,
+                prompt,
+                messages: &messages,
+                image: image.as_deref(),
+                write_path,
+            },
             &mut grant,
-            write_path,
             AgentRun {
                 other_tools: true,
                 on_answer: turn_id.map(|_| on_answer as &mut AnswerSink<'_>),
@@ -1146,11 +1239,18 @@ fn request_fits(
     Ok(serde_json::to_vec(&sent)?.len() <= capacity)
 }
 
+struct AgentRequest<'a> {
+    model: &'a str,
+    prompt: &'a str,
+    messages: &'a [ChatMessage],
+    image: Option<&'a str>,
+    write_path: Option<&'a Path>,
+}
+
 fn run_agent_with_status(
     config: &AgentConfig,
     request: AgentRequest<'_>,
     grant: &mut Option<ReadGrant>,
-    write_path: Option<&Path>,
     mut options: AgentRun<'_, '_>,
     confirm: &mut dyn FnMut(&str) -> io::Result<bool>,
 ) -> AgentResult<(String, bool)> {
@@ -1197,14 +1297,17 @@ fn run_agent_with_status(
                 enabled.push("write");
             }
             let mut body = loop {
-                let candidate = request::build_with_tools(
-                    &config.model,
+                let mut candidate = request::build_with_tools(
+                    model,
                     &active_messages,
                     config.budget.reserved_output,
                     &enabled,
                     grant.is_some() && !read_succeeded,
                     &transcript,
                 );
+                if let Some(data_url) = image {
+                    request::attach_image(&mut candidate, active_messages.len() - 1, data_url);
+                }
                 if request_fits(config, &candidate, options.on_answer.is_some())? {
                     break candidate;
                 }

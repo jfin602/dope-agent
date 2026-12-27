@@ -10,6 +10,7 @@ pub enum Request {
         expected_epoch: u64,
         action: ObservationAction,
     },
+    Models,
     Ask {
         prompt: String,
     },
@@ -148,6 +149,10 @@ pub enum Response {
     Pong,
     ObservationStatus {
         status: ObservationStatus,
+    },
+    Models {
+        configured: String,
+        available: Vec<String>,
     },
     Uptime {
         seconds: u64,

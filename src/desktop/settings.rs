@@ -525,6 +525,7 @@ pub(super) fn install(
         }
         ui.set_settings_status("Saved and applied. Agent restarted.".into());
         fetch_observation_status(ui.as_weak(), applied_generation.clone());
+        super::refresh_models(ui.as_weak());
         refresh_observed_status(
             ui.as_weak(),
             AgentPaths::new()

@@ -325,6 +325,11 @@ fn handle_client(
                 },
             },
 
+            Ok(Request::Models) => Response::Models {
+                configured: config.model.clone(),
+                available: crate::inference::models(&config),
+            },
+
             Ok(Request::ObservationChange {
                 expected_epoch,
                 action,
@@ -540,7 +545,7 @@ fn handle_client(
                 model,
                 image_path,
             }) => {
-                match crate::inference::ask_selected_outcome(
+                match crate::inference::ask_selected_context_outcome(
                     &config,
                     &prompt,
                     crate::inference::TurnSelection {
@@ -602,8 +607,12 @@ fn handle_client(
                         &config,
                         turn_id,
                         &prompt,
-                        read_path.as_deref(),
-                        write_path.as_deref(),
+                        crate::inference::TurnSelection {
+                            read_path: read_path.as_deref().map(Path::new),
+                            write_path: write_path.as_deref().map(Path::new),
+                            model: model.as_deref(),
+                            image_path: image_path.as_deref().map(Path::new),
+                        },
                         false,
                     );
                 }
@@ -651,8 +660,11 @@ fn handle_client(
                         &config,
                         turn_id,
                         &prompt,
-                        read_path.as_deref(),
-                        write_path.as_deref(),
+                        crate::inference::TurnSelection {
+                            read_path: read_path.as_deref().map(Path::new),
+                            write_path: write_path.as_deref().map(Path::new),
+                            ..Default::default()
+                        },
                         true,
                     );
                 }
@@ -935,8 +947,7 @@ fn stream_ask(
     config: &AgentConfig,
     turn_id: u64,
     prompt: &str,
-    read_path: Option<&str>,
-    write_path: Option<&str>,
+    selection: crate::inference::TurnSelection<'_>,
     private: bool,
 ) -> io::Result<()> {
     let wire = RefCell::new(stream);
@@ -959,18 +970,17 @@ fn stream_ask(
             config,
             turn_id,
             prompt,
-            read_path.map(Path::new),
-            write_path.map(Path::new),
+            selection.read_path,
+            selection.write_path,
             &mut confirm,
             &mut on_answer,
         )
     } else {
-        crate::inference::ask_selected_stream_outcome(
+        crate::inference::ask_selected_stream_context_outcome(
             config,
             turn_id,
             prompt,
-            read_path.map(Path::new),
-            write_path.map(Path::new),
+            selection,
             &mut confirm,
             &mut on_answer,
         )

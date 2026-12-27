@@ -45,6 +45,8 @@ Slint owns rendering and the event loop; Rust owns callbacks, client lifecycle, 
 
 The GUI hosts input and model responses in the same window; no mandatory chat selector. Hiding it does not reset daemon memory or cancel an in-flight request. A worker calls blocking `ipc::request_with_approval`; the UI accepts its result only for the current request ID. Processing prevents another submission and errors return the input to a usable state.
 
+The restored Slint window offers Mini and Extended heights, model selection for one normal turn, a local file or image picker, and a voice mute control. The daemon remains the request and context authority. Image attachment is bounded by the selected-file grant and requires the exact configured model to pass the existing synthetic image proof; a per-turn model override cannot bypass that proof. Private and grounded screen turns reject attachment and model overrides. The selector's model list comes from the configured local provider and is not a loaded-model guarantee.
+
 ### Window behavior contract — Mint/Cinnamon/X11
 
 | Requirement | Approach | Meaning |

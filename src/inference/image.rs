@@ -9,11 +9,35 @@ use serde_json::{Value, json};
 use super::provider::{self, ProviderReply};
 use crate::config::AgentConfig;
 use crate::screen_capture::Frame;
+use crate::tools::read::ReadGrant;
 
 const MAX_IMAGE_SIDE: usize = 512;
 const MAX_PNG_BYTES: usize = 1_048_576;
 const MAX_RESPONSE_BYTES: u64 = 16_384;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(8);
+
+/// Read one explicitly selected image through the existing file grant gate.
+/// Its bytes are encoded for this request and never enter the context store.
+pub(super) fn selected_data_url(path: &std::path::Path) -> io::Result<String> {
+    let mut grant = ReadGrant::from_user_selection(path)?;
+    let bytes = grant.read_bytes(4 * 1024 * 1024)?;
+    let mime = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        "image/png"
+    } else if bytes.starts_with(b"\xff\xd8\xff") {
+        "image/jpeg"
+    } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
+        "image/webp"
+    } else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Selected image must be PNG, JPEG, or WebP",
+        ));
+    };
+    Ok(format!(
+        "data:{mime};base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(bytes)
+    ))
+}
 
 /// Encoded local pixels with dimensions retained for budget and role checks.
 pub(super) struct ImageContent {

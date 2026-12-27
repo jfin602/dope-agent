@@ -16,6 +16,8 @@
 
 The assistant is one continuous experience, not a list of chats. Summoning or dismissing the popup never selects, creates or destroys a context. Normal context now comes from the daemon-owned engine; enabled exchanges survive restart. Later, topic and episode IDs may allow unrelated discussions to be suspended and resumed without a user-facing chat selector. Fresh context is not deletion; forgetting is a distinct operation.
 
+The desktop's selected model, file path, image bytes and mute state are client or request controls, not separate memory records. Normal turns still commit only the validated user request and final answer; private and screen turns retain their separate transient rules.
+
 Persistent data is not the model's context window. Rust builds a new bounded request for each turn. Recall is best-effort and should acknowledge uncertainty instead of inventing history.
 
 ## Logical memory layers (same engine/schema per brain, not parallel stores)

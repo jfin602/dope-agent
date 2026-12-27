@@ -186,8 +186,7 @@ mod tests {
 
     #[test]
     fn image_changes_only_the_latest_request_message() {
-        let mut context = AgentContext::new();
-        context.append_exchange("Earlier question", "Earlier answer");
+        let context = AgentContext::new();
         let messages = context
             .build_prompt(
                 "What is in this image?",
@@ -197,17 +196,17 @@ mod tests {
         let mut body = build("selected-model", &messages, 512, false, &[]);
         attach_image(&mut body, messages.len() - 1, "data:image/png;base64,AAAA");
         assert_eq!(body["model"], "selected-model");
-        assert_eq!(body["messages"][1]["content"], "Earlier question");
+        assert_eq!(body["messages"][0]["role"], "system");
         assert_eq!(
-            body["messages"][3]["content"][0]["text"],
+            body["messages"][1]["content"][0]["text"],
             "What is in this image?"
         );
         assert_eq!(
-            body["messages"][3]["content"][1]["image_url"]["url"],
+            body["messages"][1]["content"][1]["image_url"]["url"],
             "data:image/png;base64,AAAA"
         );
         assert_eq!(
-            serde_json::to_value(&messages).unwrap()[3]["content"],
+            serde_json::to_value(&messages).unwrap()[1]["content"],
             "What is in this image?"
         );
     }

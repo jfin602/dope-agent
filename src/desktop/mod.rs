@@ -88,6 +88,41 @@ fn approve_visible_memory_action(
         .unwrap_or(false))
 }
 
+fn refresh_models(window: slint::Weak<AssistantWindow>) {
+    let _ = std::thread::Builder::new()
+        .name("desktop-model-list".into())
+        .spawn(move || {
+            let result = crate::ipc::request_with_approval(&Request::Models, &mut |_, _| Ok(false));
+            let _ = window.upgrade_in_event_loop(move |ui| {
+                if let Ok(Response::Models {
+                    configured,
+                    available,
+                }) = result
+                {
+                    ui.set_model_options(ModelRc::new(VecModel::from(
+                        available.into_iter().map(Into::into).collect::<Vec<_>>(),
+                    )));
+                    ui.set_configured_model(configured.clone().into());
+                    ui.set_selected_model(configured.into());
+                }
+            });
+        });
+}
+
+fn picked_image(path: &Path) -> bool {
+    let mut header = [0_u8; 12];
+    let Ok(mut file) = File::open(path) else {
+        return false;
+    };
+    let Ok(count) = file.read(&mut header) else {
+        return false;
+    };
+    let bytes = &header[..count];
+    bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+        || bytes.starts_with(b"\xff\xd8\xff")
+        || (bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP"))
+}
+
 fn load_memory_page(
     window: slint::Weak<AssistantWindow>,
     generation: Arc<AtomicU64>,
@@ -541,7 +576,7 @@ fn speak_queued(
     }
     let mut first_error = None;
     for (index, phrase) in receiver.into_iter().enumerate() {
-        if cancelled.load(Ordering::Acquire) || first_error.is_some() {
+        if speech_cancelled.load(Ordering::Acquire) || first_error.is_some() {
             continue;
         }
         let status_window = window.clone();
@@ -571,7 +606,7 @@ fn speak_queued(
             );
             result
         };
-        generated.and_then(|wav| {
+        let result = generated.and_then(|wav| {
             if speech_cancelled.load(Ordering::Acquire) {
                 return Err(io::Error::new(io::ErrorKind::Interrupted, "Speech stopped"));
             }
@@ -592,31 +627,8 @@ fn speak_queued(
             });
             tracing::debug!(request_id, "Voice playback started");
             voice_playback::play(&wav, config.output_device(), speech_cancelled.clone())
-        })
-    })
-}
-
-fn drain_speech_queue(
-    receiver: mpsc::Receiver<SpeechWork>,
-    cancelled: &AtomicBool,
-    mut speak: impl FnMut(SpeechWork, u32) -> io::Result<()>,
-) -> io::Result<()> {
-    let mut first_error = None;
-    let mut phrase_id = 0_u32;
-    for work in receiver {
-        if cancelled.load(Ordering::Acquire) || first_error.is_some() {
-            continue;
-        }
-        let is_answer = matches!(work, SpeechWork::Answer(_));
-        if is_answer {
-            phrase_id = phrase_id.checked_add(1).ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidInput, "Too many speech phrases")
-            })?;
-        }
-        // A cue failure must not poison the answer queue.
-        if let Err(error) = speak(work, phrase_id)
-            && is_answer
-        {
+        });
+        if let Err(error) = result {
             first_error = Some(error);
         }
     }
@@ -626,6 +638,7 @@ fn drain_speech_queue(
 struct VoiceTurn {
     request_id: u64,
     cancelled: Arc<AtomicBool>,
+    speech_cancelled: Arc<AtomicBool>,
     acknowledgement: Arc<acknowledgement::Acknowledgement>,
 }
 
@@ -754,6 +767,7 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
         close_queued_voice.lock().unwrap().take();
         if let Some(turn) = close_active_voice.lock().unwrap().as_ref() {
             turn.cancelled.store(true, Ordering::Release);
+            turn.speech_cancelled.store(true, Ordering::Release);
             turn.acknowledgement.stop();
             let turn_id = turn.request_id;
             let _ = std::thread::Builder::new()
@@ -997,6 +1011,7 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
         let active = cancel_active_voice.lock().unwrap();
         if let Some(turn) = active.as_ref() {
             turn.cancelled.store(true, Ordering::Release);
+            turn.speech_cancelled.store(true, Ordering::Release);
             turn.acknowledgement.stop();
             let speech_id = turn.request_id;
             let _ = std::thread::Builder::new()
@@ -1350,6 +1365,7 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         if let Some(previous) = submit_active_voice.lock().unwrap().take() {
             previous.cancelled.store(true, Ordering::Release);
+            previous.speech_cancelled.store(true, Ordering::Release);
             previous.acknowledgement.stop();
             let id = previous.request_id;
             let _ = std::thread::Builder::new()
@@ -1360,10 +1376,24 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         let read_path = ui.get_read_path().to_string();
         let write_path = ui.get_write_path().to_string();
+        let image_path = ui.get_image_path().to_string();
+        let selected_model = ui.get_selected_model().to_string();
+        let configured_model = ui.get_configured_model().to_string();
         let private = ui.get_private_next();
+        let model_override = !selected_model.trim().is_empty() && selected_model != configured_model;
+        if (private || screen) && (!image_path.is_empty() || model_override) {
+            ui.set_status("Image and model selections are available for normal turns only.".into());
+            return;
+        }
+        if screen && (!read_path.is_empty() || !write_path.is_empty()) {
+            ui.set_status("A screen turn cannot also use a file selection.".into());
+            return;
+        }
         ui.set_private_next(false);
         ui.set_read_path("".into());
         ui.set_write_path("".into());
+        ui.set_image_path("".into());
+        ui.set_attachment_name("".into());
         let request_id = generation.fetch_add(2, Ordering::Relaxed).wrapping_add(2);
         if screen {
             *submit_active_screen.lock().unwrap() = Some(request_id);
@@ -1372,6 +1402,7 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
             *submit_active_voice.lock().unwrap() = Some(VoiceTurn {
                 request_id,
                 cancelled: Arc::new(AtomicBool::new(false)),
+                speech_cancelled: Arc::new(AtomicBool::new(false)),
                 acknowledgement: Arc::new(acknowledgement::Acknowledgement::new(request_id - 1)),
             });
             ui.set_voice_state("thinking".into());
@@ -1403,6 +1434,8 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
                 let is_voice = voice_id != 0;
                 let read_path = (!read_path.trim().is_empty()).then_some(read_path);
                 let write_path = (!write_path.trim().is_empty()).then_some(write_path);
+                let image_path = (!image_path.trim().is_empty()).then_some(image_path);
+                let model = model_override.then_some(selected_model);
                 let request = if screen {
                     Request::GroundedAskStream { turn_id: request_id, prompt, scope: screen_scope, expected_epoch: screen_epoch, foreground_window }
                 } else if is_voice && private {
@@ -1423,7 +1456,7 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 } else if private {
                     Request::PrivateAsk { prompt, read_path, write_path }
-                } else if read_path.is_none() && write_path.is_none() {
+                } else if read_path.is_none() && write_path.is_none() && image_path.is_none() && model.is_none() {
                     Request::Ask { prompt }
                 } else {
                     Request::AskWithSelection {
@@ -1899,6 +1932,7 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     if let Some(turn) = active_voice.lock().unwrap().as_ref() {
         turn.cancelled.store(true, Ordering::Release);
+        turn.speech_cancelled.store(true, Ordering::Release);
         turn.acknowledgement.stop();
     }
     event_loop_result?;
