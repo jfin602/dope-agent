@@ -105,6 +105,13 @@ impl ReasoningCoordinator {
         self.enter_with_wait_limit(kind, cancelled, MAX_BACKGROUND_QUEUE_WAIT)
     }
 
+    /// A capture hint never waits with the popup showing Capturing. A ready
+    /// interactive turn or an occupied lane wins atomically at this boundary.
+    pub(crate) fn try_enter_background(&self, kind: WorkKind) -> io::Result<ReasoningLease<'_>> {
+        debug_assert!(kind != WorkKind::Interactive);
+        self.enter_with_wait_limit(kind, None, Duration::ZERO)
+    }
+
     fn enter_with_wait_limit(
         &self,
         kind: WorkKind,
@@ -155,20 +162,6 @@ impl ReasoningCoordinator {
                     "Reasoning lane unavailable or turn cancelled",
                 ));
             }
-            if kind != WorkKind::Interactive
-                && state
-                    .waiters
-                    .iter()
-                    .find(|waiter| waiter.ticket == ticket)
-                    .is_some_and(|waiter| waiter.arrived.elapsed() >= background_wait_limit)
-            {
-                state.waiters.retain(|waiter| waiter.ticket != ticket);
-                self.changed.notify_all();
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "Background reasoning queue wait expired",
-                ));
-            }
             let first = state
                 .waiters
                 .iter()
@@ -197,6 +190,20 @@ impl ReasoningCoordinator {
                     provider_settled: true,
                     released: false,
                 });
+            }
+            if kind != WorkKind::Interactive
+                && state
+                    .waiters
+                    .iter()
+                    .find(|waiter| waiter.ticket == ticket)
+                    .is_some_and(|waiter| waiter.arrived.elapsed() >= background_wait_limit)
+            {
+                state.waiters.retain(|waiter| waiter.ticket != ticket);
+                self.changed.notify_all();
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "Background reasoning queue wait expired",
+                ));
             }
             let (next, _) = self
                 .changed

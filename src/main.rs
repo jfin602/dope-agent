@@ -9,6 +9,8 @@ mod logging;
 mod moonshine;
 mod moonshine_worker;
 mod observation;
+#[allow(dead_code)] // P6 connects this tested intake after the P3/P5 gates.
+mod observation_events;
 mod pocket;
 mod protocol;
 mod screen_capture;

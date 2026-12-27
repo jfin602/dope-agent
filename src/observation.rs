@@ -43,6 +43,11 @@ impl ObservationPolicy {
         self.frame.is_none()
     }
 
+    #[cfg(test)]
+    pub(crate) fn frame_bytes_for_test(&self) -> Option<usize> {
+        self.frame.as_ref().map(|frame| frame.bytes.len())
+    }
+
     pub(crate) fn new() -> io::Result<Self> {
         // A fresh epoch also rejects grant intents recorded before daemon restart.
         let mut bytes = [0_u8; 8];
@@ -191,6 +196,18 @@ impl ObservationPolicy {
                 "Window grant changed",
             ));
         }
+        // A grant binds one exact target. Reusing its numeric ID for another
+        // process requires a fresh owner grant and epoch, even before capture.
+        if self
+            .identity
+            .as_ref()
+            .is_some_and(|bound| bound != &identity)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Window identity changed; grant again",
+            ));
+        }
         self.identity = Some(identity);
         Ok(())
     }
@@ -203,6 +220,20 @@ impl ObservationPolicy {
         {
             self.frame = None;
         }
+    }
+
+    /// Discard a prepared background frame if its owner-visible status path
+    /// disappears before the frame can be handed to a later worker.
+    pub(crate) fn discard_frame(&mut self, lease: &ObservationLease) {
+        if self.epoch == lease.epoch {
+            self.frame = None;
+        }
+    }
+
+    /// A lost visibility path invalidates any pending pixels, regardless of
+    /// which selected-window turn placed them in the one RAM slot.
+    pub(crate) fn clear_frame(&mut self) {
+        self.frame = None;
     }
 
     /// Retain at most one recent frame. The caller must not hold the policy lock
@@ -393,6 +424,7 @@ impl ObservationPolicy {
             ObservationPhase::Armed | ObservationPhase::Capturing | ObservationPhase::SendingImage
         ) || self.epoch != lease.epoch
             || self.scope.as_ref() != Some(&lease.scope)
+            || self.identity.as_ref() != Some(&lease.identity)
         {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
@@ -612,6 +644,18 @@ mod capture_tests {
             .unwrap();
         policy.bind_window(FixtureSource::identity(42)).unwrap();
         Mutex::new(policy)
+    }
+
+    #[test]
+    fn bound_window_cannot_change_identity_without_a_new_grant() {
+        let policy = armed();
+        let mut state = policy.lock().unwrap();
+        let original = FixtureSource::identity(42);
+        let mut replacement = original.clone();
+        replacement.pid += 1;
+        assert!(state.bind_window(replacement).is_err());
+        assert_eq!(state.identity.as_ref(), Some(&original));
+        assert!(state.bind_window(original).is_ok());
     }
 
     #[test]
