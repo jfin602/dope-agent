@@ -11,6 +11,7 @@ const MAX_EPISODES: i64 = 128;
 const MAX_KNOWLEDGE: i64 = 256;
 const MAX_TASKS: i64 = 128;
 const MAX_SOURCES: usize = 8;
+const MAX_DERIVED_ROWS: i64 = MAX_OBSERVATIONS + MAX_EPISODES + MAX_KNOWLEDGE + MAX_TASKS;
 
 /// SQLite's signed INTEGER cannot hold every random u64 policy epoch. The
 /// separate random grant ID remains the primary identity; this positive key
@@ -476,6 +477,31 @@ fn eligible_source(
     selected_capture: Option<&ObservationLease>,
     visited: &mut HashSet<i64>,
 ) -> io::Result<bool> {
+    let mut remaining = 4096;
+    eligible_source_bounded(
+        connection,
+        id,
+        revision,
+        authorized,
+        selected_capture,
+        visited,
+        &mut remaining,
+    )
+}
+
+fn eligible_source_bounded(
+    connection: &Connection,
+    id: i64,
+    revision: i64,
+    authorized: Option<&StorageLease>,
+    selected_capture: Option<&ObservationLease>,
+    visited: &mut HashSet<i64>,
+    remaining: &mut usize,
+) -> io::Result<bool> {
+    if *remaining == 0 {
+        return Ok(false);
+    }
+    *remaining -= 1;
     if !visited.insert(id) || visited.len() > 768 {
         return Ok(false);
     }
@@ -562,13 +588,14 @@ fn eligible_source(
                 // Separate branches may share a root; a copy detects cycles
                 // on this branch without mistaking a diamond for a cycle.
                 let mut branch = visited.clone();
-                if !eligible_source(
+                if !eligible_source_bounded(
                     connection,
                     parent_id,
                     parent_revision,
                     authorized,
                     selected_capture,
                     &mut branch,
+                    remaining,
                 )? {
                     return Ok(false);
                 }
@@ -818,7 +845,273 @@ fn bounded_source_text(text: &str) -> String {
     }
 }
 
+/// Trace all observation ancestors, including an observation under an
+/// episode or knowledge claim. A missing/cyclic edge fails closed elsewhere
+/// in `eligible_source`; this walk has the same bounded depth.
+fn collect_screen_roots(
+    connection: &Connection,
+    id: i64,
+    visited: &mut HashSet<i64>,
+    roots: &mut Vec<i64>,
+) -> io::Result<()> {
+    if !visited.insert(id) {
+        return Ok(());
+    }
+    if visited.len() > 768 {
+        return Err(invalid("Derived recall lineage exceeds bound"));
+    }
+    let kind: String = connection
+        .query_row("SELECT kind FROM documents WHERE id = ?1", [id], |row| {
+            row.get(0)
+        })
+        .map_err(db_error)?;
+    if kind == "observation" {
+        roots.push(id);
+        return Ok(());
+    }
+    let mut statement = connection
+        .prepare("SELECT parent_id FROM derived_edges WHERE child_id = ?1 ORDER BY parent_id")
+        .map_err(db_error)?;
+    let parents = statement
+        .query_map([id], |row| row.get::<_, i64>(0))
+        .map_err(db_error)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(db_error)?;
+    for parent in parents {
+        collect_screen_roots(connection, parent, visited, roots)?;
+    }
+    Ok(())
+}
+
 impl ContextEngine {
+    /// Scan the bounded derived collection in this same engine. A lexical
+    /// topic may return older evidence; a generic task question is limited to
+    /// current task lineage. Every copied item is revalidated through its
+    /// active source edges before it reaches prompt assembly.
+    pub(crate) fn derived_recall(
+        &self,
+        prompt: &str,
+        visual: Option<(&ObservationLease, &StorageLease)>,
+    ) -> io::Result<Vec<RecallEvidence>> {
+        self.ensure_private()?;
+        let (mut terms, ambiguous) = activity_terms(prompt);
+        if ambiguous {
+            return Ok(Vec::new());
+        }
+        terms.retain(|term| {
+            !matches!(
+                term.as_str(),
+                "next"
+                    | "task"
+                    | "tasks"
+                    | "summary"
+                    | "summaries"
+                    | "fact"
+                    | "facts"
+                    | "screen"
+                    | "window"
+                    | "visible"
+            )
+        });
+        let generic_task = terms.is_empty()
+            && prompt.to_lowercase().split_whitespace().any(|word| {
+                matches!(
+                    word.trim_matches(|c: char| !c.is_alphanumeric()),
+                    "next" | "task" | "tasks" | "plan"
+                )
+            });
+        if terms.is_empty() && !generic_task {
+            return Ok(Vec::new());
+        }
+        let mut statement = self
+            .connection
+            .prepare(
+                "SELECT id, revision, kind, json_extract(payload, '$.text') FROM documents \
+             WHERE kind IN ('observation', 'episode', 'knowledge', 'task') \
+             ORDER BY id DESC LIMIT ?1",
+            )
+            .map_err(db_error)?;
+        let rows = statement
+            .query_map([MAX_DERIVED_ROWS + 1], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            })
+            .map_err(db_error)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(db_error)?;
+        if rows.len() > MAX_DERIVED_ROWS as usize {
+            return Err(invalid("Derived recall exceeds source collection bound"));
+        }
+        let mut ranked = Vec::new();
+        for (id, revision, kind, text) in rows {
+            let score = activity_overlap(&text, &terms);
+            let current_task = generic_task && kind == "task" && self.implicit_current(id)?;
+            if score == 0 && !current_task {
+                continue;
+            }
+            if terms.is_empty() && !self.implicit_current(id)? {
+                continue;
+            }
+            if let Some(item) = self.eligible_derived(id, revision, visual)? {
+                ranked.push((score, id, item));
+            }
+        }
+        ranked.sort_by(|left, right| right.0.cmp(&left.0).then(right.1.cmp(&left.1)));
+        ranked.truncate(MAX_SEARCH_RESULTS);
+        Ok(ranked.into_iter().map(|(_, _, item)| item).collect())
+    }
+
+    /// Revalidate a selected derived record and every source edge immediately
+    /// before a snapshot or a screen-informed answer uses it.
+    pub(crate) fn eligible_derived(
+        &self,
+        id: i64,
+        revision: i64,
+        visual: Option<(&ObservationLease, &StorageLease)>,
+    ) -> io::Result<Option<RecallEvidence>> {
+        self.ensure_private()?;
+        let now = now_utc(&self.connection)?;
+        let Some(row) = load_recall_row(&self.connection, id, &now)? else {
+            return Ok(None);
+        };
+        if row.revision != revision
+            || row.lifecycle != "active"
+            || !row.unexpired
+            || row.scope != "normal"
+            || !matches!(
+                row.kind.as_str(),
+                "observation" | "episode" | "knowledge" | "task"
+            )
+            || !eligible_source(
+                &self.connection,
+                id,
+                revision,
+                visual.map(|(_, storage)| storage),
+                visual.map(|(capture, _)| capture),
+                &mut HashSet::new(),
+            )?
+        {
+            return Ok(None);
+        }
+        let payload: DerivedPayload = serde_json::from_str(&row.payload)
+            .map_err(|_| invalid("Invalid derived recall payload"))?;
+        let kind = match row.kind.as_str() {
+            "observation" => DerivedKind::Observation,
+            "episode" => DerivedKind::Episode,
+            "knowledge" => DerivedKind::Knowledge,
+            "task" => DerivedKind::Task,
+            _ => unreachable!(),
+        };
+        let mut roots = Vec::new();
+        collect_screen_roots(&self.connection, id, &mut HashSet::new(), &mut roots)?;
+        roots.sort_unstable();
+        roots.dedup();
+        if !roots.is_empty() {
+            let Some((capture, storage)) = visual else {
+                return Ok(None);
+            };
+            if capture.epoch != storage.epoch
+                || capture.scope != storage.scope
+                || !matches!(capture.scope, ObservationScope::Window { id } if id == capture.identity.id)
+            {
+                return Ok(None);
+            }
+            for root in &roots {
+                let encoded: String = self
+                    .connection
+                    .query_row(
+                        "SELECT payload FROM documents WHERE id = ?1",
+                        [root],
+                        |row| row.get(0),
+                    )
+                    .map_err(db_error)?;
+                let root_payload: DerivedPayload = serde_json::from_str(&encoded)
+                    .map_err(|_| invalid("Invalid observation root payload"))?;
+                let origin = root_payload
+                    .origin
+                    .ok_or_else(|| invalid("Observation origin missing"))?;
+                let original = capture.grant_id == origin.capture_grant_id
+                    && capture.epoch == origin.capture_epoch
+                    && storage.grant_id == origin.storage_grant_id
+                    && storage.epoch == origin.storage_epoch
+                    && capture.scope == origin.scope
+                    && capture.identity.instance == origin.app_id
+                    && capture.identity.class == origin.app_class
+                    && capture.identity.pid == origin.pid;
+                // A selection reauthorizes the selected root only. It never
+                // revives descendants written under the former grant.
+                if !original
+                    && (id != *root
+                        || self
+                            .selected_prior_observation(*root, capture, storage)?
+                            .is_none())
+                {
+                    return Ok(None);
+                }
+            }
+        }
+        let mut parents_statement = self
+            .connection
+            .prepare("SELECT parent_id, parent_revision FROM derived_edges WHERE child_id = ?1 ORDER BY parent_id")
+            .map_err(db_error)?;
+        let parents = parents_statement
+            .query_map([id], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+            })
+            .map_err(db_error)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(db_error)?;
+        let parent = parents.first().copied();
+        let scope = if let Some(root) = roots.first() {
+            let encoded: String = self
+                .connection
+                .query_row(
+                    "SELECT payload FROM documents WHERE id = ?1",
+                    [root],
+                    |row| row.get(0),
+                )
+                .map_err(db_error)?;
+            let visual: DerivedPayload = serde_json::from_str(&encoded)
+                .map_err(|_| invalid("Invalid observation root payload"))?;
+            format!(
+                "{:?}",
+                visual
+                    .origin
+                    .ok_or_else(|| invalid("Observation origin missing"))?
+                    .scope
+            )
+        } else {
+            "normal".into()
+        };
+        let uncertainty = match payload.attribution {
+            Attribution::UncertainVisual => "uncertain_visual",
+            Attribution::Synthesis => "synthesis",
+            Attribution::DirectUser => "direct_user",
+            Attribution::UncertainInference => "uncertain_inference",
+            Attribution::ExplicitObjective => "explicit_objective",
+            Attribution::OwnerCorrection => "owner_correction",
+        };
+        Ok(Some(RecallEvidence {
+            id,
+            revision,
+            created_at: row.created_at,
+            request: payload.text,
+            tool_backed: false,
+            source: kind.source(),
+            source_id: parent.map(|(id, _)| id),
+            source_revision: parent.map(|(_, revision)| revision),
+            sources: parents,
+            kind: kind.label(),
+            uncertainty,
+            scope,
+            screen_roots: roots,
+        }))
+    }
+
     /// Select one eligible old primary source in stable ID order. The model
     /// sees only a bounded user-authored excerpt and never an assistant answer
     /// or tool-backed exchange. An explicitly selected visual root is separate.
@@ -1295,8 +1588,7 @@ fn implicit_from(
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(db_error)?;
             for parent in parents {
-                let mut branch = seen.clone();
-                if implicit_from(connection, parent, cutoff, &mut branch)? {
+                if implicit_from(connection, parent, cutoff, seen)? {
                     return Ok(true);
                 }
             }
@@ -1554,6 +1846,164 @@ mod tests {
             origin: None,
             sources,
         }
+    }
+
+    #[test]
+    fn derived_recall_is_ranked_labeled_and_respects_clear_and_source_revision() {
+        let mut engine = ContextEngine::transient().unwrap();
+        let source = engine
+            .commit_exchange("I want to visit Kyoto", "Okay", false)
+            .unwrap();
+        let task = engine
+            .insert_derived(
+                &candidate(
+                    DerivedKind::Task,
+                    Attribution::ExplicitObjective,
+                    "I want to visit Kyoto",
+                    vec![(source, 1)],
+                ),
+                None,
+            )
+            .unwrap();
+        let episode = engine
+            .insert_derived(
+                &candidate(
+                    DerivedKind::Episode,
+                    Attribution::Synthesis,
+                    "Kyoto trip was discussed",
+                    vec![(source, 1)],
+                ),
+                None,
+            )
+            .unwrap();
+        let knowledge = engine
+            .insert_derived(
+                &candidate(
+                    DerivedKind::Knowledge,
+                    Attribution::UncertainInference,
+                    "Kyoto dates are uncertain",
+                    vec![(source, 1)],
+                ),
+                None,
+            )
+            .unwrap();
+        let found = engine.derived_recall("Tell me about Kyoto", None).unwrap();
+        assert_eq!(
+            found.iter().map(|item| item.id).collect::<Vec<_>>(),
+            vec![knowledge, episode, task]
+        );
+        assert_eq!(found[0].uncertainty, "uncertain_inference");
+        assert_eq!(found[0].source_id, Some(source));
+        assert_eq!(found[0].source_revision, Some(1));
+        assert_eq!(found[0].sources, vec![(source, 1)]);
+        assert!(
+            engine
+                .derived_recall("Tell me about Lisbon", None)
+                .unwrap()
+                .is_empty()
+        );
+        engine.clear_working_context().unwrap();
+        assert!(
+            engine
+                .derived_recall("What tasks are next?", None)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            engine.derived_recall("Back to Kyoto", None).unwrap().len(),
+            3
+        );
+        engine.correct(source, 1, "I want to visit Osaka").unwrap();
+        assert!(
+            engine
+                .derived_recall("Back to Kyoto", None)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(engine.eligible_derived(task, 1, None).unwrap().is_none());
+        engine.forget(source).unwrap();
+        assert!(engine.derived_recall("Kyoto", None).unwrap().is_empty());
+    }
+
+    #[test]
+    fn screen_derived_recall_needs_current_grants_and_explicit_old_selection() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let path = dir.path().join("memory.db");
+        let mut engine = ContextEngine::open_at(&path).unwrap();
+        let root = engine
+            .insert_derived(
+                &DerivedCandidate {
+                    kind: DerivedKind::Observation,
+                    text: "Possibly a green status badge".into(),
+                    attribution: Attribution::UncertainVisual,
+                    origin: Some(origin(&engine)),
+                    sources: Vec::new(),
+                },
+                Some(&storage_lease()),
+            )
+            .unwrap();
+        let child = engine
+            .insert_derived(
+                &candidate(
+                    DerivedKind::Knowledge,
+                    Attribution::UncertainInference,
+                    "Maybe the badge is healthy",
+                    vec![(root, 1)],
+                ),
+                Some(&storage_lease()),
+            )
+            .unwrap();
+        assert!(
+            engine
+                .derived_recall("status badge", None)
+                .unwrap()
+                .is_empty()
+        );
+        drop(engine);
+        let mut reopened = ContextEngine::open_at(&path).unwrap();
+        let (capture, storage) = renewed_grants(42, "fixture.app");
+        assert!(
+            reopened
+                .derived_recall("status badge", Some((&capture, &storage)))
+                .unwrap()
+                .is_empty()
+        );
+        reopened
+            .select_prior_observation(root, 1, &capture, &storage)
+            .unwrap();
+        let found = reopened
+            .derived_recall("status badge", Some((&capture, &storage)))
+            .unwrap();
+        assert_eq!(
+            found.iter().map(|item| item.id).collect::<Vec<_>>(),
+            vec![root]
+        );
+        let child_found = reopened
+            .derived_recall("badge healthy", Some((&capture, &storage)))
+            .unwrap();
+        assert!(child_found.iter().all(|item| item.id != child));
+        assert!(
+            reopened
+                .derived_recall("What is on the screen?", Some((&capture, &storage)))
+                .unwrap()
+                .is_empty()
+        );
+        let mut revoked = storage.clone();
+        revoked.grant_id = "e".repeat(32);
+        assert!(
+            reopened
+                .derived_recall("status badge", Some((&capture, &revoked)))
+                .unwrap()
+                .is_empty()
+        );
+        reopened.forget(root).unwrap();
+        assert!(
+            reopened
+                .derived_recall("badge healthy", Some((&capture, &storage)))
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]

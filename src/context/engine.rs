@@ -121,6 +121,14 @@ pub(crate) struct RecallEvidence {
     pub(crate) tool_backed: bool,
     pub(crate) source: &'static str,
     pub(crate) source_id: Option<i64>,
+    pub(crate) source_revision: Option<i64>,
+    /// Every immediate parent and the revision selected when this item was written.
+    pub(crate) sources: Vec<(i64, i64)>,
+    pub(crate) kind: &'static str,
+    pub(crate) uncertainty: &'static str,
+    pub(crate) scope: String,
+    /// An observation anywhere in the source lineage taints an Ask snapshot.
+    pub(crate) screen_roots: Vec<i64>,
 }
 
 /// Bounded owner-inspection copy; no raw payload or hidden tool protocol.
@@ -1000,6 +1008,12 @@ fn parse_recall(
                 tool_backed: document.tool_backed,
                 source: "user_turn",
                 source_id: None,
+                source_revision: None,
+                sources: Vec::new(),
+                kind: "exchange",
+                uncertainty: "unverified",
+                scope: "normal".into(),
+                screen_roots: Vec::new(),
             })
         }
         "correction" if revision > 1 && tool_backed == 0 => {
@@ -1012,6 +1026,12 @@ fn parse_recall(
                 tool_backed: false,
                 source: "user_correction",
                 source_id: Some(correction.source_id),
+                source_revision: Some(revision - 1),
+                sources: vec![(correction.source_id, revision - 1)],
+                kind: "correction",
+                uncertainty: "user_correction",
+                scope: "normal".into(),
+                screen_roots: Vec::new(),
             })
         }
         _ => Err(invalid("Unsupported recall document")),

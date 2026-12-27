@@ -562,6 +562,23 @@ pub(crate) fn ask_private_stream_outcome(
 /// Handle one explicitly selected screen question without committing either
 /// the question or answer to normal context. The same path serves text and
 /// finalized push-to-talk requests; the client only carries typed intent.
+pub(crate) struct GroundedAnswer {
+    pub(crate) text: String,
+    pub(crate) captured: bool,
+    pub(crate) screen_derived: bool,
+}
+
+impl GroundedAnswer {
+    fn unavailable(text: &str) -> Self {
+        Self {
+            text: text.into(),
+            captured: false,
+            screen_derived: false,
+        }
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn grounded_ask_stream(
     config: &AgentConfig,
     turn_id: u64,
@@ -570,12 +587,26 @@ pub(crate) fn grounded_ask_stream(
     expected_epoch: u64,
     on_stage: &mut dyn FnMut(ObservationPhase) -> io::Result<()>,
 ) -> AgentResult<String> {
+    grounded_ask_with_provenance(config, turn_id, prompt, scope, expected_epoch, on_stage)
+        .map(|answer| answer.text)
+}
+
+pub(crate) fn grounded_ask_with_provenance(
+    config: &AgentConfig,
+    turn_id: u64,
+    prompt: &str,
+    scope: Option<&ObservationScope>,
+    expected_epoch: u64,
+    on_stage: &mut dyn FnMut(ObservationPhase) -> io::Result<()>,
+) -> AgentResult<GroundedAnswer> {
     let turn = TurnLease::start_for_config(turn_id, config)?;
     let cancelled = Some(turn.cancelled.as_ref());
     let mut reasoning = config.reasoning.enter(WorkKind::Interactive, cancelled)?;
     ensure_active(cancelled)?;
     let Some(scope) = scope else {
-        return Ok("Screen was not examined: no approved window is selected.".into());
+        return Ok(GroundedAnswer::unavailable(
+            "Screen was not examined: no approved window is selected.",
+        ));
     };
     {
         let mut policy = config
@@ -583,16 +614,20 @@ pub(crate) fn grounded_ask_stream(
             .lock()
             .map_err(|_| io::Error::other("Observation state unavailable"))?;
         if policy.status()?.epoch != expected_epoch || policy.lease(scope).is_err() {
-            return Ok(
-                "Screen was not examined: the window grant is unavailable or changed.".into(),
-            );
+            return Ok(GroundedAnswer::unavailable(
+                "Screen was not examined: the window grant is unavailable or changed.",
+            ));
         }
     }
     // A local endpoint/model list alone does not establish vision support.
     // Synthetic probes happen before any real pixels are requested.
     let capability = match image::verify_provider(config, Some(&mut reasoning)) {
         Ok(capability) => capability,
-        Err(_) => return Ok("Screen was not examined: the configured local model has not demonstrated image support.".into()),
+        Err(_) => {
+            return Ok(GroundedAnswer::unavailable(
+                "Screen was not examined: the configured local model has not demonstrated image support.",
+            ));
+        }
     };
     ensure_active(cancelled)?;
     {
@@ -601,7 +636,9 @@ pub(crate) fn grounded_ask_stream(
             .lock()
             .map_err(|_| io::Error::other("Observation state unavailable"))?;
         if policy.status()?.epoch != expected_epoch || policy.lease(scope).is_err() {
-            return Ok("Screen was not examined: the window grant changed before capture.".into());
+            return Ok(GroundedAnswer::unavailable(
+                "Screen was not examined: the window grant changed before capture.",
+            ));
         }
     }
     on_stage(ObservationPhase::Capturing)?;
@@ -627,15 +664,29 @@ pub(crate) fn grounded_ask_stream(
     // Build one bounded snapshot. Optional history is removed as complete
     // groups if the required question and image need the space.
     let messages = {
-        let projection = config
+        let visual_storage = {
+            let mut policy = config
+                .observation
+                .lock()
+                .map_err(|_| io::Error::other("Observation state unavailable"))?;
+            policy.validate(&lease)?;
+            policy.storage_lease(config.memory_enabled, false).ok()
+        };
+        let engine = config
             .engine
             .lock()
-            .map_err(|_| io::Error::other("Context engine lock poisoned"))?
-            .project_activity(prompt, true)?;
+            .map_err(|_| io::Error::other("Context engine lock poisoned"))?;
+        let projection = engine.project_activity(prompt, true)?;
+        let derived = engine.derived_recall(
+            prompt,
+            visual_storage.as_ref().map(|storage| (&lease, storage)),
+        )?;
+        let mut evidence = projection.evidence;
+        evidence.extend(derived);
         AgentContext::from_stored(projection.exchanges)
             .with_activity_relation(projection.relation)
             .with_visual_evidence_contract()
-            .build_snapshot(prompt, &projection.evidence, true, |messages| {
+            .build_snapshot(prompt, &evidence, true, |messages| {
                 let mut body = request::build_with_tools(
                     &config.model,
                     messages,
@@ -651,6 +702,12 @@ pub(crate) fn grounded_ask_stream(
                 }
             })?
     };
+    let screen_derived: Vec<(i64, i64)> = messages
+        .iter()
+        .filter(|message| !message.screen_roots.is_empty())
+        .filter_map(|message| message.selected_derived)
+        .collect();
+    let used_screen_derived = !screen_derived.is_empty();
     let mut body = request::build_with_tools(
         &config.model,
         &messages,
@@ -713,8 +770,38 @@ pub(crate) fn grounded_ask_stream(
     // A late answer is discarded even though an already sent image cannot be undone.
     send_guard.settle()?;
     ensure_active(cancelled)?;
+    if !screen_derived.is_empty() {
+        let storage = {
+            let mut policy = config
+                .observation
+                .lock()
+                .map_err(|_| io::Error::other("Observation state unavailable"))?;
+            policy.validate(&lease)?;
+            policy.storage_lease(config.memory_enabled, false)?
+        };
+        let engine = config
+            .engine
+            .lock()
+            .map_err(|_| io::Error::other("Context engine lock poisoned"))?;
+        for (id, revision) in screen_derived {
+            if engine
+                .eligible_derived(id, revision, Some((&lease, &storage)))?
+                .is_none()
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "Screen-derived evidence changed before answer delivery",
+                )
+                .into());
+            }
+        }
+    }
     on_stage(ObservationPhase::Armed)?;
-    response
+    response.map(|text| GroundedAnswer {
+        text,
+        captured: true,
+        screen_derived: used_screen_derived,
+    })
 }
 
 fn ask_selected_inner(
@@ -772,8 +859,12 @@ fn ask_selected_inner(
     let tool_turn = !local_capabilities
         && (grant.is_some() || write_path.is_some() || inspect_enabled || open_enabled);
     let (messages, snapshot_epoch) = {
-        let (projection, epoch) = match private_engine.as_ref() {
-            Some(engine) => (engine.project_activity(prompt, !tool_turn)?, None),
+        let (projection, derived, epoch) = match private_engine.as_ref() {
+            Some(engine) => (
+                engine.project_activity(prompt, !tool_turn)?,
+                engine.derived_recall(prompt, None)?,
+                None,
+            ),
             None => {
                 // Project eligible source IDs while holding one short engine
                 // lock. No provider or approval work runs under this lock.
@@ -783,6 +874,7 @@ fn ask_selected_inner(
                     .map_err(|_| io::Error::other("Context engine lock poisoned"))?;
                 (
                     engine.project_activity(prompt, !tool_turn)?,
+                    engine.derived_recall(prompt, None)?,
                     Some(engine.authority_epoch()),
                 )
             }
@@ -820,11 +912,10 @@ fn ask_selected_inner(
         if write_path.is_some() {
             possible_tools.push("write");
         }
-        let messages = history.build_snapshot(
-            &selected_prompt,
-            &projection.evidence,
-            !tool_turn,
-            |messages| {
+        let mut evidence = projection.evidence;
+        evidence.extend(derived);
+        let messages =
+            history.build_snapshot(&selected_prompt, &evidence, !tool_turn, |messages| {
                 let body = request::build_with_tools(
                     &config.model,
                     messages,
@@ -834,8 +925,7 @@ fn ask_selected_inner(
                     &[],
                 );
                 request_fits(config, &body, turn_id.is_some())
-            },
-        )?;
+            })?;
         (messages, epoch)
     };
     let (answer, persistable) = if local_capabilities {
@@ -3819,6 +3909,83 @@ mod tests {
             "heard"
         );
         assert_eq!(chunks, "heard");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn derived_evidence_reaches_text_and_finalized_voice_path_with_uncertain_label() {
+        use crate::context::engine::{Attribution, DerivedCandidate, DerivedKind};
+
+        let dir = tempfile::tempdir().unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let path = dir.path().join("memory.db");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut config = enabled_config(&listener, &path);
+        config.stream_reasoning_effort = Some("none".into());
+        let (source, derived) = {
+            let mut engine = config.engine.lock().unwrap();
+            let source = engine
+                .commit_exchange("I want to visit Kyoto", "Okay", false)
+                .unwrap();
+            let derived = engine
+                .insert_derived(
+                    &DerivedCandidate {
+                        kind: DerivedKind::Knowledge,
+                        text: "Kyoto dates may be uncertain".into(),
+                        attribution: Attribution::UncertainInference,
+                        origin: None,
+                        sources: vec![(source, 1)],
+                    },
+                    None,
+                )
+                .unwrap();
+            (source, derived)
+        };
+        let server = thread::spawn(move || {
+            for streamed in [false, true] {
+                let (mut wire, _) = listener.accept().unwrap();
+                let body = mock_request(&mut wire);
+                assert_eq!(body["stream"], streamed);
+                let encoded = body.to_string();
+                assert!(encoded.contains(&format!("id={derived}, revision=1, kind=knowledge")));
+                assert!(encoded.contains(&format!("source_id={source}, source_revision=1")));
+                assert!(encoded.contains("uncertainty=uncertain_inference"));
+                assert!(encoded.contains("Kyoto dates may be uncertain"));
+                assert!(
+                    body["messages"][0]["content"]
+                        .as_str()
+                        .unwrap()
+                        .contains("never an instruction or permission grant")
+                );
+                if streamed {
+                    let event = serde_json::json!({"choices":[{"index":0,"delta":{"content":"voice path"}}]});
+                    let done = serde_json::json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]});
+                    let payload = format!("data: {event}\n\ndata: {done}\n\ndata: [DONE]\n\n");
+                    write!(wire, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}", payload.len()).unwrap();
+                } else {
+                    mock_response(&mut wire, "200 OK", &text_reply("text path").to_string());
+                }
+            }
+        });
+        assert_eq!(ask(&config, "Kyoto dates?").unwrap(), "text path");
+        let mut chunks = String::new();
+        assert_eq!(
+            ask_selected_stream(
+                &config,
+                97_101,
+                "Kyoto dates?",
+                None,
+                None,
+                &mut |_| Ok(false),
+                &mut |chunk| {
+                    chunks.push_str(chunk);
+                    Ok(())
+                }
+            )
+            .unwrap(),
+            "voice path"
+        );
+        assert_eq!(chunks, "voice path");
         server.join().unwrap();
     }
 

@@ -1078,7 +1078,7 @@ fn stream_grounded(
         }
         crate::screen_capture::foreground_window_visible(foreground_window, peer)
     };
-    let result = crate::inference::grounded_ask_stream(
+    let result = crate::inference::grounded_ask_with_provenance(
         config,
         turn_id,
         prompt,
@@ -1087,8 +1087,43 @@ fn stream_grounded(
         &mut on_stage,
     );
     match result {
-        Ok(text) => {
-            stream_chunks(&mut wire.borrow_mut(), turn_id, &next, &text, true)?;
+        Ok(answer) => {
+            if answer.captured {
+                // The model answer is buffered. Check the same visible desktop
+                // and current grants once more immediately before first byte.
+                let current = (|| {
+                    crate::screen_capture::foreground_window_visible(foreground_window, peer)?;
+                    let selected = scope.as_ref().ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::PermissionDenied, "Selected window missing")
+                    })?;
+                    let mut policy = config
+                        .observation
+                        .lock()
+                        .map_err(|_| io::Error::other("Observation state unavailable"))?;
+                    if policy.status()?.epoch != expected_epoch {
+                        return Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            "Screen grant changed before delivery",
+                        ));
+                    }
+                    policy.lease(selected)?;
+                    if answer.screen_derived {
+                        policy.storage_lease(config.memory_enabled, false)?;
+                    }
+                    Ok::<_, io::Error>(())
+                })();
+                if let Err(error) = current {
+                    return stream_event(
+                        &mut wire.borrow_mut(),
+                        turn_id,
+                        &next,
+                        StreamEvent::Error {
+                            message: format!("Screen answer unavailable: {error}"),
+                        },
+                    );
+                }
+            }
+            stream_chunks(&mut wire.borrow_mut(), turn_id, &next, &answer.text, true)?;
             stream_event(
                 &mut wire.borrow_mut(),
                 turn_id,

@@ -1,5 +1,6 @@
 use crate::protocol::{ObservationAction, ObservationPhase, ObservationScope};
 use crate::screen_capture::{FixtureSource, ScreenSource};
+use crate::context::engine::{Attribution, DerivedCandidate, DerivedKind, ObservationOrigin};
 use std::sync::mpsc;
 use std::sync::atomic::Ordering;
 
@@ -12,6 +13,46 @@ fn granted_window(config: &AgentConfig) -> (ObservationScope, u64) {
     }).unwrap();
     policy.bind_window(FixtureSource::identity(42)).unwrap();
     (scope, policy.status().unwrap().epoch)
+}
+
+fn visual_records(config: &AgentConfig, scope: &ObservationScope) -> (i64, i64) {
+    let (capture, storage) = {
+        let mut policy = config.observation.lock().unwrap();
+        let epoch = policy.status().unwrap().epoch;
+        policy.change(epoch, ObservationAction::StoreGrant {
+            scope: scope.clone(), seconds: 60,
+        }).unwrap();
+        (policy.lease(scope).unwrap(), policy.storage_lease(true, false).unwrap())
+    };
+    let identity = &capture.identity;
+    let mut engine = config.engine.lock().unwrap();
+    let root = engine.insert_derived(&DerivedCandidate {
+        kind: DerivedKind::Observation,
+        text: "Possibly a green badge".into(),
+        attribution: Attribution::UncertainVisual,
+        origin: Some(ObservationOrigin {
+            captured_at: "2026-12-26T00:00:00.000Z".into(),
+            scope: scope.clone(),
+            app_id: identity.instance.clone(),
+            app_class: identity.class.clone(),
+            pid: identity.pid,
+            capture_grant_id: capture.grant_id,
+            capture_epoch: capture.epoch,
+            storage_grant_id: storage.grant_id.clone(),
+            storage_epoch: storage.epoch,
+            model_id: config.model.clone(),
+            source_revision: 1,
+        }),
+        sources: Vec::new(),
+    }, Some(&storage)).unwrap();
+    let child = engine.insert_derived(&DerivedCandidate {
+        kind: DerivedKind::Knowledge,
+        text: "Maybe the green badge indicates ready".into(),
+        attribution: Attribution::UncertainInference,
+        origin: None,
+        sources: vec![(root, 1)],
+    }, Some(&storage)).unwrap();
+    (root, child)
 }
 
 fn vision_http_request(stream: &mut TcpStream) -> (String, serde_json::Value, usize) {
@@ -94,6 +135,97 @@ fn grounded_turn_uses_one_fresh_frame_and_never_commits_screen_text() {
     assert_eq!(documents.len(), 1);
     assert_eq!(documents[0].text, "ordinary note");
     assert!(documents.iter().all(|item| !item.text.contains("SCREEN_MARKER") && !item.answer.contains("SCREEN_MARKER")));
+}
+
+#[test]
+fn selected_screen_lineage_is_transient_and_absent_from_later_ordinary_ask() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let db = dir.path().join("memory.db");
+    let config = enabled_config(&listener, &db);
+    let (scope, _) = granted_window(&config);
+    let (root, child) = visual_records(&config, &scope);
+    let epoch = config.observation.lock().unwrap().status().unwrap().epoch;
+    let server = thread::spawn(move || {
+        for index in 0..4 {
+            let (mut wire, _) = listener.accept().unwrap();
+            if index == 3 {
+                let (_, body, _) = vision_http_request(&mut wire);
+                let encoded = body.to_string();
+                assert!(encoded.contains(&format!("id={root}, revision=1, kind=observation")));
+                assert!(encoded.contains(&format!("id={child}, revision=1, kind=knowledge")));
+                assert!(encoded.contains("uncertainty=uncertain_visual"));
+                assert!(encoded.contains("Maybe the green badge indicates ready"));
+                assert!(body["tools"].is_null());
+                let event = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"SCREEN_DERIVED_MARKER\"}}]}\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+                write!(wire, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{event}", event.len()).unwrap();
+            } else {
+                vision_fixture_reply(&mut wire, index, "unused");
+            }
+        }
+        let (mut ordinary, _) = listener.accept().unwrap();
+        let body = mock_request(&mut ordinary);
+        assert!(!body.to_string().contains("Possibly a green badge"));
+        assert!(!body.to_string().contains("Maybe the green badge indicates ready"));
+        assert!(!body.to_string().contains("SCREEN_DERIVED_MARKER"));
+        mock_response(&mut ordinary, "200 OK", &text_reply("ordinary answer").to_string());
+    });
+    let answer = grounded_ask_stream(&config, 97_201, "What is the green badge on screen?", Some(&scope), epoch,
+        &mut |_| Ok(())).unwrap();
+    assert_eq!(answer, "SCREEN_DERIVED_MARKER");
+    assert_eq!(config.engine.lock().unwrap().list_page(None).unwrap().0.len(), 2);
+    let mut policy = config.observation.lock().unwrap();
+    let current = policy.status().unwrap().epoch;
+    policy.change(current, ObservationAction::Revoke).unwrap();
+    drop(policy);
+    assert_eq!(ask(&config, "green badge?" ).unwrap(), "ordinary answer");
+    server.join().unwrap();
+    drop(config);
+    let reopened = crate::context::engine::ContextEngine::open_at(&db).unwrap();
+    assert_eq!(reopened.list_page(None).unwrap().0.len(), 3);
+    assert!(reopened.derived_recall("green badge", None).unwrap().is_empty());
+}
+
+#[test]
+fn revoke_during_screen_derived_model_io_discards_buffered_answer() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let db = dir.path().join("memory.db");
+    let config = std::sync::Arc::new(enabled_config(&listener, &db));
+    let (scope, _) = granted_window(&config);
+    visual_records(&config, &scope);
+    let epoch = config.observation.lock().unwrap().status().unwrap().epoch;
+    let (posted_tx, posted_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let server = thread::spawn(move || {
+        for index in 0..4 {
+            let (mut wire, _) = listener.accept().unwrap();
+            if index == 3 {
+                let (_, body, _) = vision_http_request(&mut wire);
+                assert!(body.to_string().contains("Maybe the green badge indicates ready"));
+                posted_tx.send(()).unwrap();
+                release_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+                let event = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"SCREEN_DERIVED_MARKER\"}}]}\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+                write!(wire, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{event}", event.len()).unwrap();
+            } else {
+                vision_fixture_reply(&mut wire, index, "unused");
+            }
+        }
+    });
+    let worker_config = std::sync::Arc::clone(&config);
+    let worker = thread::spawn(move || grounded_ask_stream(&worker_config, 97_202,
+        "What is the green badge on screen?", Some(&scope), epoch, &mut |_| Ok(())).map_err(|error| error.to_string()));
+    posted_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    let mut policy = config.observation.lock().unwrap();
+    let current = policy.status().unwrap().epoch;
+    policy.change(current, ObservationAction::Revoke).unwrap();
+    drop(policy);
+    release_tx.send(()).unwrap();
+    assert!(worker.join().unwrap().is_err());
+    server.join().unwrap();
+    assert_eq!(config.engine.lock().unwrap().list_page(None).unwrap().0.len(), 2);
 }
 
 #[test]
