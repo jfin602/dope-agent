@@ -1,0 +1,9 @@
+# Saved-memory default and Settings placement — 2026-12-27
+
+Status: **source-qualified only; owner installation unchanged**. The owner reported that the running window did not make the memory setting discoverable and requested an on-by-default toggle. This change starts from `8f5c680` in the isolated `codex/mvp5-stack5-run` worktree. The dirty, conflicted owner checkout was not edited.
+
+The installed `0.1.0-f74c893b8efb` executable contains the `Save completed exchanges` label, but its Settings section places Memory below the Local model fields. The current source moves Memory to the top of Settings. For new profiles, the daemon parser, Settings draft, Slint initial property, installer-created config and example config now agree on enabled saved exchanges. An existing explicit `DOPE_MEMORY_ENABLED=false` remains off across upgrades, so this source change does not silently alter the owner's current choice. Screen capture and interpretation storage still require separate grants and remain off.
+
+Verification: `make verify` passed `cargo fmt --all`, all-target check, strict Clippy and **285 tests passed, 5 ignored**. A final all-target check passed after the Settings section was moved. `git diff --check` passed. These are source checks; no installed window, service, owner config/database, microphone, screen capture or model request was changed by this task.
+
+Installed activation is held. The running executable uses the legacy v1 database, while current MVP 5 source rejects v1. The prior isolated memory-enabled live run completed one Ask, then automatic maintenance timed out and left the reasoning lane in `settling`; see [live receipt](stack-05-live-2026-12-27.md). The newer source should not replace the running installation with memory enabled until that recovery boundary is fixed and an isolated end-to-end run passes.

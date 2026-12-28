@@ -51,7 +51,7 @@ impl AgentConfig {
         let mut max_tokens = 8192;
         let mut output_tokens = 512;
         let mut headroom_tokens = 512;
-        let mut memory_enabled = false;
+        let mut memory_enabled = true;
         let mut voice = VoiceSettings::default();
 
         for (index, line) in contents.lines().enumerate() {
@@ -272,7 +272,7 @@ impl SettingsDraft {
                 context_tokens: value("DOPE_CONTEXT_TOKENS", "8192"),
                 output_tokens: value("DOPE_OUTPUT_TOKENS", "512"),
                 headroom_tokens: value("DOPE_HEADROOM_TOKENS", "512"),
-                memory_enabled: value("DOPE_MEMORY_ENABLED", "false") == "true",
+                memory_enabled: value("DOPE_MEMORY_ENABLED", "true") == "true",
                 voice_enabled: value("DOPE_VOICE_ENABLED", "false") == "true",
                 speech_source: match (
                     value("DOPE_STT_PROVIDER", "voice-lab").as_str(),
@@ -571,12 +571,12 @@ mod tests {
     }
 
     #[test]
-    fn memory_requires_explicit_true_setting() {
+    fn memory_defaults_on_and_accepts_explicit_opt_out() {
         let dir = tempfile::tempdir().unwrap();
         let mut paths = AgentPaths::new().unwrap();
         paths.config = dir.path().join("config.env");
         paths.memory = dir.path().join("memory.db");
-        assert!(!AgentConfig::load(&paths).unwrap().memory_enabled);
+        assert!(AgentConfig::load(&paths).unwrap().memory_enabled);
         for (value, expected) in [("false", false), ("true", true)] {
             fs::write(&paths.config, format!("DOPE_MEMORY_ENABLED={value}\n")).unwrap();
             let config = AgentConfig::load(&paths).unwrap();
@@ -783,7 +783,9 @@ mod tests {
 
     #[test]
     fn disabled_startup_uses_memory_only_and_legacy_file_is_rejected() {
-        let (_dir, paths) = isolated_paths();
+        let (_dir, mut paths) = isolated_paths();
+        paths.config = paths.root.parent().unwrap().join("disabled.env");
+        fs::write(&paths.config, "DOPE_MEMORY_ENABLED=false\n").unwrap();
         let mut disabled = AgentConfig::load(&paths).unwrap();
         disabled.start_memory(&paths).unwrap();
         assert!(!paths.root.exists());

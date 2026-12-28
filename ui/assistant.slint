@@ -109,7 +109,7 @@ export component AssistantWindow inherits Window {
     in-out property <string> settings-context-tokens: "";
     in-out property <string> settings-output-tokens: "";
     in-out property <string> settings-headroom-tokens: "";
-    in-out property <bool> settings-memory-enabled: false;
+    in-out property <bool> settings-memory-enabled: true;
     in-out property <bool> settings-voice-enabled: false;
     in-out property <string> settings-speech-source: "Bundled Balanced";
     in-out property <string> settings-speech-status: "";
@@ -848,6 +848,8 @@ export component AssistantWindow inherits Window {
             VerticalLayout {
                 width: parent.width - 8px;
                 spacing: 6px;
+                Text { text: "Memory"; color: #efefec; font-size: 13px; font-weight: 600; height: 22px; }
+                CheckBox { text: "Save completed exchanges"; checked <=> root.settings-memory-enabled; }
                 Text { text: "Desktop"; color: #efefec; font-size: 13px; font-weight: 600; height: 22px; }
                 Button {
                     text: root.sticky ? "All workspaces: on" : "All workspaces: off";
@@ -887,8 +889,6 @@ export component AssistantWindow inherits Window {
                 SettingsTextField { label: "Output tokens"; value <=> root.settings-output-tokens; }
                 SettingsTextField { label: "Headroom tokens"; value <=> root.settings-headroom-tokens; }
 
-                Text { text: "Memory"; color: #efefec; font-size: 13px; font-weight: 600; height: 22px; }
-                CheckBox { text: "Save completed exchanges"; checked <=> root.settings-memory-enabled; }
                 Text { text: "Screen observation"; color: #f2f4f8; font-size: 13px; font-weight: 600; height: 22px; }
                 Text { text: root.observation-status; color: #c7d0df; font-size: 11px; height: 145px; wrap: word-wrap; }
                 Text { text: "Select one X11 window ID. Display scope is unsupported. Capture is unavailable until the native adapter is added."; color: #929eaf; font-size: 11px; height: 42px; wrap: word-wrap; }

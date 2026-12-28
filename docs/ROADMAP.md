@@ -87,7 +87,7 @@ The source-built daemon saved two synthetic complete exchanges in an isolated ho
 
 ## Locked local filesystem decision
 
-Use one persistent per-user home at `~/.config/dope-agent/` for `config.env`, opt-in general `memory.db`, optional `logs/`, and planned physical project-brain DBs under `projects/<stable-id>/memory.db` created only by explicit project registration. The IPC socket and lock stay under `$XDG_RUNTIME_DIR`. This is independent of the current working directory. `AgentPaths` and `config.env` reading are implemented; the database/application directory is created only on memory opt-in, and the log directory is not created. See [CONFIG.md](CONFIG.md) and [MEMORY.md](MEMORY.md).
+Use one persistent per-user home at `~/.config/dope-agent/` for `config.env`, default-on private `memory.db`, and optional `logs/`. The IPC socket and lock stay under `$XDG_RUNTIME_DIR`. This is independent of the current working directory. `AgentPaths` and `config.env` reading are implemented; the database/application directory is created when saving is enabled, including the new-profile default, and the log directory is not created. See [CONFIG.md](CONFIG.md) and [MEMORY.md](MEMORY.md).
 
 ## Development and evidence
 

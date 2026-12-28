@@ -22,7 +22,7 @@ The user explicitly authorized Codex to complete MVP 2 implementation. The code 
 
 The owner selected [bundled Balanced voice](tasks/mvp4/bundled-balanced-voice.md) as an additional MVP 4 distribution follow-up. This documentation decision does not implement a lesson, accept P7, or advance the learner checkpoint. Keep release packaging, daemon-owned speech lifecycle, settings migration and installed clean-profile qualification as separate future exercises or separately authorized maintenance tasks.
 
-**Historical MVP 3.1 completed under direct authorization:** the former `src/memory.rs` and `if persistable && config.memory_enabled` code implemented v1 storage. Those source anchors were retired by MVP 5 Stack 1; its original receipt remains evidence for that revision. Current anchors: [`src/context/engine.rs`](../src/context/engine.rs) (Ctrl+F `pub(crate) fn commit_exchange`) and [`src/inference/mod.rs`](../src/inference/mod.rs) (Ctrl+F `if persistable`). The default remains disabled; no Stack 1 tests use the real agent home.
+**Historical MVP 3.1 completed under direct authorization:** the former `src/memory.rs` and `if persistable && config.memory_enabled` code implemented v1 storage. Those source anchors were retired by MVP 5 Stack 1; its original receipt remains evidence for that revision. Current anchors: [`src/context/engine.rs`](../src/context/engine.rs) (Ctrl+F `pub(crate) fn commit_exchange`) and [`src/inference/mod.rs`](../src/inference/mod.rs) (Ctrl+F `if persistable`). The owner later requested default-on saved memory for new profiles; no Stack 1 tests used the real agent home.
 
 ## Lesson format
 
@@ -30,7 +30,7 @@ Every lesson has one practical feature, exact files, a Rust concept, one bounded
 
 ## Locked filesystem decision (teach incrementally)
 
-The persistent agent home is `~/.config/dope-agent/`, with a readable `config.env`, opt-in `memory.db`, and reserved `logs/` in **one directory**. `AgentPaths` and config parsing exist in `src/config.rs`; the SQLite store is opened at startup only when explicitly enabled. The Unix socket remains in `$XDG_RUNTIME_DIR`. See [CONFIG.md](CONFIG.md).
+The persistent agent home is `~/.config/dope-agent/`, with a readable `config.env`, default-on private `memory.db`, and reserved `logs/` in **one directory**. `AgentPaths` and config parsing exist in `src/config.rs`; the SQLite disk store is opened at startup unless `DOPE_MEMORY_ENABLED=false` is explicitly set. The Unix socket remains in `$XDG_RUNTIME_DIR`. See [CONFIG.md](CONFIG.md).
 
 ## Feature-first MVP lessons
 
