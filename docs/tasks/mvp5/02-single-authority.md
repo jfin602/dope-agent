@@ -6,7 +6,7 @@ Read [root AGENTS.md](../../../AGENTS.md), [context contract](../../CONTEXT.md),
 
 ## Scope
 
-Encapsulate storage in one ContextEngine, using persistent memory.db only with opt-in and identical schema on :memory: otherwise. Replace independent mutable AgentContext history and dual writes after parity tests; retain stateless prompt assembly and context budget. Preserve typed/streamed Ask, cancellation, tool rules, list/delete and restart behavior. Isolate private turn state from normal context; no persistent hydrate when disabled.
+Encapsulate storage in one reusable ContextEngine **implementation**, using the general persistent memory.db only with general opt-in and an identical schema on :memory: otherwise. Its constructor must also support independent, privately authorized project-brain DB instances in future, without a second engine implementation, shared conversation state or cross-file retrieval. See [PROJECTS.md](../../PROJECTS.md). Replace independent mutable AgentContext history and dual writes after parity tests; ensure future context instances can be partitioned by immutable brain ID so General and projects cannot share recent history; retain stateless prompt assembly and context budget. Preserve typed/streamed Ask, cancellation, tool rules, list/delete and restart behavior. Isolate private turn state from normal context; no persistent hydrate when disabled.
 
 ## Acceptance
 
