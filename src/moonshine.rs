@@ -449,8 +449,14 @@ mod tests {
         let fixture = fs::read(root.join("two_cities_16k.wav")).unwrap();
         let (_, _, _, _, fixture_bytes) = validate_wav(&fixture, MAX_WAV_BYTES).unwrap();
         let pcm = pcm_data(&fixture, fixture_bytes).unwrap();
-        let capture = crate::voice_capture::Capture::start(&source).unwrap();
-        std::thread::sleep(Duration::from_millis(400));
+        let (ready, events) = std::sync::mpsc::channel();
+        let capture = crate::voice_capture::Capture::start(&source, &sink, move |event| {
+            if matches!(event, crate::voice_capture::CaptureEvent::Ready) {
+                let _ = ready.send(());
+            }
+        })
+        .unwrap();
+        events.recv_timeout(Duration::from_secs(5)).unwrap();
         let mut playback = Command::new("/usr/bin/pacat")
             .args([
                 "--playback",

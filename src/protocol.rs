@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 pub enum Request {
     Ping,
     Uptime,
+    Models,
     Ask {
         prompt: String,
     },
@@ -16,12 +17,20 @@ pub enum Request {
         prompt: String,
         read_path: Option<String>,
         write_path: Option<String>,
+        #[serde(default)]
+        model: Option<String>,
+        #[serde(default)]
+        image_path: Option<String>,
     },
     AskStream {
         turn_id: u64,
         prompt: String,
         read_path: Option<String>,
         write_path: Option<String>,
+        #[serde(default)]
+        model: Option<String>,
+        #[serde(default)]
+        image_path: Option<String>,
     },
     CancelTurn {
         turn_id: u64,
@@ -64,6 +73,10 @@ pub struct MemoryEntry {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Response {
     Pong,
+    Models {
+        configured: String,
+        available: Vec<String>,
+    },
     Uptime {
         seconds: u64,
         formatted: String,
@@ -195,6 +208,7 @@ mod tests {
         for request in [
             Request::Ping,
             Request::Uptime,
+            Request::Models,
             Request::Ask {
                 prompt: "Hello".into(),
             },
@@ -206,12 +220,16 @@ mod tests {
                 prompt: "Summarize and save".into(),
                 read_path: Some("/tmp/source.txt".into()),
                 write_path: Some("/tmp/summary.md".into()),
+                model: Some("test-model".into()),
+                image_path: None,
             },
             Request::AskStream {
                 turn_id: 9,
                 prompt: "Say hello".into(),
                 read_path: None,
                 write_path: None,
+                model: None,
+                image_path: None,
             },
             Request::CancelTurn { turn_id: 9 },
             Request::TurnStatus { turn_id: 9 },

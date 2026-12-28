@@ -9,8 +9,8 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Duration;
 
-// The activation command sent by subsequent desktop invocations.
-const TOGGLE: &[u8; 7] = b"toggle\n";
+// Subsequent desktop invocations may show/focus the window, but never dismiss it.
+const SHOW: &[u8; 5] = b"show\n";
 
 pub(super) enum Startup {
     FirstInstance(ActivationGuard),
@@ -56,12 +56,11 @@ fn socket_path() -> io::Result<PathBuf> {
     Ok(PathBuf::from(runtime).join("dope-agent-desktop.sock"))
 }
 
-// Send a toggle request to an already-running desktop process.
-fn send_toggle(path: &Path) -> io::Result<()> {
+fn send_show(path: &Path) -> io::Result<()> {
     let mut stream = UnixStream::connect(path)?;
 
     stream.set_write_timeout(Some(Duration::from_secs(1)))?;
-    stream.write_all(TOGGLE)
+    stream.write_all(SHOW)
 }
 
 pub(super) fn start(window: slint::Weak<super::AssistantWindow>) -> io::Result<Startup> {
@@ -87,7 +86,7 @@ pub(super) fn start(window: slint::Weak<super::AssistantWindow>) -> io::Result<S
             // Another desktop process owns the lock.
             // It might still be initializing its socket.
             for attempt in 0..20 {
-                match send_toggle(&path) {
+                match send_show(&path) {
                     Ok(()) => return Ok(Startup::AlreadyRunning),
 
                     Err(error)
@@ -104,7 +103,7 @@ pub(super) fn start(window: slint::Weak<super::AssistantWindow>) -> io::Result<S
                 }
             }
 
-            unreachable!("Toggle retry loop always returns");
+            unreachable!("Activation retry loop always returns");
         }
 
         Err(error) => return Err(error),
@@ -115,7 +114,7 @@ pub(super) fn start(window: slint::Weak<super::AssistantWindow>) -> io::Result<S
         Ok(metadata) if metadata.file_type().is_socket() => {
             // Also accommodate an older running desktop
             // that does not use our lockfile.
-            match send_toggle(&path) {
+            match send_show(&path) {
                 Ok(()) => return Ok(Startup::AlreadyRunning),
 
                 Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => {
@@ -164,60 +163,51 @@ pub(super) fn start(window: slint::Weak<super::AssistantWindow>) -> io::Result<S
                 Ok(mut stream) => {
                     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
 
-                    let mut command = [0_u8; 7];
+                    let mut command = [0_u8; 5];
 
                     match stream.read_exact(&mut command) {
-                        Ok(()) if &command == TOGGLE => {
+                        Ok(()) if &command == SHOW => {
                             if let Err(error) = window.upgrade_in_event_loop(|ui| {
-                                let result = if ui.window().is_visible() {
-                                    if !matches!(ui.get_voice_state().as_str(), "idle" | "error") {
-                                        ui.invoke_voice_cancel();
-                                    }
-                                    ui.window().hide()
-                                } else {
-                                    let shown = ui.window().show();
-                                    if shown.is_ok() {
-                                        ui.invoke_focus_input();
-                                        slint::Timer::single_shot(
-                                            Duration::from_millis(100),
-                                            move || {
-                                                if let Ok(window_id) =
-                                                    super::x11_sticky::window_id(ui.window())
-                                                    && let Err(error) =
-                                                        super::x11_sticky::activate(window_id)
-                                                {
-                                                    eprintln!(
-                                                        "Could not focus desktop window: {error}"
-                                                    );
-                                                }
-                                                if ui.get_pinned() {
-                                                    ui.set_pinned(false);
-                                                    let restore_pin = ui.as_weak();
-                                                    slint::Timer::single_shot(
-                                                        Duration::from_millis(50),
-                                                        move || {
-                                                            if let Some(ui) = restore_pin.upgrade()
-                                                            {
-                                                                ui.set_pinned(true);
-                                                            }
-                                                        },
-                                                    );
-                                                }
-                                                if ui.get_sticky() {
-                                                    ui.set_sticky(false);
-                                                    ui.invoke_toggle_sticky();
-                                                }
-                                            },
-                                        );
-                                    }
-                                    shown
-                                };
+                                let shown = ui.window().show();
+                                if shown.is_ok() {
+                                    ui.invoke_focus_input();
+                                    slint::Timer::single_shot(
+                                        Duration::from_millis(100),
+                                        move || {
+                                            if let Ok(window_id) =
+                                                super::x11_sticky::window_id(ui.window())
+                                                && let Err(error) =
+                                                    super::x11_sticky::activate(window_id)
+                                            {
+                                                eprintln!(
+                                                    "Could not focus desktop window: {error}"
+                                                );
+                                            }
+                                            if ui.get_pinned() {
+                                                ui.set_pinned(false);
+                                                let restore_pin = ui.as_weak();
+                                                slint::Timer::single_shot(
+                                                    Duration::from_millis(50),
+                                                    move || {
+                                                        if let Some(ui) = restore_pin.upgrade() {
+                                                            ui.set_pinned(true);
+                                                        }
+                                                    },
+                                                );
+                                            }
+                                            if ui.get_sticky() {
+                                                ui.set_sticky(false);
+                                                ui.invoke_toggle_sticky();
+                                            }
+                                        },
+                                    );
+                                }
 
-                                if let Err(error) = result {
-                                    eprintln!("Failed to toggle desktop: {error}");
+                                if let Err(error) = shown {
+                                    eprintln!("Failed to show desktop: {error}");
                                 }
                             }) {
-                                eprintln!("Could not schedule desktop toggle: {error}");
+                                eprintln!("Could not schedule desktop activation: {error}");
                             }
                         }
 

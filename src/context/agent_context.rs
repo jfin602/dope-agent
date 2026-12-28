@@ -5,6 +5,7 @@ use crate::memory::StoredExchange;
 use std::io;
 
 const SYSTEM_PROMPT: &str = "You are Dope Agent, a helpful Linux AI assistant. Use tool results as evidence: ok=true means the operation completed; ok=false means it did not. Report failures honestly. For file requests, call the read tool and use its returned text.";
+const VOICE_INSTRUCTION: &str = "For spoken answers, answer directly in one or two short sentences, usually under 60 words. Use plain language without markdown, lists, preambles, or repetition. Include any essential uncertainty, safety condition, or verified tool outcome; never claim an action succeeded without evidence.";
 const MAX_RECENT_EXCHANGES: usize = 5;
 
 #[derive(Clone, Serialize)]
@@ -47,7 +48,7 @@ impl AgentContext {
         prompt: &str,
         budget: &ContextBudget,
     ) -> io::Result<Vec<ChatMessage>> {
-        self.build_prompt_inner(prompt, budget, true)
+        self.build_prompt_inner(prompt, budget, true, SYSTEM_PROMPT)
     }
 
     pub(crate) fn build_tool_prompt(
@@ -55,7 +56,17 @@ impl AgentContext {
         prompt: &str,
         budget: &ContextBudget,
     ) -> io::Result<Vec<ChatMessage>> {
-        self.build_prompt_inner(prompt, budget, false)
+        self.build_prompt_inner(prompt, budget, false, SYSTEM_PROMPT)
+    }
+
+    pub(crate) fn build_voice_prompt(
+        &self,
+        prompt: &str,
+        budget: &ContextBudget,
+        include_tool_exchanges: bool,
+    ) -> io::Result<Vec<ChatMessage>> {
+        let system_prompt = format!("{SYSTEM_PROMPT} {VOICE_INSTRUCTION}");
+        self.build_prompt_inner(prompt, budget, include_tool_exchanges, &system_prompt)
     }
 
     fn build_prompt_inner(
@@ -63,6 +74,7 @@ impl AgentContext {
         prompt: &str,
         budget: &ContextBudget,
         include_tool_exchanges: bool,
+        system_prompt: &str,
     ) -> io::Result<Vec<ChatMessage>> {
         // Calculate available input capacity
         let available = budget
@@ -70,7 +82,7 @@ impl AgentContext {
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
 
         // Calculate the required system message cost
-        let system_tokens = ContextBudget::estimate_message_tokens("system", SYSTEM_PROMPT);
+        let system_tokens = ContextBudget::estimate_message_tokens("system", system_prompt);
         // Calculate the latest user message cost
         let user_tokens = ContextBudget::estimate_message_tokens("user", prompt);
         // Combine required token estimates
@@ -118,7 +130,10 @@ impl AgentContext {
         }
         selected.reverse();
 
-        let mut messages = vec![self.messages[0].clone()];
+        let mut messages = vec![ChatMessage {
+            role: "system".into(),
+            content: system_prompt.into(),
+        }];
         for exchange in selected {
             messages.extend_from_slice(exchange);
         }
@@ -192,6 +207,17 @@ mod tests {
         assert_eq!(messages[1].content, "hello");
         // actual messages remains 1
         assert_eq!(cv.messages.len(), 1);
+    }
+
+    #[test]
+    fn voice_instruction_is_request_scoped() {
+        let context = AgentContext::new();
+        let budget = ContextBudget::new(8192, 512, 512);
+        let voice = context.build_voice_prompt("hello", &budget, true).unwrap();
+        let text = context.build_prompt("hello", &budget).unwrap();
+        assert!(voice[0].content.contains("one or two short sentences"));
+        assert_eq!(text[0].content, SYSTEM_PROMPT);
+        assert_eq!(context.messages[0].content, SYSTEM_PROMPT);
     }
 
     #[test]

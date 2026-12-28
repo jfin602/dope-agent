@@ -3,12 +3,17 @@ use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
+use std::time::{Duration, Instant};
 
 pub(super) const TEXT: &str = "Got it. I'm working on that.";
+const DELAY: Duration = Duration::from_secs(2);
 
 // A cue owns a separate speech ID: cancelling it must not cancel answer synthesis.
 pub(super) struct Acknowledgement {
     id: u64,
+    deadline: Instant,
+    announced: AtomicBool,
+    spoken: AtomicBool,
     stopped: Arc<AtomicBool>,
 }
 
@@ -16,8 +21,24 @@ impl Acknowledgement {
     pub(super) fn new(id: u64) -> Self {
         Self {
             id,
+            deadline: Instant::now() + DELAY,
+            announced: AtomicBool::new(false),
+            spoken: AtomicBool::new(false),
             stopped: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    pub(super) fn remaining(&self) -> Duration {
+        // Slint's timer clock truncates to milliseconds; never fire before our deadline.
+        let remaining = self.deadline.saturating_duration_since(Instant::now());
+        Duration::from_millis(remaining.as_millis() as u64 + 2)
+    }
+
+    pub(super) fn announce(&self, now: Instant) -> bool {
+        now >= self.deadline
+            && !self.stopped.load(Ordering::Acquire)
+            && !self.announced.swap(true, Ordering::AcqRel)
+            && !self.stopped.load(Ordering::Acquire)
     }
 
     pub(super) fn stop(&self) {
@@ -36,12 +57,11 @@ impl Acknowledgement {
         }
     }
 
-    pub(super) fn speak(&self, output: &str) {
-        // Cue failure never poisons the answer queue or delays publishing the final text.
-        let _ = self.speak_with(
+    pub(super) fn speak(&self, output: &str) -> io::Result<()> {
+        self.speak_with(
             |id, text| crate::speech_ipc::synthesize(id, 1, text),
             |wav, stopped| crate::voice_playback::play(wav, output, stopped),
-        );
+        )
     }
 
     fn speak_with(
@@ -49,6 +69,12 @@ impl Acknowledgement {
         synthesize: impl FnOnce(u64, &str) -> io::Result<Vec<u8>>,
         play: impl FnOnce(&[u8], Arc<AtomicBool>) -> io::Result<()>,
     ) -> io::Result<()> {
+        if !self.announced.load(Ordering::Acquire)
+            || self.stopped.load(Ordering::Acquire)
+            || self.spoken.swap(true, Ordering::AcqRel)
+        {
+            return Ok(());
+        }
         if self.stopped.load(Ordering::Acquire) {
             return Ok(());
         }
@@ -65,6 +91,71 @@ mod tests {
     use super::*;
     use std::sync::mpsc;
 
+    fn due(id: u64) -> Acknowledgement {
+        let ack = Acknowledgement::new(id);
+        assert!(ack.announce(ack.deadline));
+        ack
+    }
+
+    #[test]
+    fn delayed_ack_fast_answer_and_invalidation_at_deadline_are_silent() {
+        for reason in [
+            "final", "phrase", "approval", "failure", "cancel", "hide", "replace", "shutdown",
+        ] {
+            let ack = Acknowledgement::new(1);
+            assert!(!ack.announce(ack.deadline - Duration::from_nanos(1)));
+            ack.speak_with(
+                |_, _| panic!("Early synthesis: {reason}"),
+                |_, _| panic!("Early playback"),
+            )
+            .unwrap();
+            ack.stop_with(|id| assert_eq!(id, 1));
+            assert!(!ack.announce(ack.deadline));
+            assert!(!ack.announce(ack.deadline + DELAY));
+            ack.speak_with(
+                |_, _| panic!("Invalidated synthesis: {reason}"),
+                |_, _| panic!("Invalidated playback"),
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn delayed_ack_slow_answer_announces_and_speaks_exactly_once() {
+        use std::cell::Cell;
+        let ack = Acknowledgement::new(2);
+        assert!(ack.announce(ack.deadline));
+        assert!(!ack.announce(ack.deadline));
+        let syntheses = Cell::new(0);
+        let playbacks = Cell::new(0);
+        for _ in 0..2 {
+            ack.speak_with(
+                |_, text| {
+                    assert_eq!(text, TEXT);
+                    syntheses.set(syntheses.get() + 1);
+                    Ok(vec![1])
+                },
+                |_, _| {
+                    playbacks.set(playbacks.get() + 1);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        }
+        assert_eq!((syntheses.get(), playbacks.get()), (1, 1));
+    }
+
+    #[test]
+    fn delayed_ack_answer_wins_over_an_already_queued_cue() {
+        let ack = due(3);
+        ack.stop_with(|id| assert_eq!(id, 3));
+        ack.speak_with(
+            |_, _| panic!("Queued cue cannot precede ready answer"),
+            |_, _| panic!("Late playback"),
+        )
+        .unwrap();
+    }
+
     #[test]
     fn f2_quick_completion_and_late_synthesis_never_play_the_cue() {
         let ack = Acknowledgement::new(10);
@@ -74,7 +165,7 @@ mod tests {
             |_, _| panic!("Stale cue"),
         )
         .unwrap();
-        let ack = Acknowledgement::new(12);
+        let ack = due(12);
         ack.speak_with(
             |id, text| {
                 assert_eq!(id, 12);
@@ -89,7 +180,7 @@ mod tests {
 
     #[test]
     fn f2_synthesis_failure_is_separate_from_the_answer() {
-        let ack = Acknowledgement::new(20);
+        let ack = due(20);
         assert!(
             ack.speak_with(
                 |_, _| Err(io::Error::other("TTS unavailable")),
@@ -97,7 +188,7 @@ mod tests {
             )
             .is_err()
         );
-        let next = Acknowledgement::new(22);
+        let next = due(22);
         next.speak_with(
             |_, _| Ok(vec![1]),
             |_, stopped| {
@@ -110,7 +201,7 @@ mod tests {
 
     #[test]
     fn f2_model_completion_does_not_wait_for_cue_and_stop_is_exact() {
-        let ack = Arc::new(Acknowledgement::new(30));
+        let ack = Arc::new(due(30));
         let worker_ack = ack.clone();
         let (started, observed) = mpsc::channel();
         let (finish, wait) = mpsc::channel();
@@ -138,7 +229,7 @@ mod tests {
 
     #[test]
     fn f2_stop_during_playback_reaches_the_owned_token() {
-        let ack = Acknowledgement::new(40);
+        let ack = due(40);
         ack.speak_with(
             |_, _| Ok(vec![1]),
             |_, stopped| {

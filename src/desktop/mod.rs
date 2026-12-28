@@ -1,6 +1,9 @@
 use slint::{ComponentHandle, ModelRc, VecModel};
 use std::cell::RefCell;
+use std::fs::File;
 use std::io;
+use std::io::Read;
+use std::path::Path;
 use std::rc::Rc;
 use std::sync::{
     Arc, Mutex,
@@ -9,7 +12,7 @@ use std::sync::{
 };
 
 use crate::protocol::{MemoryEntry, Request, Response, TurnState};
-use crate::voice_capture::{Capture, Phase, VoiceState};
+use crate::voice_capture::{Capture, CaptureEvent, Phase, ReleaseLatch, VoiceState};
 use crate::voice_phrases::Phrases;
 use crate::voice_playback;
 
@@ -34,6 +37,40 @@ fn memory_rows(entries: Vec<MemoryEntry>) -> ModelRc<MemoryRow> {
         })
         .collect::<Vec<_>>();
     ModelRc::new(VecModel::from(rows))
+}
+
+fn refresh_models(window: slint::Weak<AssistantWindow>) {
+    let _ = std::thread::Builder::new()
+        .name("desktop-model-list".into())
+        .spawn(move || {
+            let result = crate::ipc::request_with_approval(&Request::Models, &mut |_, _| Ok(false));
+            let _ = window.upgrade_in_event_loop(move |ui| {
+                if let Ok(Response::Models {
+                    configured,
+                    available,
+                }) = result
+                {
+                    ui.set_model_options(ModelRc::new(VecModel::from(
+                        available.into_iter().map(Into::into).collect::<Vec<_>>(),
+                    )));
+                    ui.set_selected_model(configured.into());
+                }
+            });
+        });
+}
+
+fn picked_image(path: &Path) -> bool {
+    let mut header = [0_u8; 12];
+    let Ok(mut file) = File::open(path) else {
+        return false;
+    };
+    let Ok(count) = file.read(&mut header) else {
+        return false;
+    };
+    let bytes = &header[..count];
+    bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+        || bytes.starts_with(b"\xff\xd8\xff")
+        || (bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP"))
 }
 
 fn load_memory_page(
@@ -215,11 +252,7 @@ fn should_apply_result(active_id: u64, result_id: u64, state: &str) -> bool {
     active_id == result_id && state == "processing"
 }
 
-fn spawn_ask(
-    acknowledge: impl FnOnce(),
-    work: impl FnOnce() + Send + 'static,
-) -> io::Result<std::thread::JoinHandle<()>> {
-    acknowledge();
+fn spawn_ask(work: impl FnOnce() + Send + 'static) -> io::Result<std::thread::JoinHandle<()>> {
     std::thread::Builder::new()
         .name("desktop-ask".into())
         .spawn(work)
@@ -229,10 +262,25 @@ fn should_apply_progress(active_id: u64, result_id: u64, state: &str, cancelled:
     !cancelled && should_apply_result(active_id, result_id, state)
 }
 
+fn should_acknowledge(
+    active_id: u64,
+    request_id: u64,
+    state: &str,
+    voice_state: &str,
+    visible: bool,
+) -> bool {
+    visible && voice_state != "settling" && should_apply_result(active_id, request_id, state)
+}
+
+enum SpeechWork {
+    Acknowledge,
+    Answer(String),
+}
+
 fn speak_queued(
-    receiver: mpsc::Receiver<String>,
+    receiver: mpsc::Receiver<SpeechWork>,
     config: crate::voice::VoiceConfig,
-    cancelled: Arc<AtomicBool>,
+    speech_cancelled: Arc<AtomicBool>,
     window: slint::Weak<AssistantWindow>,
     active: Arc<Mutex<Option<VoiceTurn>>>,
     request_id: u64,
@@ -243,17 +291,18 @@ fn speak_queued(
         .as_ref()
         .filter(|turn| turn.request_id == request_id)
         .map(|turn| turn.acknowledgement.clone());
-    if let Some(acknowledgement) = acknowledgement {
-        acknowledgement.speak(config.output_device());
-    }
-    let mut first_error = None;
-    for (index, phrase) in receiver.into_iter().enumerate() {
-        if cancelled.load(Ordering::Acquire) || first_error.is_some() {
-            continue;
-        }
+    drain_speech_queue(receiver, &speech_cancelled, |work, phrase_id| {
+        let phrase = match work {
+            SpeechWork::Acknowledge => {
+                return acknowledgement
+                    .as_ref()
+                    .map_or(Ok(()), |ack| ack.speak(config.output_device()));
+            }
+            SpeechWork::Answer(phrase) => phrase,
+        };
         let status_window = window.clone();
         let status_active = active.clone();
-        let status_cancelled = cancelled.clone();
+        let status_cancelled = speech_cancelled.clone();
         let _ = status_window.upgrade_in_event_loop(move |ui| {
             if !status_cancelled.load(Ordering::Acquire)
                 && status_active
@@ -266,12 +315,9 @@ fn speak_queued(
                 ui.set_voice_status("Preparing local speech...".into());
             }
         });
-        let generated = if cancelled.load(Ordering::Acquire) {
+        let generated = if speech_cancelled.load(Ordering::Acquire) {
             Err(io::Error::new(io::ErrorKind::Interrupted, "Speech stopped"))
         } else {
-            let phrase_id = u32::try_from(index + 1).map_err(|_| {
-                io::Error::new(io::ErrorKind::InvalidInput, "Too many speech phrases")
-            })?;
             let started = std::time::Instant::now();
             let result = crate::speech_ipc::synthesize(request_id, phrase_id, &phrase);
             tracing::debug!(
@@ -281,13 +327,13 @@ fn speak_queued(
             );
             result
         };
-        let result = generated.and_then(|wav| {
-            if cancelled.load(Ordering::Acquire) {
+        generated.and_then(|wav| {
+            if speech_cancelled.load(Ordering::Acquire) {
                 return Err(io::Error::new(io::ErrorKind::Interrupted, "Speech stopped"));
             }
             let status_window = window.clone();
             let status_active = active.clone();
-            let status_cancelled = cancelled.clone();
+            let status_cancelled = speech_cancelled.clone();
             let _ = status_window.upgrade_in_event_loop(move |ui| {
                 if !status_cancelled.load(Ordering::Acquire)
                     && status_active
@@ -301,9 +347,32 @@ fn speak_queued(
                 }
             });
             tracing::debug!(request_id, "Voice playback started");
-            voice_playback::play(&wav, config.output_device(), cancelled.clone())
-        });
-        if let Err(error) = result {
+            voice_playback::play(&wav, config.output_device(), speech_cancelled.clone())
+        })
+    })
+}
+
+fn drain_speech_queue(
+    receiver: mpsc::Receiver<SpeechWork>,
+    cancelled: &AtomicBool,
+    mut speak: impl FnMut(SpeechWork, u32) -> io::Result<()>,
+) -> io::Result<()> {
+    let mut first_error = None;
+    let mut phrase_id = 0_u32;
+    for work in receiver {
+        if cancelled.load(Ordering::Acquire) || first_error.is_some() {
+            continue;
+        }
+        let is_answer = matches!(work, SpeechWork::Answer(_));
+        if is_answer {
+            phrase_id = phrase_id.checked_add(1).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "Too many speech phrases")
+            })?;
+        }
+        // A cue failure must not poison the answer queue.
+        if let Err(error) = speak(work, phrase_id)
+            && is_answer
+        {
             first_error = Some(error);
         }
     }
@@ -313,6 +382,7 @@ fn speak_queued(
 struct VoiceTurn {
     request_id: u64,
     cancelled: Arc<AtomicBool>,
+    speech_cancelled: Arc<AtomicBool>,
     acknowledgement: Arc<acknowledgement::Acknowledgement>,
 }
 
@@ -368,9 +438,12 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
     let pending = Arc::new(Mutex::new(None::<mpsc::Sender<bool>>));
     let voice_state = Arc::new(Mutex::new(VoiceState::new()));
     let voice_capture = Rc::new(RefCell::new(None::<(u64, Capture)>));
+    let hotkey_origin = Arc::new(AtomicBool::new(false));
+    let hotkey_release = Arc::new(Mutex::new(None::<ReleaseLatch>));
     let pending_voice = Arc::new(AtomicU64::new(0));
     let queued_voice = Arc::new(Mutex::new(None::<(u64, String)>));
     let active_voice = Arc::new(Mutex::new(None::<VoiceTurn>));
+    let active_ack = Rc::new(RefCell::new(None::<Arc<acknowledgement::Acknowledgement>>));
     let voice_config = crate::config::AgentPaths::new()
         .map_err(io::Error::other)
         .and_then(|paths| crate::config::AgentConfig::load(&paths))
@@ -388,7 +461,13 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
     };
     let voice_config = Rc::new(RefCell::new(voice_config));
     let hotkey_guard = Rc::new(RefCell::new(None::<hotkey::HotkeyGuard>));
-    settings::install(&window, voice_config.clone(), hotkey_guard.clone());
+    settings::install(
+        &window,
+        voice_config.clone(),
+        hotkey_guard.clone(),
+        hotkey_origin.clone(),
+        hotkey_release.clone(),
+    );
 
     let _activation_guard = match activation::start(window.as_weak())? {
         activation::Startup::AlreadyRunning => {
@@ -405,9 +484,15 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
     let close_pending = pending.clone();
     let close_voice_state = voice_state.clone();
     let close_voice_capture = voice_capture.clone();
+    let close_hotkey_release = hotkey_release.clone();
     let close_queued_voice = queued_voice.clone();
     let close_active_voice = active_voice.clone();
+    let close_ack = active_ack.clone();
     window.on_close_window(move || {
+        if let Some(ack) = close_ack.borrow_mut().take() {
+            ack.stop();
+        }
+        close_hotkey_release.lock().unwrap().take();
         let transcribing = {
             let mut state = close_voice_state.lock().unwrap();
             let id = state.current_transcription();
@@ -425,6 +510,7 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
         close_queued_voice.lock().unwrap().take();
         if let Some(turn) = close_active_voice.lock().unwrap().as_ref() {
             turn.cancelled.store(true, Ordering::Release);
+            turn.speech_cancelled.store(true, Ordering::Release);
             turn.acknowledgement.stop();
             let turn_id = turn.request_id;
             let _ = std::thread::Builder::new()
@@ -474,6 +560,8 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
     let press_config = voice_config.clone();
     let press_active_voice = active_voice.clone();
     let press_queued_voice = queued_voice.clone();
+    let press_hotkey_origin = hotkey_origin.clone();
+    let press_hotkey_release = hotkey_release.clone();
     window.on_voice_press(move || {
         let config = press_config.borrow();
         let Some(config) = config.as_ref() else {
@@ -482,6 +570,10 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
         let Some(ui) = press_window.upgrade() else {
             return;
         };
+        if ui.get_voice_muted() {
+            ui.invoke_focus_input();
+            return;
+        }
         let interrupted = match press_active_voice.lock().unwrap().as_ref() {
             Some(turn) if !turn.cancelled.load(Ordering::Acquire) => return,
             Some(_) => true,
@@ -501,19 +593,38 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
         press_queued_voice.lock().unwrap().take();
         ui.set_voice_preview("".into());
         ui.set_voice_status("".into());
-        match Capture::start(config.input_device()) {
-            Ok(capture) => {
-                *press_capture.borrow_mut() = Some((id, capture));
-                ui.set_voice_state("listening".into());
-                let timer_window = press_window.clone();
-                let timer_state = press_state.clone();
-                slint::Timer::single_shot(std::time::Duration::from_secs(30), move || {
-                    if timer_state.lock().unwrap().is(id, Phase::Listening)
-                        && let Some(ui) = timer_window.upgrade()
-                    {
-                        ui.invoke_voice_release();
+        ui.set_voice_state("starting".into());
+        ui.set_voice_status("Starting microphone... speak when the beep ends.".into());
+        let capture_window = press_window.clone();
+        let capture_state = press_state.clone();
+        match Capture::start(
+            config.input_device(),
+            config.output_device(),
+            move |event| {
+                let state = capture_state.clone();
+                let _ = capture_window.upgrade_in_event_loop(move |ui| match event {
+                    CaptureEvent::Ready if state.lock().unwrap().ready(id) => {
+                        ui.set_voice_state("listening".into());
+                        ui.set_voice_status("".into());
                     }
+                    CaptureEvent::Finished => {
+                        let state = state.lock().unwrap();
+                        let current =
+                            state.is(id, Phase::Starting) || state.is(id, Phase::Listening);
+                        drop(state);
+                        if current {
+                            ui.invoke_voice_release();
+                        }
+                    }
+                    _ => {}
                 });
+            },
+        ) {
+            Ok(capture) => {
+                if press_hotkey_origin.load(Ordering::Acquire) {
+                    *press_hotkey_release.lock().unwrap() = Some(capture.latch());
+                }
+                *press_capture.borrow_mut() = Some((id, capture));
             }
             Err(error) => {
                 press_state.lock().unwrap().fail(id);
@@ -528,10 +639,13 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
     let release_capture = voice_capture.clone();
     let release_pending_voice = pending_voice.clone();
     let release_queued_voice = queued_voice.clone();
+    let release_hotkey = hotkey_release.clone();
     window.on_voice_release(move || {
+        release_hotkey.lock().unwrap().take();
         let Some((id, capture)) = release_capture.borrow_mut().take() else {
             return;
         };
+        capture.release();
         if !release_state.lock().unwrap().release(id) {
             capture.cancel();
             return;
@@ -555,6 +669,12 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
                         elapsed_ms = released.elapsed().as_millis(),
                         "Voice capture finalized"
                     );
+                    if !worker_state.lock().unwrap().is(id, Phase::Transcribing) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::Interrupted,
+                            "Voice capture cancelled",
+                        ));
+                    }
                     let started = std::time::Instant::now();
                     let result = crate::speech_ipc::transcribe(id, &wav);
                     tracing::debug!(
@@ -606,10 +726,14 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
     let cancel_window = window.as_weak();
     let cancel_state = voice_state.clone();
     let cancel_capture = voice_capture.clone();
+    let cancel_hotkey_release = hotkey_release.clone();
     let cancel_queued_voice = queued_voice.clone();
     let cancel_active_voice = active_voice.clone();
     let cancel_pending = pending.clone();
+    let cancel_ack = active_ack.clone();
     window.on_voice_cancel(move || {
+        if let Some(ack) = cancel_ack.borrow_mut().take() { ack.stop(); }
+        cancel_hotkey_release.lock().unwrap().take();
         let transcribing = {
             let mut state = cancel_state.lock().unwrap();
             let id = state.current_transcription();
@@ -630,6 +754,7 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
         let active = cancel_active_voice.lock().unwrap();
         if let Some(turn) = active.as_ref() {
             turn.cancelled.store(true, Ordering::Release);
+            turn.speech_cancelled.store(true, Ordering::Release);
             turn.acknowledgement.stop();
             let speech_id = turn.request_id;
             let _ = std::thread::Builder::new()
@@ -717,6 +842,59 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
 
+    let mute_window = window.as_weak();
+    let mute_active_voice = active_voice.clone();
+    window.on_toggle_voice_mute(move || {
+        let Some(ui) = mute_window.upgrade() else {
+            return;
+        };
+        let muted = !ui.get_voice_muted();
+        ui.set_voice_muted(muted);
+        if !muted {
+            if ui.get_voice_state() != "settling" {
+                ui.set_voice_status("".into());
+            }
+            return;
+        }
+        if matches!(
+            ui.get_voice_state().as_str(),
+            "starting" | "listening" | "transcribing"
+        ) {
+            ui.invoke_voice_cancel();
+            ui.set_voice_status("Voice muted; text responses only.".into());
+        } else if let Some(turn) = mute_active_voice.lock().unwrap().as_ref() {
+            turn.speech_cancelled.store(true, Ordering::Release);
+            turn.acknowledgement.stop();
+            let id = turn.request_id;
+            let _ = std::thread::Builder::new()
+                .name("speech-mute-cancel".into())
+                .spawn(move || {
+                    let _ = crate::speech_ipc::cancel(crate::protocol::SpeechKind::Synthesis, id);
+                });
+            let settling = ui.get_inference_state() == "settling";
+            ui.set_voice_state(
+                if settling {
+                    "settling"
+                } else if ui.get_inference_state() == "processing" {
+                    "thinking"
+                } else {
+                    "idle"
+                }
+                .into(),
+            );
+            ui.set_voice_status(
+                if settling {
+                    "Voice muted; provider settlement is still unverified."
+                } else {
+                    "Voice muted; answer remains in the transcript."
+                }
+                .into(),
+            );
+        } else {
+            ui.set_voice_status("Voice muted; text responses only.".into());
+        }
+    });
+
     let weak_window = window.as_weak();
     let generation = Arc::new(AtomicU64::new((std::process::id() as u64) << 32));
     let memory_generation = Arc::new(AtomicU64::new(0));
@@ -775,6 +953,7 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
     let submit_active_voice = active_voice.clone();
     let submit_voice_state = voice_state.clone();
     let submit_voice_config = voice_config.clone();
+    let submit_ack = active_ack.clone();
     window.on_submit(move |prompt| {
         let prompt = prompt.to_string();
         if prompt.trim().is_empty() {
@@ -787,12 +966,14 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
             return;
         }
         let voice_id = submit_pending_voice.swap(0, Ordering::AcqRel);
+        let voice_id = if ui.get_voice_muted() { 0 } else { voice_id };
         submit_queued_voice.lock().unwrap().take();
         if voice_id == 0 && matches!(ui.get_voice_state().as_str(), "listening" | "transcribing") {
             ui.invoke_voice_cancel();
         }
         if let Some(previous) = submit_active_voice.lock().unwrap().take() {
             previous.cancelled.store(true, Ordering::Release);
+            previous.speech_cancelled.store(true, Ordering::Release);
             previous.acknowledgement.stop();
             let id = previous.request_id;
             let _ = std::thread::Builder::new()
@@ -803,14 +984,23 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         let read_path = ui.get_read_path().to_string();
         let write_path = ui.get_write_path().to_string();
+        let image_path = ui.get_image_path().to_string();
+        let selected_model = ui.get_selected_model().to_string();
         ui.set_read_path("".into());
         ui.set_write_path("".into());
+        ui.set_image_path("".into());
+        ui.set_attachment_name("".into());
         let request_id = generation.fetch_add(2, Ordering::Relaxed).wrapping_add(2);
+        let acknowledgement = Arc::new(acknowledgement::Acknowledgement::new(request_id - 1));
+        if let Some(previous) = submit_ack.borrow_mut().replace(acknowledgement.clone()) {
+            previous.stop();
+        }
         if voice_id != 0 {
             *submit_active_voice.lock().unwrap() = Some(VoiceTurn {
                 request_id,
                 cancelled: Arc::new(AtomicBool::new(false)),
-                acknowledgement: Arc::new(acknowledgement::Acknowledgement::new(request_id - 1)),
+                speech_cancelled: Arc::new(AtomicBool::new(false)),
+                acknowledgement: acknowledgement.clone(),
             });
             ui.set_voice_state("thinking".into());
         } else {
@@ -820,6 +1010,7 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
         ui.set_voice_preview("".into());
         ui.set_user_message(prompt.clone().into());
         ui.set_reply("".into());
+        ui.set_request_progress("".into());
         ui.set_provisional_reply("".into());
         ui.set_status("".into());
         ui.set_memory_open(false);
@@ -834,26 +1025,39 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
         let result_pending_voice = submit_pending_voice.clone();
         let result_voice_state = submit_voice_state.clone();
         let result_voice_config = submit_voice_config.borrow().clone();
-        let spawn = spawn_ask(
-            || ui.set_request_progress(acknowledgement::TEXT.into()),
-            move || {
+        let (speech_sender, speech_receiver) = mpsc::sync_channel::<SpeechWork>(2);
+        let speech_sender = Arc::new(speech_sender);
+        // A pending timer must not keep the answer worker waiting for channel closure.
+        let timer_sender = Arc::downgrade(&speech_sender);
+        let worker_ack = acknowledgement.clone();
+        let spawn = spawn_ask(move || {
                 let is_voice = voice_id != 0;
                 let read_path = (!read_path.trim().is_empty()).then_some(read_path);
                 let write_path = (!write_path.trim().is_empty()).then_some(write_path);
+                let image_path = (!image_path.trim().is_empty()).then_some(image_path);
+                let model = (!selected_model.trim().is_empty()).then_some(selected_model);
                 let request = if is_voice {
                     Request::AskStream {
                         turn_id: request_id,
                         prompt,
                         read_path,
                         write_path,
+                        model,
+                        image_path,
                     }
-                } else if read_path.is_none() && write_path.is_none() {
+                } else if read_path.is_none()
+                    && write_path.is_none()
+                    && image_path.is_none()
+                    && model.is_none()
+                {
                     Request::Ask { prompt }
                 } else {
                     Request::AskWithSelection {
                         prompt,
                         read_path,
                         write_path,
+                        model,
+                        image_path,
                     }
                 };
                 let cancelled = result_active_voice
@@ -862,26 +1066,31 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
                     .as_ref()
                     .filter(|turn| turn.request_id == request_id)
                     .map(|turn| turn.cancelled.clone());
-                let (speech_sender, speech_worker) = if let (Some(config), Some(cancelled)) =
-                    (result_voice_config, cancelled.clone())
+                let speech_cancelled = result_active_voice
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .filter(|turn| turn.request_id == request_id)
+                    .map(|turn| turn.speech_cancelled.clone());
+                let (speech_sender, speech_worker) = if let (Some(config), Some(speech_cancelled)) =
+                    (result_voice_config, speech_cancelled.clone())
                 {
-                    let (sender, receiver) = mpsc::sync_channel::<String>(2);
                     let speech_window = worker_window.clone();
                     let speech_active = result_active_voice.clone();
                     let worker = std::thread::Builder::new()
                         .name("voice-phrases".into())
                         .spawn(move || {
                             speak_queued(
-                                receiver,
+                                speech_receiver,
                                 config,
-                                cancelled,
+                                speech_cancelled,
                                 speech_window,
                                 speech_active,
                                 request_id,
                             )
                         });
                     match worker {
-                        Ok(worker) => (Some(sender), Some(worker)),
+                        Ok(worker) => (Some(speech_sender), Some(worker)),
                         Err(error) => {
                             eprintln!("Could not start speech worker: {error}");
                             (None, None)
@@ -890,13 +1099,10 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
                 } else {
                     (None, None)
                 };
-                let acknowledgement = result_active_voice
-                    .lock().unwrap().as_ref()
-                    .filter(|turn| turn.request_id == request_id)
-                    .map(|turn| turn.acknowledgement.clone());
+                let acknowledgement = worker_ack;
                 let approval_window = worker_window.clone();
                 let mut approve = |_: &str, summary: &str| {
-                    if let Some(ack) = &acknowledgement { ack.stop(); }
+                    acknowledgement.stop();
                     if cancelled.as_ref().is_some_and(|flag| flag.load(Ordering::Acquire)) {
                         return Ok(false);
                     }
@@ -949,11 +1155,11 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
                         {
                             return Ok(());
                         }
-                        if let Some(ack) = &acknowledgement { ack.stop(); }
                         provisional.push_str(delta);
                         for phrase in phrases.push(delta) {
+                            acknowledgement.stop();
                             if let Some(sender) = &speech_sender {
-                                let sent = sender.try_send(phrase).is_ok();
+                                let sent = sender.try_send(SpeechWork::Answer(phrase)).is_ok();
                                 queued_any |= sent;
                                 speech_skipped |= !sent;
                             }
@@ -977,7 +1183,7 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
                 } else {
                     crate::ipc::request_with_approval(&request, &mut approve)
                 };
-                if let Some(ack) = &acknowledgement { ack.stop(); }
+                acknowledgement.stop();
                 let uncertain = is_voice && result.is_err() && !wait_for_turn_settlement(request_id);
                 let (state, text) = answer(result);
                 if is_voice
@@ -994,7 +1200,7 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
                     && let Some(tail) = phrases.finish(&text)
                     && let Some(sender) = &speech_sender
                 {
-                    let sent = sender.try_send(tail).is_ok();
+                    let sent = sender.try_send(SpeechWork::Answer(tail)).is_ok();
                     queued_any |= sent;
                     speech_skipped |= !sent;
                 }
@@ -1057,6 +1263,12 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 ui.set_voice_status(
                                     "Local speech stopped; answer remains visible.".into(),
                                 );
+                            } else if speech_cancelled
+                                .as_ref()
+                                .is_some_and(|flag| flag.load(Ordering::Acquire))
+                            {
+                                ui.set_voice_state("idle".into());
+                                ui.set_voice_status("Voice muted; answer remains in the transcript.".into());
                             } else if let Err(error) = speech_result {
                                 ui.set_voice_state("error".into());
                                 ui.set_voice_status(
@@ -1090,6 +1302,7 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
             });
         if let Err(error) = spawn {
+            acknowledgement.stop();
             if voice_id != 0 {
                 submit_active_voice.lock().unwrap().take();
                 ui.set_voice_state("error".into());
@@ -1098,6 +1311,21 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
             ui.set_request_progress("".into());
             ui.set_provisional_reply("".into());
             ui.set_reply(format!("Could not start request: {error}").into());
+        } else {
+            let timer_window = weak_window.clone();
+            let timer_generation = generation.clone();
+            slint::Timer::single_shot(acknowledgement.remaining(), move || {
+                let Some(ui) = timer_window.upgrade() else { acknowledgement.stop(); return; };
+                if !should_acknowledge(timer_generation.load(Ordering::Relaxed), request_id,
+                    &ui.get_inference_state(), &ui.get_voice_state(), ui.window().is_visible())
+                { acknowledgement.stop(); return; }
+                if acknowledgement.announce(std::time::Instant::now()) {
+                    ui.set_request_progress(acknowledgement::TEXT.into());
+                    if voice_id != 0 && let Some(sender) = timer_sender.upgrade() {
+                        let _ = sender.try_send(SpeechWork::Acknowledge);
+                    }
+                }
+            });
         }
     });
 
@@ -1106,7 +1334,7 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
         .as_ref()
         .and_then(|config| config.hotkey())
     {
-        match hotkey::start(binding, window.as_weak()) {
+        match hotkey::start(binding, window.as_weak(), hotkey_origin, hotkey_release) {
             Ok(guard) => Some(guard),
             Err(error) => {
                 window.set_voice_status(format!("Voice hotkey unavailable: {error}").into());
@@ -1117,6 +1345,88 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
         None
     };
     window.show()?;
+    refresh_models(window.as_weak());
+    let picker_window = window.as_weak();
+    window.on_pick_attachment(move || {
+        let Some(ui) = picker_window.upgrade() else {
+            return;
+        };
+        if ui.get_picking_attachment() {
+            return;
+        }
+        ui.set_picking_attachment(true);
+        let result_window = picker_window.clone();
+        let spawn = std::thread::Builder::new()
+            .name("desktop-file-picker".into())
+            .spawn(move || {
+                let picked = rfd::FileDialog::new().pick_file();
+                let _ = result_window.upgrade_in_event_loop(move |ui| {
+                    ui.set_picking_attachment(false);
+                    let Some(path) = picked else {
+                        return;
+                    };
+                    let valid = std::fs::symlink_metadata(&path)
+                        .is_ok_and(|metadata| metadata.file_type().is_file());
+                    if !valid {
+                        ui.set_status("Choose a regular file, not a link or folder.".into());
+                        return;
+                    }
+                    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                        ui.set_status("File name is not valid UTF-8.".into());
+                        return;
+                    };
+                    let Some(selected) = path.to_str() else {
+                        ui.set_status("File path is not valid UTF-8.".into());
+                        return;
+                    };
+                    if picked_image(&path) {
+                        ui.set_image_path(selected.into());
+                        ui.set_read_path("".into());
+                    } else {
+                        ui.set_read_path(selected.into());
+                        ui.set_image_path("".into());
+                    }
+                    ui.set_attachment_name(name.into());
+                    ui.set_status("".into());
+                });
+            });
+        if let Err(error) = spawn {
+            ui.set_picking_attachment(false);
+            ui.set_status(format!("Could not open file picker: {error}").into());
+        }
+    });
+    let clear_window = window.as_weak();
+    window.on_clear_attachment(move || {
+        if let Some(ui) = clear_window.upgrade() {
+            ui.set_read_path("".into());
+            ui.set_image_path("".into());
+            ui.set_attachment_name("".into());
+        }
+    });
+    let mini_size = window.window().size();
+    let mode_window = window.as_weak();
+    window.on_toggle_window_mode(move || {
+        let Some(ui) = mode_window.upgrade() else {
+            return;
+        };
+        let extended = !ui.get_window_extended();
+        let geometry = if extended {
+            x11_position::extended_geometry(mini_size.width, mini_size.height)
+        } else {
+            x11_position::initial_position(mini_size.width, mini_size.height)
+                .map(|position| (position, mini_size.height))
+        };
+        match geometry {
+            Ok((position, height)) => {
+                ui.set_window_height(height as f32 / ui.window().scale_factor());
+                ui.window()
+                    .set_size(slint::PhysicalSize::new(mini_size.width, height));
+                ui.window().set_position(position);
+                ui.set_window_extended(extended);
+            }
+            Err(error) => ui.set_status(format!("Could not change window size: {error}").into()),
+        }
+    });
     window.invoke_focus_input();
     let setup_window = window.as_weak();
     slint::Timer::single_shot(std::time::Duration::from_millis(100), move || {
@@ -1177,8 +1487,12 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     let event_loop_result = slint::run_event_loop_until_quit();
+    if let Some(ack) = active_ack.borrow_mut().take() {
+        ack.stop();
+    }
     if let Some(turn) = active_voice.lock().unwrap().as_ref() {
         turn.cancelled.store(true, Ordering::Release);
+        turn.speech_cancelled.store(true, Ordering::Release);
         turn.acknowledgement.stop();
     }
     event_loop_result?;
@@ -1201,31 +1515,122 @@ mod tests {
     }
 
     #[test]
-    fn f2_acknowledgement_precedes_worker_output_and_stale_progress_is_rejected() {
-        use std::sync::{Arc, Mutex};
-        let events = Arc::new(Mutex::new(Vec::new()));
-        let worker_events = events.clone();
-        spawn_ask(
-            || events.lock().unwrap().push("temporary acknowledgement"),
-            move || {
-                let mut events = worker_events.lock().unwrap();
-                assert_eq!(*events, ["temporary acknowledgement"]);
-                events.push("provider output");
-            },
-        )
+    fn delayed_ack_ask_starts_once_without_waiting_for_the_deadline() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let calls = Arc::new(AtomicUsize::new(0));
+        let worker_calls = calls.clone();
+        spawn_ask(move || {
+            worker_calls.fetch_add(1, Ordering::SeqCst);
+        })
         .unwrap()
         .join()
         .unwrap();
-        assert_eq!(
-            *events.lock().unwrap(),
-            ["temporary acknowledgement", "provider output"]
-        );
-        assert!(should_apply_progress(2, 2, "processing", false));
-        assert!(!should_apply_progress(2, 1, "processing", false));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn delayed_ack_lifecycle_rejects_hidden_replaced_and_nonprocessing_callbacks() {
+        assert!(super::should_acknowledge(
+            2,
+            2,
+            "processing",
+            "thinking",
+            true
+        ));
+        for state in ["approval", "error", "settling", "success", "idle"] {
+            assert!(!super::should_acknowledge(2, 2, state, "thinking", true));
+        }
+        assert!(!super::should_acknowledge(
+            2,
+            2,
+            "processing",
+            "settling",
+            true
+        ));
+        assert!(!super::should_acknowledge(
+            2,
+            1,
+            "processing",
+            "thinking",
+            true
+        ));
+        assert!(!super::should_acknowledge(
+            2,
+            2,
+            "processing",
+            "thinking",
+            false
+        ));
         assert!(!should_apply_progress(2, 2, "processing", true));
-        assert!(!should_apply_progress(2, 2, "approval", false));
-        assert!(!should_apply_progress(2, 2, "success", false));
-        assert!(!should_apply_progress(2, 2, "error", false));
+        assert!(!should_apply_progress(2, 1, "processing", false));
+    }
+
+    #[test]
+    fn delayed_ack_cue_failure_preserves_serial_answer_queue_and_phrase_ids() {
+        use super::{SpeechWork, drain_speech_queue};
+        use std::sync::{atomic::AtomicBool, mpsc};
+        let (sender, receiver) = mpsc::sync_channel(2);
+        sender.try_send(SpeechWork::Acknowledge).unwrap();
+        sender.try_send(SpeechWork::Answer("Four.".into())).unwrap();
+        drop(sender);
+        let mut events = Vec::new();
+        drain_speech_queue(receiver, &AtomicBool::new(false), |work, id| match work {
+            SpeechWork::Acknowledge => {
+                events.push("cue failed");
+                Err(io::Error::other("TTS unavailable"))
+            }
+            SpeechWork::Answer(text) => {
+                assert_eq!(id, 1);
+                assert_eq!(text, "Four.");
+                events.push("answer played");
+                Ok(())
+            }
+        })
+        .unwrap();
+        assert_eq!(events, ["cue failed", "answer played"]);
+    }
+
+    #[test]
+    fn muted_speech_queue_does_not_play_pending_phrases() {
+        use super::{SpeechWork, drain_speech_queue};
+        use std::sync::{atomic::AtomicBool, mpsc};
+        let (sender, receiver) = mpsc::channel();
+        sender
+            .send(SpeechWork::Answer("Text still exists.".into()))
+            .unwrap();
+        drop(sender);
+        let muted = AtomicBool::new(true);
+        let mut played = false;
+        drain_speech_queue(receiver, &muted, |_, _| {
+            played = true;
+            Ok(())
+        })
+        .unwrap();
+        assert!(!played);
+    }
+
+    #[test]
+    fn delayed_ack_timer_does_not_keep_answer_queue_open() {
+        use std::sync::{Arc, mpsc};
+        let (sender, receiver) = mpsc::sync_channel::<super::SpeechWork>(2);
+        let sender = Arc::new(sender);
+        let timer_sender = Arc::downgrade(&sender);
+        sender
+            .try_send(super::SpeechWork::Answer("Four.".into()))
+            .unwrap();
+        drop(sender);
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(super::SpeechWork::Answer(_))
+        ));
+        assert!(matches!(
+            receiver.try_recv(),
+            Err(mpsc::TryRecvError::Disconnected)
+        ));
+        assert!(timer_sender.upgrade().is_none());
     }
 
     #[test]

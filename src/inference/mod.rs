@@ -1,3 +1,4 @@
+mod image;
 mod provider;
 mod recovery;
 mod request;
@@ -18,6 +19,26 @@ use crate::protocol::{Response, TurnState};
 use crate::tools::read::ReadGrant;
 
 type AgentResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct TurnSelection<'a> {
+    pub(crate) read_path: Option<&'a Path>,
+    pub(crate) write_path: Option<&'a Path>,
+    pub(crate) model: Option<&'a str>,
+    pub(crate) image_path: Option<&'a Path>,
+}
+
+pub(crate) fn models(config: &AgentConfig) -> Vec<String> {
+    let mut available = vec![config.model.clone()];
+    if let Ok(listed) = provider::list_models(&config.endpoint) {
+        for model in listed {
+            if !available.contains(&model) {
+                available.push(model);
+            }
+        }
+    }
+    available
+}
 
 pub(crate) fn memory_list(config: &AgentConfig, before_id: Option<i64>) -> io::Result<Response> {
     let store = MemoryStore::open_existing_at(&config.memory_path)?;
@@ -67,17 +88,28 @@ pub(crate) fn ask_selected(
     write_path: Option<&Path>,
     confirm: &mut dyn FnMut(&str) -> io::Result<bool>,
 ) -> AgentResult<String> {
-    ask_selected_inner(
+    ask_selected_context(
         config,
         prompt,
-        read_path,
-        write_path,
-        None,
+        TurnSelection {
+            read_path,
+            write_path,
+            ..TurnSelection::default()
+        },
         confirm,
-        &mut |_| Ok(()),
     )
 }
 
+pub(crate) fn ask_selected_context(
+    config: &AgentConfig,
+    prompt: &str,
+    selection: TurnSelection<'_>,
+    confirm: &mut dyn FnMut(&str) -> io::Result<bool>,
+) -> AgentResult<String> {
+    ask_selected_inner(config, prompt, selection, None, confirm, &mut |_| Ok(()))
+}
+
+#[cfg(test)]
 pub(crate) fn ask_selected_stream(
     config: &AgentConfig,
     turn_id: u64,
@@ -87,34 +119,58 @@ pub(crate) fn ask_selected_stream(
     confirm: &mut dyn FnMut(&str) -> io::Result<bool>,
     on_answer: &mut dyn FnMut(&str) -> io::Result<()>,
 ) -> AgentResult<String> {
-    ask_selected_inner(
+    ask_selected_stream_context(
         config,
+        turn_id,
         prompt,
-        read_path,
-        write_path,
-        Some(turn_id),
+        TurnSelection {
+            read_path,
+            write_path,
+            ..TurnSelection::default()
+        },
         confirm,
         on_answer,
     )
 }
 
+pub(crate) fn ask_selected_stream_context(
+    config: &AgentConfig,
+    turn_id: u64,
+    prompt: &str,
+    selection: TurnSelection<'_>,
+    confirm: &mut dyn FnMut(&str) -> io::Result<bool>,
+    on_answer: &mut dyn FnMut(&str) -> io::Result<()>,
+) -> AgentResult<String> {
+    ask_selected_inner(config, prompt, selection, Some(turn_id), confirm, on_answer)
+}
+
 fn ask_selected_inner(
     config: &AgentConfig,
     prompt: &str,
-    read_path: Option<&Path>,
-    write_path: Option<&Path>,
+    selection: TurnSelection<'_>,
     turn_id: Option<u64>,
     confirm: &mut dyn FnMut(&str) -> io::Result<bool>,
     on_answer: &mut dyn FnMut(&str) -> io::Result<()>,
 ) -> AgentResult<String> {
+    let TurnSelection {
+        read_path,
+        write_path,
+        model,
+        image_path,
+    } = selection;
     let _turn_guard = TURN_LOCK
         .lock()
         .map_err(|_| io::Error::other("Agent turn lock poisoned"))?;
     let lease = turn_id.map(TurnLease::start).transpose()?;
     let cancelled = lease.as_ref().map(|lease| lease.cancelled.as_ref());
     ensure_active(cancelled)?;
-    let local_capabilities =
-        capability_question(prompt) || (read_path.is_none() && file_open_request(prompt));
+    let model = model.unwrap_or(&config.model);
+    if model.is_empty() || model.len() > 128 || model.chars().any(char::is_control) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "Invalid model ID").into());
+    }
+    let image = image_path.map(image::data_url).transpose()?;
+    let local_capabilities = image.is_none()
+        && (capability_question(prompt) || (read_path.is_none() && file_open_request(prompt)));
     let mut grant = if local_capabilities {
         None
     } else {
@@ -137,15 +193,29 @@ fn ask_selected_inner(
                 .ok_or("Invalid write filename")?
         ));
     }
+    if let Some(path) = image_path {
+        selected_prompt.push_str(&format!(
+            "\nSelected image: {}",
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .ok_or("Invalid image filename")?
+        ));
+    }
     let (inspect_enabled, open_enabled) = tool_relevance(prompt);
     let tool_turn = !local_capabilities
-        && (grant.is_some() || write_path.is_some() || inspect_enabled || open_enabled);
+        && (grant.is_some()
+            || write_path.is_some()
+            || inspect_enabled
+            || open_enabled
+            || image.is_some());
     let messages = {
         let history = config
             .conversation
             .lock()
             .map_err(|_| io::Error::other("AgentContext lock poisoned"))?;
-        if tool_turn {
+        if turn_id.is_some() {
+            history.build_voice_prompt(&selected_prompt, &config.budget, !tool_turn)?
+        } else if tool_turn {
             history.build_tool_prompt(&selected_prompt, &config.budget)?
         } else {
             history.build_prompt(&selected_prompt, &config.budget)?
@@ -159,10 +229,14 @@ fn ask_selected_inner(
     } else {
         run_agent_with_status(
             config,
-            prompt,
-            &messages,
+            AgentRequest {
+                model,
+                prompt,
+                messages: &messages,
+                image: image.as_deref(),
+                write_path,
+            },
             &mut grant,
-            write_path,
             AgentRun {
                 other_tools: true,
                 on_answer: turn_id.map(|_| on_answer as &mut AnswerSink<'_>),
@@ -302,15 +376,28 @@ struct AgentRun<'a> {
     cancelled: Option<&'a AtomicBool>,
 }
 
+struct AgentRequest<'a> {
+    model: &'a str,
+    prompt: &'a str,
+    messages: &'a [ChatMessage],
+    image: Option<&'a str>,
+    write_path: Option<&'a Path>,
+}
+
 fn run_agent_with_status(
     config: &AgentConfig,
-    prompt: &str,
-    messages: &[ChatMessage],
+    request: AgentRequest<'_>,
     grant: &mut Option<ReadGrant>,
-    write_path: Option<&Path>,
     mut options: AgentRun<'_>,
     confirm: &mut dyn FnMut(&str) -> io::Result<bool>,
 ) -> AgentResult<(String, bool)> {
+    let AgentRequest {
+        model,
+        prompt,
+        messages,
+        image,
+        write_path,
+    } = request;
     let (inspect_enabled, open_enabled) = if options.other_tools {
         tool_relevance(prompt)
     } else {
@@ -346,7 +433,7 @@ fn run_agent_with_status(
                 enabled.push("write");
             }
             let mut body = request::build_with_tools(
-                &config.model,
+                model,
                 messages,
                 config.budget.reserved_output,
                 &enabled,
@@ -363,6 +450,9 @@ fn run_agent_with_status(
                     "Agent tool context exceeds input budget",
                 )
                 .into());
+            }
+            if let Some(image) = image {
+                request::attach_image(&mut body, messages.len() - 1, image);
             }
             let reply = loop {
                 ensure_active(options.cancelled)?;
@@ -609,10 +699,14 @@ fn run_agent(
 ) -> AgentResult<String> {
     run_agent_with_status(
         config,
-        prompt,
-        messages,
+        AgentRequest {
+            model: &config.model,
+            prompt,
+            messages,
+            image: None,
+            write_path,
+        },
         grant,
-        write_path,
         AgentRun {
             other_tools,
             on_answer: None,
@@ -2086,6 +2180,12 @@ mod tests {
             let request = mock_request(&mut wire);
             assert_eq!(request["stream"], true);
             assert_eq!(request["reasoning_effort"], "none");
+            assert!(
+                request["messages"][0]["content"]
+                    .as_str()
+                    .unwrap()
+                    .contains("one or two short sentences")
+            );
             let content =
                 serde_json::json!({"choices":[{"index":0,"delta":{"content":"Hello 🌿."}}]});
             let finish =
@@ -2221,7 +2321,14 @@ mod tests {
                 let event = serde_json::json!({"choices":[{"index":0,"delta":delta}]});
                 let finish =
                     serde_json::json!({"choices":[{"index":0,"delta":{},"finish_reason":reason}]});
-                let body = format!("data: {event}\n\ndata: {finish}\n\ndata: [DONE]\n\n");
+                let mut body = format!("data: {event}\n\n");
+                if round == 0 {
+                    let repeated = serde_json::json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"type":"function"}]}}]});
+                    for _ in 0..15 {
+                        body.push_str(&format!("data: {repeated}\n\n"));
+                    }
+                }
+                body.push_str(&format!("data: {finish}\n\ndata: [DONE]\n\n"));
                 write!(wire, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
             }
         });

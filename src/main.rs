@@ -14,6 +14,7 @@ mod protocol;
 mod speech_ipc;
 mod tools;
 mod voice;
+mod voice_audio;
 mod voice_capture;
 mod voice_phrases;
 mod voice_playback;
@@ -214,6 +215,8 @@ fn main() -> ExitCode {
                     prompt,
                     read_path,
                     write_path,
+                    model: None,
+                    image_path: None,
                 }),
             }
         }

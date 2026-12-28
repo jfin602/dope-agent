@@ -66,7 +66,7 @@ pub(super) fn build_with_tools(
                 json!({"type":"function","function":{"name":"inspect","description":"Inspect current Linux system status","parameters":{"type":"object","properties":{"topic":{"type":"string","enum":["os","memory","cpu","disk","uptime","processes"]}},"required":["topic"],"additionalProperties":false}}})
             }
             "open" => {
-                json!({"type":"function","function":{"name":"open","description":"Propose opening a website or installed desktop application; user confirmation required","parameters":{"type":"object","properties":{"kind":{"type":"string","enum":["url","application"]},"url":{"type":"string"},"id":{"type":"string"}},"required":["kind"],"additionalProperties":false}}})
+                json!({"type":"function","function":{"name":"open","description":"Propose opening a website or installed desktop application; user confirmation required. For an application use kind=application and id with the exact installed .desktop filename, for example google-chrome.desktop. For a website use kind=url and an HTTP(S) url.","parameters":{"type":"object","properties":{"kind":{"type":"string","enum":["url","application"],"description":"application for an installed app; url for a website"},"url":{"type":"string","description":"HTTP(S) address, only when kind=url"},"id":{"type":"string","description":"Exact installed .desktop filename, required when kind=application; never use url for an application"}},"required":["kind"],"additionalProperties":false}}})
             }
             "write" => {
                 json!({"type":"function","function":{"name":"write","description":"Write text to the user-selected destination after confirmation","parameters":{"type":"object","properties":{"content":{"type":"string","maxLength":2048}},"required":["content"],"additionalProperties":false}}})
@@ -81,6 +81,15 @@ pub(super) fn build_with_tools(
     }
 
     body
+}
+
+pub(super) fn attach_image(body: &mut Value, user_index: usize, data_url: &str) {
+    let message = &mut body["messages"][user_index];
+    let text = message["content"].as_str().expect("Latest message is text");
+    message["content"] = json!([
+        {"type": "text", "text": text},
+        {"type": "image_url", "image_url": {"url": data_url}}
+    ]);
 }
 
 pub(super) fn assistant_tool_calls(calls: &[ToolCall]) -> Value {
@@ -173,6 +182,34 @@ mod tests {
         assert_eq!(result.len(), messages.len() + extra.len());
         assert_eq!(result[result.len() - 2], extra[0]);
         assert_eq!(result[result.len() - 1], extra[1]);
+    }
+
+    #[test]
+    fn image_changes_only_the_latest_request_message() {
+        let mut context = AgentContext::new();
+        context.append_exchange("Earlier question", "Earlier answer");
+        let messages = context
+            .build_prompt(
+                "What is in this image?",
+                &ContextBudget::new(8192, 512, 512),
+            )
+            .unwrap();
+        let mut body = build("selected-model", &messages, 512, false, &[]);
+        attach_image(&mut body, messages.len() - 1, "data:image/png;base64,AAAA");
+        assert_eq!(body["model"], "selected-model");
+        assert_eq!(body["messages"][1]["content"], "Earlier question");
+        assert_eq!(
+            body["messages"][3]["content"][0]["text"],
+            "What is in this image?"
+        );
+        assert_eq!(
+            body["messages"][3]["content"][1]["image_url"]["url"],
+            "data:image/png;base64,AAAA"
+        );
+        assert_eq!(
+            serde_json::to_value(&messages).unwrap()[3]["content"],
+            "What is in this image?"
+        );
     }
 
     #[test]

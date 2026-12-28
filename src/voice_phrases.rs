@@ -8,6 +8,8 @@ pub(crate) struct Phrases {
     disabled: bool,
 }
 
+const MAX_GROUP_BYTES: usize = 1_200;
+
 fn speakable(text: &str) -> bool {
     let text = text.trim();
     !text.is_empty()
@@ -48,20 +50,42 @@ impl Phrases {
         self.pending.push_str(delta);
         let mut ready = Vec::new();
         loop {
-            let boundary = self.pending.char_indices().find_map(|(index, ch)| {
-                if !matches!(ch, '.' | '!' | '?') {
-                    return None;
+            let boundaries: Vec<_> = self
+                .pending
+                .char_indices()
+                .filter_map(|(index, ch)| {
+                    if !matches!(ch, '.' | '!' | '?') {
+                        return None;
+                    }
+                    let after = index + ch.len_utf8();
+                    let next = self.pending[after..].chars().next();
+                    // shortcut: chunk-end punctuation may split abbreviations; revisit if live replies mis-split.
+                    (next.is_none_or(char::is_whitespace)
+                        && !(ch == '.'
+                            && next.is_none()
+                            && self.pending[..index]
+                                .chars()
+                                .last()
+                                .is_some_and(|c| c.is_ascii_digit())))
+                    .then_some(after)
+                })
+                .collect();
+            let Some(&first) = boundaries.first() else {
+                break;
+            };
+            let boundary = if self.emitted == 0 {
+                first
+            } else if let Some(&second) = boundaries.get(1) {
+                if second <= MAX_GROUP_BYTES {
+                    second
+                } else {
+                    first
                 }
-                let after = index + ch.len_utf8();
-                self.pending[after..]
-                    .chars()
-                    .next()
-                    .filter(|next| next.is_whitespace())
-                    .map(|_| after)
-            });
-            let Some(boundary) = boundary else { break };
+            } else {
+                break;
+            };
             let phrase = self.pending[..boundary].trim();
-            if !speakable(phrase) || phrase.len() > 500 {
+            if !speakable(phrase) {
                 self.disabled = true;
                 return Vec::new();
             }
@@ -98,12 +122,57 @@ mod tests {
     fn complete_phrases_are_sequential_and_final_tail_is_not_replayed() {
         let mut phrases = Phrases::default();
         assert!(phrases.push("The cat is").is_empty());
-        assert!(phrases.push(" here.").is_empty());
-        assert_eq!(phrases.push(" It purrs."), vec!["The cat is here."]);
+        assert_eq!(phrases.push(" here."), vec!["The cat is here."]);
+        assert!(phrases.push(" It purrs.").is_empty());
+        assert_eq!(phrases.push(" It naps."), vec!["It purrs. It naps."]);
+        assert_eq!(phrases.finish("The cat is here. It purrs. It naps."), None);
+        assert!(phrases.push(" It wakes.").is_empty());
         assert_eq!(
-            phrases.finish("The cat is here. It purrs."),
-            Some("It purrs.".into())
+            phrases.finish("The cat is here. It purrs. It naps. It wakes."),
+            Some("It wakes.".into())
         );
+    }
+
+    #[test]
+    fn split_decimal_is_not_spoken_as_a_sentence() {
+        let mut phrases = Phrases::default();
+        assert!(phrases.push("The value is 3.").is_empty());
+        assert_eq!(phrases.push("14. Done."), vec!["The value is 3.14."]);
+        assert_eq!(
+            phrases.finish("The value is 3.14. Done."),
+            Some("Done.".into())
+        );
+    }
+
+    #[test]
+    fn oversized_pair_falls_back_to_one_sentence() {
+        let mut phrases = Phrases::default();
+        assert_eq!(phrases.push("Start."), vec!["Start."]);
+        let first = format!("{}.", "a".repeat(700));
+        let second = format!(" {}.", "b".repeat(700));
+        assert!(phrases.push(&first).is_empty());
+        assert_eq!(phrases.push(&second), vec![first.clone()]);
+        assert_eq!(
+            phrases.finish(&format!("Start.{}{}", first, second)),
+            Some(second.trim().into())
+        );
+    }
+
+    #[test]
+    fn longer_sentence_below_synthesis_limit_is_spoken() {
+        let mut phrases = Phrases::default();
+        let sentence = format!("{}.", "a".repeat(800));
+        assert_eq!(phrases.push(&sentence), vec![sentence]);
+    }
+
+    #[test]
+    fn two_sentences_above_old_group_limit_stay_together() {
+        let mut phrases = Phrases::default();
+        assert_eq!(phrases.push("Start."), vec!["Start."]);
+        let first = format!("{}.", "a".repeat(350));
+        let second = format!(" {}.", "b".repeat(350));
+        assert!(phrases.push(&first).is_empty());
+        assert_eq!(phrases.push(&second), vec![format!("{}{}", first, second)]);
     }
 
     #[test]

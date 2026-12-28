@@ -66,6 +66,7 @@ Keep IDs and ordering, including multiple calls in one response. Unknown functio
 ## Bounded sequential turn
 
 1. Receive normal Ask or a typed request carrying one selected read file and/or one selected write destination. A prompt's words or a model's proposed path alone **do not** confer filesystem permission.
+   The desktop + control uses the OS file picker with no extension filter. A selected PNG, JPEG or WebP image up to 4 MiB is sent in the current local model request as an image URL data payload; other selected files use the existing bounded UTF-8 `read` grant. Image understanding depends on the chosen model. Image bytes and selected paths are not separate conversation or memory records.
 2. Assemble a budgeted prompt, including trusted system instructions, complete latest request, recent history, active schemas and message overhead.
 3. Call provider. On final text, accept a file answer only after the selected file was successfully read and its matched result was sent to the model; then append the user/final-answer pair.
 4. On structured tool calls: validate IDs/names/JSON args, enforce grants and approval, dispatch authorized Rust handlers **sequentially**. Do not hold a history lock during HTTP or user waits.

@@ -2,7 +2,7 @@
 
 use std::error::Error;
 use std::sync::{
-    Arc,
+    Arc, Mutex,
     atomic::{AtomicBool, Ordering},
 };
 use std::thread::{self, JoinHandle};
@@ -16,6 +16,7 @@ use x11rb::protocol::xproto::{ConnectionExt as _, GrabMode, ModMask};
 use crate::voice::HotkeyBinding;
 
 use super::AssistantWindow;
+use crate::voice_capture::ReleaseLatch;
 
 pub(super) struct HotkeyGuard {
     stop: Arc<AtomicBool>,
@@ -34,6 +35,8 @@ impl Drop for HotkeyGuard {
 pub(super) fn start(
     binding: HotkeyBinding,
     window: slint::Weak<AssistantWindow>,
+    origin: Arc<AtomicBool>,
+    release_latch: Arc<Mutex<Option<ReleaseLatch>>>,
 ) -> Result<HotkeyGuard, Box<dyn Error + Send + Sync>> {
     if std::env::var("XDG_SESSION_TYPE").as_deref() != Ok("x11") {
         return Err("Voice hotkey requires an X11 session".into());
@@ -72,6 +75,7 @@ pub(super) fn start(
                         }
                         pressed = true;
                         let started = Instant::now();
+                        let origin = origin.clone();
                         let _ = window.upgrade_in_event_loop(move |ui| {
                             if !ui.window().is_visible()
                                 && let Err(error) = ui.window().show()
@@ -81,6 +85,10 @@ pub(super) fn start(
                             }
                             if let Ok(id) = super::x11_sticky::window_id(ui.window()) {
                                 let _ = super::x11_sticky::activate(id);
+                            }
+                            if ui.get_voice_muted() {
+                                ui.invoke_focus_input();
+                                return;
                             }
                             if matches!(
                                 ui.get_voice_state().as_str(),
@@ -93,7 +101,9 @@ pub(super) fn start(
                             ) {
                                 ui.invoke_voice_cancel();
                             }
+                            origin.store(true, Ordering::Release);
                             ui.invoke_voice_press();
+                            origin.store(false, Ordering::Release);
                             tracing::debug!(
                                 elapsed_ms = started.elapsed().as_millis(),
                                 "Voice hotkey press handled"
@@ -115,6 +125,9 @@ pub(super) fn start(
                             continue;
                         }
                         pressed = false;
+                        if let Some(latch) = release_latch.lock().unwrap().take() {
+                            latch.release();
+                        }
                         let _ = window.upgrade_in_event_loop(|ui| ui.invoke_voice_release());
                     }
                     Ok(Some(_)) => {}

@@ -5,7 +5,7 @@ component SettingsTextField inherits VerticalLayout {
     in-out property <string> value;
     height: 53px;
     spacing: 3px;
-    Text { text: root.label; color: #c7d0df; font-size: 11px; }
+    Text { text: root.label; color: #efefec; font-size: 11px; }
     LineEdit { text <=> root.value; }
 }
 
@@ -20,9 +20,9 @@ export struct MemoryRow {
 export component AssistantWindow inherits Window {
     title: "Dope Agent";
     width: 460px;
-    height: 420px;
+    height: root.window-height;
     no-frame: true;
-    background: #171a20;
+    background: #1f1f1f;
     always-on-top: root.pinned;
 
     callback submit(string);
@@ -30,6 +30,10 @@ export component AssistantWindow inherits Window {
     callback deny-action();
     callback close-window();
     callback toggle-sticky();
+    callback toggle-voice-mute();
+    callback toggle-window-mode();
+    callback pick-attachment();
+    callback clear-attachment();
     callback focus-input();
     callback load-memory();
     callback more-memory();
@@ -45,6 +49,14 @@ export component AssistantWindow inherits Window {
     in-out property <bool> sticky: false;
     in-out property <bool> sticky-available: false;
     in-out property <bool> sticky-pending: false;
+    in-out property <bool> voice-muted: false;
+    in-out property <bool> window-extended: false;
+    in-out property <length> window-height: 420px;
+    in-out property <[string]> model-options: [];
+    in-out property <string> selected-model: "";
+    in-out property <string> image-path: "";
+    in-out property <string> attachment-name: "";
+    in-out property <bool> picking-attachment: false;
     in-out property <string> status: "";
     in-out property <string> inference-state: "idle";
     in-out property <string> reply: "";
@@ -96,57 +108,46 @@ export component AssistantWindow inherits Window {
         + (root.reply == "" ? "" : "DOPE AGENT\n" + root.reply + "\n\n")
         + (root.voice-preview == "" ? "" : "VOICE PREVIEW (not sent)\n" + root.voice-preview);
 
-    changed reply => { response-scroll.content-y = 0px; }
+    private property <length> composer-height: max(58px, min(130px, input.preferred-height + 40px));
+    private property <bool> follow-transcript: true;
+    changed transcript-text => {
+        if (root.follow-transcript) { scroll-bottom-timer.running = true; }
+    }
+    scroll-bottom-timer := Timer {
+        interval: 1ms;
+        running: false;
+        triggered => {
+            self.running = false;
+            if (root.follow-transcript) {
+                response-scroll.content-y = min(0px, response-scroll.visible-height - response-scroll.content-height);
+            }
+        }
+    }
 
     // The drag area stops before the header controls so they stay clickable.
     WindowMoveArea {
         x: 0px;
         y: 0px;
-        width: root.width - 285px;
-        height: 52px;
-
-        Rectangle {
-            x: 16px;
-            y: 13px;
-            width: 26px;
-            height: 26px;
-            background: #7189d8;
-            border-radius: 7px;
-
-            Text {
-                text: "✦";
-                color: #f2f4f8;
-                font-size: 16px;
-                horizontal-alignment: center;
-                vertical-alignment: center;
-            }
-        }
+        width: root.width - 226px;
+        height: 44px;
 
         Text {
-            x: 52px;
-            y: 9px;
+            x: 14px;
+            y: 12px;
             text: "Dope Agent";
-            color: #f2f4f8;
+            color: #efefec;
             font-size: 14px;
             font-weight: 700;
-        }
-
-        Text {
-            x: 52px;
-            y: 28px;
-            text: "Local assistant";
-            color: #929eaf;
-            font-size: 11px;
         }
     }
 
     Rectangle {
-        x: root.width - 280px;
-        y: 12px;
-        width: 64px;
-        height: 28px;
-        border-radius: 7px;
-        background: root.settings-open ? #7189d8 : (settings-touch.has-hover ? #363d49 : #232833);
+        x: root.width - 220px;
+        y: 6px;
+        width: 32px;
+        height: 32px;
+        border-radius: 3px;
+        background: root.settings-open ? #ff7a1a : (settings-touch.has-hover ? #484848 : #262626);
         accessible-role: button;
         accessible-label: root.settings-open ? "Close settings" : "Open settings";
         accessible-action-default => {
@@ -155,7 +156,7 @@ export component AssistantWindow inherits Window {
                 if (root.settings-open) { root.memory-open = false; root.open-settings(); }
             }
         }
-        Text { text: "Settings"; color: #f2f4f8; font-size: 11px; horizontal-alignment: center; vertical-alignment: center; }
+        Text { text: "⚙"; color: root.settings-open ? #1f1f1f : #efefec; font-size: 17px; horizontal-alignment: center; vertical-alignment: center; }
         settings-touch := TouchArea {
             enabled: root.inference-state != "approval" && !root.settings-busy;
             clicked => {
@@ -166,12 +167,12 @@ export component AssistantWindow inherits Window {
     }
 
     Rectangle {
-        x: root.width - 210px;
-        y: 12px;
-        width: 76px;
-        height: 28px;
-        border-radius: 7px;
-        background: root.memory-open ? #7189d8 : (memory-touch.has-hover ? #363d49 : #232833);
+        x: root.width - 184px;
+        y: 6px;
+        width: 32px;
+        height: 32px;
+        border-radius: 3px;
+        background: root.memory-open ? #ff7a1a : (memory-touch.has-hover ? #484848 : #262626);
         accessible-role: button;
         accessible-label: root.memory-open ? "Close saved memory" : "Inspect saved memory";
         accessible-action-default => {
@@ -183,9 +184,9 @@ export component AssistantWindow inherits Window {
         }
 
         Text {
-            text: "Memory";
-            color: #f2f4f8;
-            font-size: 11px;
+            text: "▤";
+            color: root.memory-open ? #1f1f1f : #efefec;
+            font-size: 18px;
             horizontal-alignment: center;
             vertical-alignment: center;
         }
@@ -201,19 +202,19 @@ export component AssistantWindow inherits Window {
     }
 
     Rectangle {
-        x: root.width - 124px;
-        y: 10px;
+        x: root.width - 148px;
+        y: 6px;
         width: 32px;
         height: 32px;
-        border-radius: 7px;
-        background: root.pinned ? (pin-touch.has-hover ? #8ea3e9 : #7189d8) : (pin-touch.has-hover ? #363d49 : #232833);
+        border-radius: 3px;
+        background: root.pinned ? (pin-touch.has-hover ? #ffb15c : #ff7a1a) : (pin-touch.has-hover ? #484848 : #262626);
         accessible-role: button;
         accessible-label: root.pinned ? "Unpin window" : "Pin window";
         accessible-action-default => { root.pinned = !root.pinned; }
 
         Text {
             text: "📌";
-            color: root.pinned ? #f2f4f8 : #929eaf;
+            color: root.pinned ? #efefec : #b4b4ae;
             font-size: 16px;
             horizontal-alignment: center;
             vertical-alignment: center;
@@ -225,43 +226,66 @@ export component AssistantWindow inherits Window {
     }
 
     Rectangle {
-        x: root.width - 84px;
-        y: 10px;
+        x: root.width - 112px;
+        y: 6px;
         width: 32px;
         height: 32px;
-        border-radius: 7px;
-        background: root.sticky ? (sticky-touch.has-hover ? #8ea3e9 : #7189d8) : (sticky-touch.has-hover && root.sticky-available ? #363d49 : #232833);
+        border-radius: 3px;
+        background: root.voice-muted ? #382c23 : (mute-touch.has-hover ? #484848 : #262626);
         accessible-role: button;
-        accessible-label: !root.sticky-available ? "Sticky unavailable: requires X11" : (root.sticky ? "Disable all workspaces" : "Enable all workspaces");
-        accessible-action-default => { if (root.sticky-available && !root.sticky-pending) { root.toggle-sticky(); } }
+        accessible-label: root.voice-muted ? "Unmute voice mode" : "Mute voice mode";
+        accessible-action-default => { root.toggle-voice-mute(); }
 
         Text {
-            text: "▣";
-            color: root.sticky-available ? #f2f4f8 : #687282;
-            font-size: 17px;
+            text: root.voice-muted ? "🔇" : "🔊";
+            color: root.voice-muted ? #ffb15c : #efefec;
+            font-size: 16px;
             horizontal-alignment: center;
             vertical-alignment: center;
         }
 
-        sticky-touch := TouchArea {
-            enabled: root.sticky-available && !root.sticky-pending;
-            clicked => { root.toggle-sticky(); }
+        mute-touch := TouchArea {
+            clicked => { root.toggle-voice-mute(); }
+        }
+    }
+
+    Rectangle {
+        x: root.width - 76px;
+        y: 6px;
+        width: 32px;
+        height: 32px;
+        border-radius: 3px;
+        background: window-mode-touch.has-hover ? #484848 : #262626;
+        accessible-role: button;
+        accessible-label: root.window-extended ? "Switch to Mini window" : "Switch to Extended window";
+        accessible-action-default => { root.toggle-window-mode(); }
+
+        Text {
+            text: root.window-extended ? "▯" : "▭";
+            color: #efefec;
+            font-size: 19px;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+
+        window-mode-touch := TouchArea {
+            clicked => { root.toggle-window-mode(); }
         }
     }
 
     Rectangle {
         x: root.width - 44px;
-        y: 10px;
+        y: 6px;
         width: 32px;
         height: 32px;
-        border-radius: 7px;
-        background: close-touch.has-hover ? #363d49 : #232833;
+        border-radius: 3px;
+        background: close-touch.has-hover ? #484848 : #262626;
         accessible-role: button;
         accessible-label: "Close Dope Agent";
 
         Text {
             text: "×";
-            color: #929eaf;
+            color: #b4b4ae;
             font-size: 20px;
             horizontal-alignment: center;
             vertical-alignment: center;
@@ -273,14 +297,14 @@ export component AssistantWindow inherits Window {
     }
 
     Rectangle {
-        x: 14px;
-        y: 58px;
-        width: root.width - 28px;
-        height: root.height - 234px;
-        background: #232833;
-        border-color: #363d49;
+        x: 10px;
+        y: 48px;
+        width: root.width - 20px;
+        height: root.height - root.composer-height - (root.inference-state == "approval" ? 159px : 82px);
+        background: #262626;
+        border-color: #484848;
         border-width: 1px;
-        border-radius: 10px;
+        border-radius: 3px;
         clip: true;
 
         if root.reply == "" && root.user-message == "" && root.approval-summary == "" && root.voice-preview == "": VerticalLayout {
@@ -290,31 +314,35 @@ export component AssistantWindow inherits Window {
 
             Text {
                 text: "Ready when you are.";
-                color: #f2f4f8;
+                color: #efefec;
                 font-size: 17px;
                 font-weight: 600;
             }
 
             Text {
                 text: "Ask a question or get help with your computer.";
-                color: #929eaf;
+                color: #b4b4ae;
                 font-size: 12px;
                 wrap: word-wrap;
             }
         }
 
         response-scroll := ScrollView {
-            x: 12px;
-            y: 12px;
-            width: parent.width - 24px;
-            height: parent.height - 24px;
+            x: 10px;
+            y: 10px;
+            width: parent.width - 20px;
+            height: parent.height - 20px;
+            content-height: max(self.visible-height, transcript-input.preferred-height);
+            scrolled => {
+                root.follow-transcript = self.content-y <= self.visible-height - self.content-height + 24px;
+            }
             visible: root.reply != "" || root.user-message != "" || root.approval-summary != "" || root.voice-preview != "";
 
             transcript-input := TextInput {
-                width: parent.width - 12px;
+                width: parent.width - 16px;
                 height: self.preferred-height;
                 text: root.transcript-text;
-                color: #f2f4f8;
+                color: #efefec;
                 font-size: 13px;
                 read-only: true;
                 single-line: false;
@@ -322,64 +350,49 @@ export component AssistantWindow inherits Window {
                 vertical-alignment: top;
             }
         }
+        if response-scroll.content-height > response-scroll.visible-height + 8px
+            && response-scroll.content-y > response-scroll.visible-height - response-scroll.content-height + 8px: Rectangle {
+            x: parent.width - 39px;
+            y: parent.height - 39px;
+            width: 30px;
+            height: 30px;
+            background: #303030;
+            border-color: #777777;
+            border-width: 1px;
+            border-radius: 3px;
+            accessible-role: button;
+            accessible-label: "Scroll transcript to bottom";
+            accessible-action-default => {
+                root.follow-transcript = true;
+                response-scroll.content-y = min(0px, response-scroll.visible-height - response-scroll.content-height);
+            }
+            Text { text: "↓"; color: #efefec; font-size: 18px; horizontal-alignment: center; vertical-alignment: center; }
+            TouchArea { clicked => {
+                root.follow-transcript = true;
+                response-scroll.content-y = min(0px, response-scroll.visible-height - response-scroll.content-height);
+            } }
+        }
     }
 
     if root.inference-state == "approval": HorizontalLayout {
-        x: 14px;
-        y: root.height - 160px;
-        width: root.width - 28px;
-        height: 66px;
+        x: 10px;
+        y: root.height - root.composer-height - 106px;
+        width: root.width - 20px;
+        height: 60px;
         spacing: 8px;
         Button { text: "Deny"; clicked => { root.deny-action(); } }
         Button { text: "Approve once"; clicked => { root.approve-action(); } }
     }
 
-    if root.inference-state != "approval": VerticalLayout {
-        x: 14px;
-        y: root.height - 160px;
-        width: root.width - 28px;
-        height: 66px;
-        spacing: 4px;
-        Rectangle {
-            background: #272c36;
-            border-radius: 5px;
-            height: 30px;
-            if root.read-path == "": Text { text: "Read file path (optional)"; color: #929eaf; font-size: 12px; vertical-alignment: center; x: 8px; }
-        TextInput {
-            single-line: true;
-            text <=> root.read-path;
-            color: #f2f4f8;
-            font-size: 12px;
-            width: parent.width;
-            height: 30px;
-            // A selected path is explicit user input, not a model instruction.
-        }
-        }
-        Rectangle {
-            background: #272c36;
-            border-radius: 5px;
-            height: 30px;
-            if root.write-path == "": Text { text: "Save to .txt or .md path (optional)"; color: #929eaf; font-size: 12px; vertical-alignment: center; x: 8px; }
-        TextInput {
-            single-line: true;
-            text <=> root.write-path;
-            color: #f2f4f8;
-            font-size: 12px;
-            width: parent.width;
-            height: 30px;
-        }
-        }
-    }
-
     if root.memory-open: Rectangle {
-        x: 14px;
-        y: 58px;
-        width: root.width - 28px;
-        height: root.height - 152px;
-        background: #232833;
-        border-color: #363d49;
+        x: 10px;
+        y: 48px;
+        width: root.width - 20px;
+        height: root.height - root.composer-height - 82px;
+        background: #262626;
+        border-color: #484848;
         border-width: 1px;
-        border-radius: 10px;
+        border-radius: 3px;
         clip: true;
 
         HorizontalLayout {
@@ -403,7 +416,7 @@ export component AssistantWindow inherits Window {
             width: parent.width - 16px;
             height: 30px;
             spacing: 5px;
-            Text { text: "Delete #" + root.memory-selected-id + "?"; color: #f2f4f8; font-size: 12px; vertical-alignment: center; }
+            Text { text: "Delete #" + root.memory-selected-id + "?"; color: #efefec; font-size: 12px; vertical-alignment: center; }
             Button { text: "Cancel"; clicked => { root.memory-confirming = false; } }
             Button {
                 text: "Confirm delete";
@@ -418,7 +431,7 @@ export component AssistantWindow inherits Window {
             width: parent.width - 20px;
             height: 18px;
             text: root.memory-busy ? "Loading saved memory..." : root.memory-status;
-            color: #929eaf;
+            color: #b4b4ae;
             font-size: 11px;
             overflow: elide;
         }
@@ -434,22 +447,22 @@ export component AssistantWindow inherits Window {
                 spacing: 4px;
                 for row in root.memory-rows: Rectangle {
                     height: 57px;
-                    background: root.memory-selected-id == row.id ? #3b4968 : #272c36;
+                    background: root.memory-selected-id == row.id ? #382c23 : #303030;
                     border-radius: 5px;
                     Text {
                         x: 7px; y: 3px; width: parent.width - 14px; height: 16px;
                         text: "#" + row.id + "  " + row.created-at + (row.tool-backed ? "  tool" : "");
-                        color: #f2f4f8; font-size: 11px; overflow: elide;
+                        color: #efefec; font-size: 11px; overflow: elide;
                     }
                     Text {
                         x: 7px; y: 20px; width: parent.width - 14px; height: 16px;
                         text: "You: " + row.user-preview;
-                        color: #c7d0df; font-size: 11px; overflow: elide;
+                        color: #efefec; font-size: 11px; overflow: elide;
                     }
                     Text {
                         x: 7px; y: 37px; width: parent.width - 14px; height: 16px;
                         text: "Answer: " + row.answer-preview;
-                        color: #929eaf; font-size: 11px; overflow: elide;
+                        color: #b4b4ae; font-size: 11px; overflow: elide;
                     }
                     TouchArea {
                         clicked => { root.memory-selected-id = row.id; root.memory-confirming = false; }
@@ -460,65 +473,131 @@ export component AssistantWindow inherits Window {
     }
 
     Text {
-        x: 18px;
-        y: root.height - 84px;
-        width: root.width - 36px;
+        x: 14px;
+        y: root.height - root.composer-height - 30px;
+        width: root.attachment-name == "" ? root.width - 28px : root.width - 190px;
         height: 19px;
-        text: root.voice-state == "settling" ? root.voice-status : (root.inference-state == "approval" ? "Approve or deny this exact action (expires in 60s)" : (root.voice-state == "listening" ? "Listening... release to send" : (root.voice-state == "transcribing" ? "Transcribing..." : (root.voice-state == "synthesizing" || root.voice-state == "speaking" ? root.voice-status : (root.inference-state == "processing" ? "Waiting for the agent response..." : (root.voice-status != "" ? root.voice-status : root.status))))));
-        color: root.voice-state == "error" || root.inference-state == "error" ? #f1a5a5 : #929eaf;
+        text: root.voice-state == "settling" ? root.voice-status : (root.inference-state == "approval" ? "Approve or deny this exact action (expires in 60s)" : (root.voice-state == "listening" ? "Listening... release to send" : (root.voice-state == "transcribing" ? "Transcribing..." : (root.voice-state == "synthesizing" || root.voice-state == "speaking" ? root.voice-status : (root.inference-state == "processing" ? "Processing…" : (root.voice-status != "" ? root.voice-status : root.status))))));
+        color: root.voice-state == "error" || root.inference-state == "error" ? #efa0a0 : #b4b4ae;
         font-size: 11px;
         vertical-alignment: center;
         overflow: elide;
     }
 
+    if root.attachment-name != "": Text {
+        x: root.width - 184px;
+        y: root.height - root.composer-height - 30px;
+        width: 152px;
+        height: 19px;
+        text: "Attached: " + root.attachment-name;
+        color: #ffb15c;
+        font-size: 11px;
+        overflow: elide;
+        vertical-alignment: center;
+    }
+
+    if root.attachment-name != "": Rectangle {
+        x: root.width - 29px;
+        y: root.height - root.composer-height - 28px;
+        width: 16px;
+        height: 16px;
+        background: #383838;
+        accessible-role: button;
+        accessible-label: "Remove attached file";
+        accessible-action-default => { root.clear-attachment(); }
+        Text { text: "×"; color: #efefec; font-size: 14px; horizontal-alignment: center; vertical-alignment: center; }
+        TouchArea { clicked => { root.clear-attachment(); } }
+    }
+
     Rectangle {
-        x: 14px;
-        y: root.height - 60px;
-        width: root.width - 28px;
-        height: 46px;
-        background: #272c36;
-        border-color: #363d49;
+        x: 10px;
+        y: root.height - root.composer-height - 10px;
+        width: root.width - 20px;
+        height: root.composer-height;
+        background: #303030;
+        border-color: #484848;
         border-width: 1px;
-        border-radius: 9px;
+        border-radius: 3px;
 
         if input.text == "": Text {
             x: 14px;
-            width: parent.width - 112px;
-            height: parent.height;
+            width: parent.width - 40px;
+            height: parent.height - 40px;
+            y: 6px;
             text: "Ask anything...";
-            color: #929eaf;
+            color: #b4b4ae;
             font-size: 13px;
-            vertical-alignment: center;
+            vertical-alignment: top;
         }
 
-        input := TextInput {
+        composer-scroll := ScrollView {
             x: 14px;
-            width: parent.width - 112px;
-            height: parent.height;
-            color: #f2f4f8;
-            font-size: 13px;
-            single-line: true;
-            vertical-alignment: center;
-            accepted => {
-                if (self.text != "" && root.inference-state != "processing" && root.inference-state != "approval" && root.inference-state != "settling") {
-                    root.submit(self.text);
-                    self.text = "";
+            width: parent.width - 28px;
+            height: parent.height - 40px;
+            y: 6px;
+            content-height: max(self.visible-height, input.preferred-height);
+
+            input := TextInput {
+                width: parent.width - 12px;
+                height: max(self.preferred-height, composer-scroll.visible-height);
+                color: #efefec;
+                font-size: 13px;
+                single-line: false;
+                wrap: word-wrap;
+                vertical-alignment: top;
+                key-pressed(event) => {
+                    if (event.text == Key.Return && !event.modifiers.shift) {
+                        if (self.text != "" && root.inference-state != "processing" && root.inference-state != "approval" && root.inference-state != "settling") {
+                            root.submit(self.text);
+                            self.text = "";
+                        }
+                        return accept;
+                    }
+                    return reject;
                 }
             }
         }
 
         Rectangle {
-            x: parent.width - 82px;
-            y: 7px;
-            width: 32px;
-            height: 32px;
-            border-radius: 7px;
-            background: root.voice-state == "listening" ? #b14f55 : (voice-touch.has-hover && root.voice-available ? #8ea3e9 : #363d49);
+            x: 8px;
+            y: parent.height - 30px;
+            width: 24px;
+            height: 24px;
+            border-radius: 5px;
+            background: root.attachment-name != "" ? #ff7a1a : (attachment-touch.has-hover ? #484848 : #383838);
             accessible-role: button;
-            accessible-label: !root.voice-available ? "Voice unavailable" : (root.voice-state == "listening" ? "Finish recording" : (root.voice-state == "transcribing" || root.voice-state == "thinking" || root.voice-state == "synthesizing" || root.voice-state == "speaking" ? "Stop voice" : (root.voice-state == "settling" ? "Check agent settlement" : "Start listening")));
+            accessible-label: root.picking-attachment ? "File picker open" : "Attach a file or image";
+            accessible-action-default => { if (!root.picking-attachment) { root.pick-attachment(); } }
+            Text { text: "+"; color: root.attachment-name != "" ? #1f1f1f : #efefec; font-size: 18px; horizontal-alignment: center; vertical-alignment: center; }
+            attachment-touch := TouchArea {
+                enabled: !root.picking-attachment;
+                clicked => { root.pick-attachment(); }
+            }
+        }
+
+        ComboBox {
+            x: 40px;
+            y: parent.height - 30px;
+            width: parent.width - (root.voice-muted ? 78px : 110px);
+            height: 24px;
+            model: root.model-options;
+            current-value <=> root.selected-model;
+            enabled: root.model-options.length > 0 && root.inference-state != "processing" && root.inference-state != "approval" && root.inference-state != "settling";
+            accessible-label: "Model for next response";
+        }
+
+        if !root.voice-muted: Rectangle {
+            x: parent.width - 62px;
+            y: parent.height - 30px;
+            width: 24px;
+            height: 24px;
+            border-radius: 5px;
+            background: root.voice-state == "starting" || root.voice-state == "listening" ? #c75100 : (voice-touch.has-hover && root.voice-available ? #ffb15c : #484848);
+            accessible-role: button;
+            accessible-label: !root.voice-available ? "Voice unavailable" : (root.voice-state == "starting" ? "Release voice control" : (root.voice-state == "listening" ? "Finish recording" : (root.voice-state == "transcribing" || root.voice-state == "thinking" || root.voice-state == "synthesizing" || root.voice-state == "speaking" ? "Stop voice" : (root.voice-state == "settling" ? "Check agent settlement" : "Start listening"))));
             accessible-action-default => {
                 if (voice-touch.enabled) {
-                    if (root.voice-state == "listening") { root.voice-release(); }
+                    if (root.voice-state == "starting" || root.voice-state == "listening") { root.voice-release(); }
                     else if (root.voice-state == "transcribing" || root.voice-state == "thinking" || root.voice-state == "synthesizing" || root.voice-state == "speaking" || root.voice-state == "settling") { root.voice-cancel(); }
                     else { root.voice-press(); }
                 }
@@ -526,20 +605,20 @@ export component AssistantWindow inherits Window {
 
             Text {
                 text: "🎙";
-                color: root.voice-available ? #f2f4f8 : #687282;
-                font-size: 16px;
+                color: root.voice-available ? (voice-touch.has-hover ? #1f1f1f : #efefec) : #8d8d88;
+                font-size: 13px;
                 horizontal-alignment: center;
                 vertical-alignment: center;
             }
 
             voice-touch := TouchArea {
-                enabled: root.voice-available && ((root.inference-state != "processing" && root.inference-state != "approval" && root.inference-state != "settling") || root.voice-state == "thinking" || root.voice-state == "synthesizing" || root.voice-state == "speaking" || root.voice-state == "settling");
+                enabled: root.voice-available && !root.voice-muted && ((root.inference-state != "processing" && root.inference-state != "approval" && root.inference-state != "settling") || root.voice-state == "thinking" || root.voice-state == "synthesizing" || root.voice-state == "speaking" || root.voice-state == "settling");
                 pointer-event(event) => {
                     if (event.kind == PointerEventKind.down) {
                         if (root.voice-state == "transcribing" || root.voice-state == "thinking" || root.voice-state == "synthesizing" || root.voice-state == "speaking" || root.voice-state == "settling") { root.voice-cancel(); }
                         else { root.voice-press(); }
                     } else if (event.kind == PointerEventKind.up) {
-                        if (root.voice-state == "listening") { root.voice-release(); }
+                        if (root.voice-state == "starting" || root.voice-state == "listening") { root.voice-release(); }
                     } else if (event.kind == PointerEventKind.cancel) {
                         root.voice-cancel();
                     }
@@ -548,19 +627,19 @@ export component AssistantWindow inherits Window {
         }
 
         Rectangle {
-            x: parent.width - 42px;
-            y: 7px;
-            width: 32px;
-            height: 32px;
-            border-radius: 7px;
-            background: root.inference-state == "processing" || root.inference-state == "settling" ? #363d49 : (send-touch.has-hover ? #8ea3e9 : #7189d8);
+            x: parent.width - 30px;
+            y: parent.height - 30px;
+            width: 24px;
+            height: 24px;
+            border-radius: 5px;
+            background: root.inference-state == "processing" || root.inference-state == "settling" ? #484848 : (send-touch.has-hover ? #ffb15c : #ff7a1a);
             accessible-role: button;
             accessible-label: root.inference-state == "processing" || root.inference-state == "approval" || root.inference-state == "settling" ? "Waiting for response" : "Send message";
 
             Text {
                 text: "↑";
-                color: #f2f4f8;
-                font-size: 19px;
+                color: root.inference-state == "processing" || root.inference-state == "settling" ? #b4b4ae : #1f1f1f;
+                font-size: 16px;
                 horizontal-alignment: center;
                 vertical-alignment: center;
             }
@@ -578,61 +657,73 @@ export component AssistantWindow inherits Window {
     }
 
     if root.settings-open: Rectangle {
-        x: 14px;
-        y: 58px;
-        width: root.width - 28px;
-        height: root.height - 72px;
-        background: #232833;
-        border-color: #363d49;
+        x: 10px;
+        y: 48px;
+        width: root.width - 20px;
+        height: root.height - 58px;
+        background: #262626;
+        border-color: #484848;
         border-width: 1px;
-        border-radius: 10px;
+        border-radius: 3px;
         clip: true;
 
         Text {
             x: 12px; y: 8px; width: parent.width - 24px; height: 20px;
-            text: "Settings"; color: #f2f4f8; font-size: 15px; font-weight: 600;
+            text: "Settings"; color: #efefec; font-size: 15px; font-weight: 600;
         }
         ScrollView {
             x: 12px; y: 33px; width: parent.width - 24px; height: parent.height - 94px;
             VerticalLayout {
                 width: parent.width - 8px;
                 spacing: 6px;
-                Text { text: "Audio"; color: #f2f4f8; font-size: 13px; font-weight: 600; height: 22px; }
+                Text { text: "Desktop"; color: #efefec; font-size: 13px; font-weight: 600; height: 22px; }
+                Button {
+                    text: root.sticky ? "All workspaces: on" : "All workspaces: off";
+                    enabled: root.sticky-available && !root.sticky-pending;
+                    clicked => { root.toggle-sticky(); }
+                }
+                Text { text: root.sticky-available ? "Keep this window visible on every workspace." : "All workspaces requires X11."; color: #b4b4ae; font-size: 11px; height: 22px; }
+                Text { text: "Optional file access for the next request"; color: #efefec; font-size: 13px; font-weight: 600; height: 22px; }
+                SettingsTextField { label: "Read file path"; value <=> root.read-path; }
+                SettingsTextField { label: "Save to .txt or .md path"; value <=> root.write-path; }
+                Text { text: "Paths grant access only for the next request, then clear."; color: #b4b4ae; font-size: 11px; height: 30px; wrap: word-wrap; }
+                Text { text: "Audio"; color: #efefec; font-size: 13px; font-weight: 600; height: 22px; }
                 CheckBox { text: "Enable push-to-talk voice"; checked <=> root.settings-voice-enabled; }
-                Text { text: "Speech source"; color: #c7d0df; font-size: 11px; height: 18px; }
+                Text { text: "Speech source"; color: #efefec; font-size: 11px; height: 18px; }
                 ComboBox { model: ["Bundled Balanced", "External Voice Lab", "Mixed (preserve)"]; current-value <=> root.settings-speech-source; }
-                Text { text: root.settings-speech-status; color: #929eaf; font-size: 11px; height: 84px; wrap: word-wrap; }
-                Text { text: "Microphone"; color: #c7d0df; font-size: 11px; height: 18px; }
+                Text { text: root.settings-speech-status; color: #b4b4ae; font-size: 11px; height: 84px; wrap: word-wrap; }
+                Text { text: "Microphone"; color: #efefec; font-size: 11px; height: 18px; }
                 ComboBox { model: root.settings-input-options; current-value <=> root.settings-audio-input; }
-                Text { text: "Speakers"; color: #c7d0df; font-size: 11px; height: 18px; }
+                Text { text: "Speakers"; color: #efefec; font-size: 11px; height: 18px; }
                 ComboBox { model: root.settings-output-options; current-value <=> root.settings-audio-output; }
-                Text { text: root.settings-device-help; color: #929eaf; font-size: 11px; height: 64px; wrap: word-wrap; }
+                Text { text: root.settings-device-help; color: #b4b4ae; font-size: 11px; height: 64px; wrap: word-wrap; }
                 if root.settings-speech-source != "Bundled Balanced": SettingsTextField { label: "Speech recognition URL"; value <=> root.settings-stt-endpoint; }
                 if root.settings-speech-source != "Bundled Balanced": SettingsTextField { label: "Speech playback URL"; value <=> root.settings-tts-endpoint; }
-                Text { text: "Speech voice"; color: #c7d0df; font-size: 11px; height: 18px; }
+                Text { text: "Speech voice"; color: #efefec; font-size: 11px; height: 18px; }
                 ComboBox { model: ["alba", "anna"]; current-value <=> root.settings-tts-voice; }
                 SettingsTextField { label: "Voice shortcut (off or X11 keycode chord)"; value <=> root.settings-voice-hotkey; }
-                Text { text: "Selected: Moonshine English Small Streaming; Pocket english_18m_2026-10, CPU."; color: #929eaf; font-size: 11px; height: 36px; wrap: word-wrap; }
+                Text { text: "Selected: Moonshine English Small Streaming; Pocket english_18m_2026-10, CPU."; color: #b4b4ae; font-size: 11px; height: 36px; wrap: word-wrap; }
 
-                Text { text: "Local model"; color: #f2f4f8; font-size: 13px; font-weight: 600; height: 22px; }
+                Text { text: "Local model"; color: #efefec; font-size: 13px; font-weight: 600; height: 22px; }
                 SettingsTextField { label: "Loaded model ID"; value <=> root.settings-model; }
                 SettingsTextField { label: "Model server URL"; value <=> root.settings-endpoint; }
-                Text { text: root.settings-reasoning-status; color: #929eaf; font-size: 11px; height: 40px; wrap: word-wrap; }
-                Text { text: "Reasoning for voice stream"; color: #c7d0df; font-size: 11px; height: 18px; }
+                Text { text: root.settings-reasoning-status; color: #b4b4ae; font-size: 11px; height: 40px; wrap: word-wrap; }
+                Text { text: "Reasoning for voice stream"; color: #efefec; font-size: 11px; height: 18px; }
                 ComboBox { model: ["default", "none"]; current-value <=> root.settings-reasoning; }
+                Text { text: "none speaks the first sentence early, then groups two sentences; default waits for the final answer."; color: #b4b4ae; font-size: 11px; height: 42px; wrap: word-wrap; }
                 SettingsTextField { label: "Context tokens"; value <=> root.settings-context-tokens; }
                 SettingsTextField { label: "Output tokens"; value <=> root.settings-output-tokens; }
                 SettingsTextField { label: "Headroom tokens"; value <=> root.settings-headroom-tokens; }
 
-                Text { text: "Memory"; color: #f2f4f8; font-size: 13px; font-weight: 600; height: 22px; }
+                Text { text: "Memory"; color: #efefec; font-size: 13px; font-weight: 600; height: 22px; }
                 CheckBox { text: "Save completed exchanges"; checked <=> root.settings-memory-enabled; }
-                Text { text: "Save applies settings and restarts the agent."; color: #929eaf; font-size: 11px; height: 28px; wrap: word-wrap; }
+                Text { text: "Save applies settings and restarts the agent."; color: #b4b4ae; font-size: 11px; height: 28px; wrap: word-wrap; }
             }
         }
         Text {
             x: 12px; y: parent.height - 57px; width: parent.width - 118px; height: 46px;
             text: root.settings-status;
-            color: #c7d0df; font-size: 11px; wrap: word-wrap; vertical-alignment: center;
+            color: #efefec; font-size: 11px; wrap: word-wrap; vertical-alignment: center;
         }
         Button {
             x: parent.width - 101px; y: parent.height - 49px; width: 88px; height: 32px;

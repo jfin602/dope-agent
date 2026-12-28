@@ -7,12 +7,15 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::rc::Rc;
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use super::{AssistantWindow, hotkey};
 use crate::config::{AgentConfig, AgentPaths, SettingsDraft};
 use crate::protocol::{Request, Response, SpeechRuntimeStatus};
 use crate::voice::VoiceConfig;
+use crate::voice_capture::ReleaseLatch;
 
 fn refresh_observed_status(window: slint::Weak<AssistantWindow>, endpoint: String) {
     let _ = std::thread::Builder::new()
@@ -234,6 +237,8 @@ pub(super) fn install(
     window: &AssistantWindow,
     voice_config: Rc<RefCell<Option<VoiceConfig>>>,
     hotkey_guard: Rc<RefCell<Option<hotkey::HotkeyGuard>>>,
+    hotkey_origin: Arc<AtomicBool>,
+    hotkey_release: Arc<Mutex<Option<ReleaseLatch>>>,
 ) {
     let applied_window = window.as_weak();
     window.on_settings_restart_finished(move |restarted, error| {
@@ -266,7 +271,12 @@ pub(super) fn install(
         ui.set_voice_status("".into());
         hotkey_guard.borrow_mut().take();
         if let Some(binding) = enabled.then(|| config.hotkey()).flatten() {
-            match hotkey::start(binding, ui.as_weak()) {
+            match hotkey::start(
+                binding,
+                ui.as_weak(),
+                hotkey_origin.clone(),
+                hotkey_release.clone(),
+            ) {
                 Ok(guard) => *hotkey_guard.borrow_mut() = Some(guard),
                 Err(error) => {
                     ui.set_voice_status(format!("Voice hotkey unavailable: {error}").into());
@@ -274,6 +284,7 @@ pub(super) fn install(
             }
         }
         ui.set_settings_status("Saved and applied. Agent restarted.".into());
+        super::refresh_models(ui.as_weak());
         refresh_observed_status(
             ui.as_weak(),
             AgentPaths::new()

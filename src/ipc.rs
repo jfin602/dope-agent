@@ -270,6 +270,11 @@ fn handle_client(
                 }
             }
 
+            Ok(Request::Models) => Response::Models {
+                configured: config.model.clone(),
+                available: crate::inference::models(&config),
+            },
+
             Ok(Request::CancelTurn { turn_id }) => Response::TurnStatus {
                 turn_id,
                 state: crate::inference::cancel_turn(turn_id),
@@ -393,12 +398,18 @@ fn handle_client(
                 prompt,
                 read_path,
                 write_path,
+                model,
+                image_path,
             }) => {
-                match crate::inference::ask_selected(
+                match crate::inference::ask_selected_context(
                     &config,
                     &prompt,
-                    read_path.as_deref().map(Path::new),
-                    write_path.as_deref().map(Path::new),
+                    crate::inference::TurnSelection {
+                        read_path: read_path.as_deref().map(Path::new),
+                        write_path: write_path.as_deref().map(Path::new),
+                        model: model.as_deref(),
+                        image_path: image_path.as_deref().map(Path::new),
+                    },
                     &mut |summary| approval(&mut stream, summary),
                 ) {
                     Ok(text) => Response::Message { text },
@@ -413,6 +424,8 @@ fn handle_client(
                 prompt,
                 read_path,
                 write_path,
+                model,
+                image_path,
             }) => {
                 if turn_id == 0 {
                     Response::Error {
@@ -425,8 +438,12 @@ fn handle_client(
                         &config,
                         turn_id,
                         &prompt,
-                        read_path.as_deref(),
-                        write_path.as_deref(),
+                        crate::inference::TurnSelection {
+                            read_path: read_path.as_deref().map(Path::new),
+                            write_path: write_path.as_deref().map(Path::new),
+                            model: model.as_deref(),
+                            image_path: image_path.as_deref().map(Path::new),
+                        },
                     );
                 }
             }
@@ -523,19 +540,17 @@ fn stream_ask(
     config: &AgentConfig,
     turn_id: u64,
     prompt: &str,
-    read_path: Option<&str>,
-    write_path: Option<&str>,
+    selection: crate::inference::TurnSelection<'_>,
 ) -> io::Result<()> {
     let wire = RefCell::new(stream);
     let next = Cell::new(0_u64);
     let started = Instant::now();
     let first_answer = Cell::new(false);
-    let result = crate::inference::ask_selected_stream(
+    let result = crate::inference::ask_selected_stream_context(
         config,
         turn_id,
         prompt,
-        read_path.map(Path::new),
-        write_path.map(Path::new),
+        selection,
         &mut |summary| approval(&mut wire.borrow_mut(), summary),
         &mut |text| {
             if !first_answer.replace(true) {
@@ -858,6 +873,8 @@ mod tests {
                 prompt: "test".into(),
                 read_path: None,
                 write_path: None,
+                model: None,
+                image_path: None,
             },
             &path,
             &mut |_, _| panic!("No approval expected"),
@@ -914,6 +931,8 @@ mod tests {
                 prompt: "test".into(),
                 read_path: None,
                 write_path: None,
+                model: None,
+                image_path: None,
             },
             &path,
             &mut |_, summary| {
@@ -956,6 +975,8 @@ mod tests {
                 prompt: "test".into(),
                 read_path: None,
                 write_path: None,
+                model: None,
+                image_path: None,
             },
             &path,
             &mut |_, _| panic!("No approval expected"),

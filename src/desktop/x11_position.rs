@@ -40,6 +40,27 @@ impl Area {
 }
 
 pub(super) fn initial_position(width: u32, height: u32) -> Result<PhysicalPosition> {
+    let (area, _) = selected_area(width, height)?;
+    area.position(width as i32, height as i32)
+        .ok_or_else(|| "Assistant window does not fit on the selected monitor".into())
+}
+
+pub(super) fn extended_geometry(width: u32, mini_height: u32) -> Result<(PhysicalPosition, u32)> {
+    let (area, monitor_height) = selected_area(width, mini_height)?;
+    let height = extended_height(monitor_height, area.height, mini_height as i32)
+        .ok_or("Not enough screen space for Extended mode")?;
+    let position = area
+        .position(width as i32, height)
+        .ok_or("Assistant window does not fit on the selected monitor")?;
+    Ok((position, height as u32))
+}
+
+fn extended_height(monitor_height: i32, area_height: i32, mini_height: i32) -> Option<i32> {
+    let height = (monitor_height * 3 / 4).min(area_height);
+    (height > mini_height).then_some(height)
+}
+
+fn selected_area(width: u32, height: u32) -> Result<(Area, i32)> {
     let (conn, screen_number) = x11rb::connect(None)?;
     let root = conn.setup().roots[screen_number].root;
     let monitors = conn.randr_get_monitors(root, true)?.reply()?.monitors;
@@ -106,14 +127,19 @@ pub(super) fn initial_position(width: u32, height: u32) -> Result<PhysicalPositi
     .filter(|area| area.width >= width as i32 && area.height >= height as i32)
     .unwrap_or(monitor);
 
-    work_area
-        .position(width as i32, height as i32)
-        .ok_or_else(|| "Assistant window does not fit on the selected monitor".into())
+    Ok((work_area, monitor.height))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::Area;
+    use super::{Area, extended_height};
+
+    #[test]
+    fn extended_height_uses_screen_height_with_work_area_limit() {
+        assert_eq!(extended_height(1080, 1040, 420), Some(810));
+        assert_eq!(extended_height(1080, 700, 420), Some(700));
+        assert_eq!(extended_height(500, 480, 420), None);
+    }
 
     #[test]
     fn positions_with_negative_coordinates() {

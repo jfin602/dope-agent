@@ -87,6 +87,21 @@ impl ReadGrant {
         }
         Ok(self.permitted_name.clone())
     }
+
+    pub(crate) fn read_bytes(&mut self, max_bytes: usize) -> io::Result<Vec<u8>> {
+        self.file.seek(SeekFrom::Start(0))?;
+        let mut bytes = Vec::new();
+        (&mut self.file)
+            .take((max_bytes + 1) as u64)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() > max_bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Selected image exceeds 4 MiB",
+            ));
+        }
+        Ok(bytes)
+    }
 }
 
 #[cfg(test)]
