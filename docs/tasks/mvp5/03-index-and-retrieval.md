@@ -6,7 +6,7 @@ Read [root AGENTS.md](../../../AGENTS.md), [context contract](../../CONTEXT.md),
 
 ## Scope
 
-Add transactional rebuildable FTS5 plus metadata/time/scope indexes, parameterized queries, stable ranking, candidate caps, deduplication and source eligibility. Build immutable snapshots within existing budget including tools and output reserve. Support temporal and activity scope, explicit recall and A→B→A; exclude unauthorized/expired/forgotten records, stale tool-backed content and unrelated archives. Keep latest request whole.
+Add transactional rebuildable FTS5 plus metadata/time/scope indexes, parameterized queries, stable ranking, candidate caps, deduplication and source eligibility. Retrieval must be bound to a single active brain/SQLite connection; a project scope within one combined database is **not** a substitute for the future physical per-project stores. See [PROJECTS.md](../../PROJECTS.md). Build immutable snapshots within existing budget including tools and output reserve. Support temporal and activity scope, explicit recall and A→B→A; exclude unauthorized/expired/forgotten records, stale tool-backed content and unrelated archives. Keep latest request whole.
 
 ## Acceptance
 
