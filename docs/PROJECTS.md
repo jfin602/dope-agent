@@ -1,6 +1,6 @@
 # Projects — selected experience and storage contract
 
-**Decision: 2026-12-27. Status: approved design, not implemented.** This document supersedes any earlier Mentor Mode design requiring a separate mode toggle or mixing all project memories in one physical database. The existing \`AGENTS.md\` teaching contract remains in force. See [MENTOR.md](MENTOR.md), [MEMORY.md](MEMORY.md), [CONTEXT.md](CONTEXT.md), [CONFIG.md](CONFIG.md) and [TOOLS.md](TOOLS.md).
+**Decision: 2026-12-27. Status: approved design, not implemented.** This document supersedes any earlier Mentor Mode design requiring a separate mode toggle or mixing all project memories in one physical database. The existing `AGENTS.md` teaching contract remains in force. See [MENTOR.md](MENTOR.md), [MEMORY.md](MEMORY.md), [CONTEXT.md](CONTEXT.md), [CONFIG.md](CONFIG.md) and [TOOLS.md](TOOLS.md).
 
 ## Product behavior
 
@@ -22,7 +22,7 @@ Use the **same versioned SQLite context-engine schema, migrations, indexing, ret
 
 Planned application-owned layout (not present in current source):
 
-\`\`\`text
+```text
 ~/.config/dope-agent/
 ├── config.env
 ├── memory.db                         # GENERAL brain; legacy location retained
@@ -34,11 +34,11 @@ Planned application-owned layout (not present in current source):
 │       ├── project.json
 │       └── memory.db
 └── logs/                             # optional, no raw conversations by default
-\`\`\`
+```
 
-Each stable, random project ID is independent of the display name or folder basename. Never derive database paths from user-supplied names; never place the brain inside the working directory or inside Git; never rename a database when the display name changes. A project manifest/registry holds **only management metadata, not conversation records, summaries or a second memory authority**. Listing projects reads validated manifests; do not use the general assistant's \`memory.db\` as a cross-project index. Root relocation requires explicit user re-link with directory reauthorization; stale paths fail closed.
+Each stable, random project ID is independent of the display name or folder basename. Never derive database paths from user-supplied names; never place the brain inside the working directory or inside Git; never rename a database when the display name changes. A project manifest/registry holds **only management metadata, not conversation records, summaries or a second memory authority**. Listing projects reads validated manifests; do not use the general assistant's `memory.db` as a cross-project index. Root relocation requires explicit user re-link with directory reauthorization; stale paths fail closed.
 
-**Creating a project explicitly opts into that project's persistent brain.** It does not turn on global \`DOPE_MEMORY_ENABLED\`. If general persistence is disabled, the general assistant continues using in-memory-only context per [CONTEXT.md](CONTEXT.md). Project private turns must still use isolated transient context and never write the project's DB. Deleting/unregistering a project must distinguish **remove from list** from **delete private project brain**, with exact confirmation, path display and backup/security-deletion caveats. Never delete the source working directory during project removal.
+**Creating a project explicitly opts into that project's persistent brain.** It does not turn on global `DOPE_MEMORY_ENABLED`. If general persistence is disabled, the general assistant continues using in-memory-only context per [CONTEXT.md](CONTEXT.md). Project private turns must still use isolated transient context and never write the project's DB. Deleting/unregistering a project must distinguish **remove from list** from **delete private project brain**, with exact confirmation, path display and backup/security-deletion caveats. Never delete the source working directory during project removal.
 
 Private ownership/permissions: application directories 0700, each project database and manifest 0600, validated ownership, directory/file identity and symlink safety. Create project manifest and DB with safe recovery/rollback so failures do not produce falsely selectable entries. Do not touch an existing general store or another project's DB during creation, migration or deletion. Unknown/corrupt project schemas fail individually, never silently reset or cascade damage. Use local backups before migrations; independent files reduce accidental mixing but are not encryption or immunity to disk corruption.
 
@@ -47,7 +47,7 @@ Private ownership/permissions: application directories 0700, each project databa
 - Selecting A routes **all** completed user/assistant exchanges, working context, observation-derived eligible records, lesson progress and retrieval/index/inspection to **A only**. Selection B routes all of those to **B only**. General mode targets general only. No global→project or A→B automatic retrieval, summarization, tool-result reuse, prompt contamination or lesson mastery transfer.
 - The same speech/model services and agent daemon are reused; only context/storage identity changes. Do not spawn a local LLM or independent agent daemon per project.
 - Project identity is a trusted Rust-side request/scope value, not an LLM-selected DB path. Bind each turn, command proposal, pending background job and database transaction to immutable **brain ID + scope epoch**. Reject late results from prior selections, including streaming voice replies, capture interpretations, tool approvals and writes.
-- Never keep one independently mutable global five-exchange \`AgentContext\` that spans several brains. Until MVP 5 replaces it, either isolate an in-memory context per selected store with full tests or defer functional project activation; do not label separate DBs isolated while recent messages still leak.
+- Never keep one independently mutable global five-exchange `AgentContext` that spans several brains. Until MVP 5 replaces it, either isolate an in-memory context per selected store with full tests or defer functional project activation; do not label separate DBs isolated while recent messages still leak.
 - Each project's FTS index, durable metadata, evidence links and consolidation jobs remain inside its DB. Cross-project import/transfer (if offered later) is a separate, explicit user-approved export/import operation, never background recall.
 - Memory inspection, forget, backups, retention and deletion apply to the **selected** store and visibly name that project. Stable IDs are unique *within a brain*, so pass project/brain identity with any ID-based IPC operation; never assume an integer record ID is globally unique.
 
@@ -55,17 +55,17 @@ Private ownership/permissions: application directories 0700, each project databa
 
 Selection is itself the explicit action to enter Mentor Mode and confirm bounded reading under the selected working directory; no extra Mentor toggle. It **does not** authorize terminal commands, screen capture, writes outside the existing exact-destination approval policy or arbitrary native actions. The read scope is a securely validated, descriptor-relative subtree, not a prompt hint. Limit read size, per-turn counts, hidden/private content exposure, and watcher/indexing. Show visible grant state and let the user revoke, pause or leave the project.
 
-Terminal is a **separate per-project opt-in**. It starts with validated diagnostic commands (e.g. cargo check/test, git status/diff) with explicit action approval as required. \`current_dir(root)\` only chooses cwd and cannot guarantee confinement. A working terminal needs a verified Linux OS sandbox that exposes the authorized root and a minimal toolchain, hides host home/credentials, restricts network by default, and fails closed if unavailable. Read-only workspace and isolated build output are the initial profile; worktree mutations need separate approval. See [MENTOR.md](MENTOR.md) for detail.
+Terminal is a **separate per-project opt-in**. It starts with validated diagnostic commands (e.g. cargo check/test, git status/diff) with explicit action approval as required. `current_dir(root)` only chooses cwd and cannot guarantee confinement. A working terminal needs a verified Linux OS sandbox that exposes the authorized root and a minimal toolchain, hides host home/credentials, restricts network by default, and fails closed if unavailable. Read-only workspace and isolated build output are the initial profile; worktree mutations need separate approval. See [MENTOR.md](MENTOR.md) for detail.
 
 ## End-to-end acceptance
 
-1. Create Rust Rig with an existing working folder; assert a new private \`projects/<id>/memory.db\` exists and a correct manifest is registered; no DB is created in the Git repository.
+1. Create Rust Rig with an existing working folder; assert a new private `projects/<id>/memory.db` exists and a correct manifest is registered; no DB is created in the Git repository.
 2. Select Rust Rig; header shows "Rust Rig", teacher behavior is active automatically, and memory inspector shows Rust Rig records only.
 3. Create/select another project with identical lesson phrases; model/context/FTS/inspection under project B do **not** reveal A's phrase, even while general assistant memory contains a third phrase.
 4. Switch A → General → B → A; context resumes exactly each store with no old in-flight results, approvals or tool grants following the switch.
 5. Restart daemon; project records survive but workspace grants do not silently resume. Re-select to resume. Unknown/corrupt project DB blocks only that project.
 6. Test long project titles, navigation to Settings/Memory, Pin/Sticky, voice and text, create cancel/error, rename, duplicate root, missing folder, path traversal and symlink swaps.
 7. Terminal cannot execute without separate opt-in; sandbox escape, network and host-secret tests fail closed. No project selection alone enables screen capture.
-8. Deleting one project's brain leaves its source folder, other project brains and general \`memory.db\` unchanged.
+8. Deleting one project's brain leaves its source folder, other project brains and general `memory.db` unchanged.
 
 Treat isolated source tests, live model, native desktop and installed/service qualification as distinct receipts. **No item above is currently claimed passed.**
