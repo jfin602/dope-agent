@@ -1,6 +1,6 @@
 # Agent home and configuration — locked decision
 
-Status: **Approved architectural decision (2026-12-10), with owner-requested memory default updated on 2026-12-27**. `AgentPaths` and optional `config.env` parsing are implemented in `src/config.rs`. The daemon opens a private disk context engine by default; an explicit `DOPE_MEMORY_ENABLED=false` uses SQLite `:memory:` instead. The offline installer creates a bundled voice config for a new profile after payload validation; an existing config is never rewritten by installation. Optional file logs are not implemented.
+Status: **Approved architectural decision (2026-12-10)**. `AgentPaths` and optional `config.env` parsing are implemented in `src/config.rs`. New profiles enable the general SQLite store by default; an explicit `DOPE_MEMORY_ENABLED=false` keeps it off. The offline installer creates a bundled voice config for a new profile after payload validation; an existing config is never rewritten by installation. Optional file logs are not implemented.
 
 ## One persistent agent home
 
@@ -10,7 +10,7 @@ Dope Agent uses **one default persistent home directory** on the supported Linux
 ~/.config/dope-agent/
 ├── config.env       # Optional human- or desktop-edited settings
 ├── memory.db        # General assistant; created only when DOPE_MEMORY_ENABLED=true
-├── projects/        # Planned: only created by explicit project creation
+├── projects/        # Created only by explicit project creation
 │   └── <stable-id>/
 │       ├── project.json  # Project registry metadata, NOT memory
 │       └── memory.db     # This project's private SQLite brain
@@ -21,9 +21,9 @@ This deliberate product choice keeps settings, database and optional logs togeth
 
 `config.env` and the general `memory.db` are **separate files** with different lifecycles, housed under the same parent. Project brains have additional, separate physical `memory.db` files under `projects/<stable-id>/`, never in source working directories. Project creation explicitly consents to project persistence even if the general memory setting is disabled. See [PROJECTS.md](PROJECTS.md). Do not move configuration into SQLite just to eliminate a file, or write transcript records into the env file.
 
-## Planned project-brain path policy (2026-12-27; not implemented)
+## Project-brain path policy (2026-12-27; registry implemented in Mentor integration branch)
 
-User-created projects are registered by stable opaque ID with metadata and their own SQLite store inside the same private agent home, under `projects/<id>/`. The project *working path* is different: it points to an explicitly selected external source directory, which must never contain the project's memory database. Never derive a DB filename from the project name, shell cwd, or editable working path. Project rename leaves ID and DB unchanged. Preserve 0700 directories / 0600 files; reject unsafe paths. Project deletion has separately confirmed registration removal and destructive brain removal, neither of which deletes project source files. General opt-in `DOPE_MEMORY_ENABLED` applies only to the general brain; project creation visibly opts into durable project memory. Private turns remain ephemeral. The current source implements none of this yet.
+User-created projects are registered by stable opaque ID with metadata and their own SQLite store inside the same private agent home, under `projects/<id>/`. The project *working path* is different: it points to an explicitly selected external source directory, which must never contain the project's memory database. A DB filename never comes from the project name, shell cwd, or editable working path. Project rename leaves ID and DB unchanged. The registry validates private 0700 directories / 0600 files and rejects unsafe paths. Unregister preserves the entry for restore; separately confirmed deletion removes only an inactive private brain and never the source folder. Project creation opts into durable project memory independently of the general `DOPE_MEMORY_ENABLED` setting. Selection, project private turns and UI controls remain subsequent Mentor tasks.
 
 ## Runtime files remain separate
 

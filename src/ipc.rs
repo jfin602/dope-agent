@@ -1,4 +1,7 @@
-use crate::protocol::{Decision, MemoryTarget, ObservationAction, Request, Response, StreamEvent};
+use crate::projects::{self, Registry};
+use crate::protocol::{
+    Decision, MemoryTarget, ObservationAction, ProjectEntry, Request, Response, StreamEvent,
+};
 use crate::speech_ipc::SpeechShared;
 
 use std::cell::{Cell, RefCell};
@@ -274,6 +277,217 @@ impl Drop for IpcServer {
     }
 }
 
+fn project_registry(config: &AgentConfig) -> io::Result<Registry> {
+    let home = config
+        .memory_path
+        .parent()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Agent home is missing"))?;
+    Ok(Registry::new(home.to_path_buf()))
+}
+
+fn project_entry(registry: &Registry, project: projects::Project) -> io::Result<ProjectEntry> {
+    let root = project
+        .root
+        .to_str()
+        .ok_or_else(|| io::Error::other("Project root is not UTF-8"))?;
+    let database = registry.database_path(&project.id)?;
+    let database = database
+        .to_str()
+        .ok_or_else(|| io::Error::other("Project database path is not UTF-8"))?;
+    Ok(ProjectEntry {
+        id: project.id,
+        name: project.name,
+        root: root.into(),
+        database_path: database.into(),
+        active: project.active,
+    })
+}
+
+fn project_confirmation(stream: &mut UnixStream, summary: &str) -> io::Result<()> {
+    if approval(stream, summary)? {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Project change was not confirmed",
+        ))
+    }
+}
+
+/// Management requests never select a project. Confirmation is completed
+/// before taking the registry lock, then paths and metadata are revalidated.
+fn handle_project_request(
+    config: &AgentConfig,
+    stream: &mut UnixStream,
+    request: Request,
+) -> io::Result<Response> {
+    let registry = project_registry(config)?;
+    match request {
+        Request::ProjectList { after_id } => {
+            let (projects, next_after_id, invalid_ids) = registry.list_page(after_id.as_deref())?;
+            let entries = projects
+                .into_iter()
+                .map(|project| project_entry(&registry, project))
+                .collect::<io::Result<Vec<_>>>()?;
+            Ok(Response::ProjectPage {
+                entries,
+                next_after_id,
+                invalid_ids,
+            })
+        }
+        Request::ProjectCreate { name, root } => {
+            projects::validate_name(&name)?;
+            let root = projects::canonical_source(Path::new(&root))?;
+            let before = fs::metadata(&root)?;
+            let id = registry.new_id()?;
+            let database = registry.database_path(&id)?;
+            project_confirmation(
+                stream,
+                &format!(
+                    "Create project '{name}' for {}. Selecting it later permits bounded reads under this folder; project memory persists at {} even if general memory is off",
+                    root.display(),
+                    database.display(),
+                ),
+            )?;
+            let _lock = projects::MUTATION_LOCK
+                .lock()
+                .map_err(|_| io::Error::other("Project registry lock poisoned"))?;
+            let after = fs::metadata(&root)?;
+            if (before.dev(), before.ino()) != (after.dev(), after.ino()) {
+                return Err(io::Error::other("Project root changed during confirmation"));
+            }
+            let project = registry.create_existing_with_id(&name, &root, &id)?;
+            Ok(Response::ProjectChanged {
+                entry: project_entry(&registry, project)?,
+            })
+        }
+        Request::ProjectCreateNew {
+            name,
+            parent,
+            folder,
+        } => {
+            projects::validate_name(&name)?;
+            projects::validate_folder(&folder)?;
+            let parent = projects::canonical_source(Path::new(&parent))?;
+            let before = fs::metadata(&parent)?;
+            let id = registry.new_id()?;
+            let database = registry.database_path(&id)?;
+            project_confirmation(
+                stream,
+                &format!(
+                    "Create folder {} and project '{name}'. Selecting it later permits bounded reads under that folder; project memory persists at {} even if general memory is off",
+                    parent.join(&folder).display(),
+                    database.display(),
+                ),
+            )?;
+            let _lock = projects::MUTATION_LOCK
+                .lock()
+                .map_err(|_| io::Error::other("Project registry lock poisoned"))?;
+            let after = fs::metadata(&parent)?;
+            if (before.dev(), before.ino()) != (after.dev(), after.ino()) {
+                return Err(io::Error::other(
+                    "Project parent changed during confirmation",
+                ));
+            }
+            let project = registry.create_new_with_id(&name, &parent, &folder, &id)?;
+            Ok(Response::ProjectChanged {
+                entry: project_entry(&registry, project)?,
+            })
+        }
+        Request::ProjectRename { id, name } => {
+            let _lock = projects::MUTATION_LOCK
+                .lock()
+                .map_err(|_| io::Error::other("Project registry lock poisoned"))?;
+            let project = registry.rename(&id, &name)?;
+            Ok(Response::ProjectChanged {
+                entry: project_entry(&registry, project)?,
+            })
+        }
+        Request::ProjectRelink { id, root } => {
+            let project = registry.read(&id)?;
+            let root = projects::canonical_source(Path::new(&root))?;
+            let before = fs::metadata(&root)?;
+            project_confirmation(
+                stream,
+                &format!(
+                    "Re-link project '{}' from {} to {}. A new folder-read confirmation is required on selection",
+                    project.name,
+                    project.root.display(),
+                    root.display(),
+                ),
+            )?;
+            let _lock = projects::MUTATION_LOCK
+                .lock()
+                .map_err(|_| io::Error::other("Project registry lock poisoned"))?;
+            if registry.read(&id)? != project {
+                return Err(io::Error::other("Project changed during confirmation"));
+            }
+            let after = fs::metadata(&root)?;
+            if (before.dev(), before.ino()) != (after.dev(), after.ino()) {
+                return Err(io::Error::other("Project root changed during confirmation"));
+            }
+            let project = registry.relink(&id, &root)?;
+            Ok(Response::ProjectChanged {
+                entry: project_entry(&registry, project)?,
+            })
+        }
+        Request::ProjectUnregister { id } => {
+            let project = registry.read(&id)?;
+            project_confirmation(
+                stream,
+                &format!(
+                    "Unregister project '{}' ({}); its private brain and source folder remain",
+                    project.name, project.id,
+                ),
+            )?;
+            let _lock = projects::MUTATION_LOCK
+                .lock()
+                .map_err(|_| io::Error::other("Project registry lock poisoned"))?;
+            if registry.read(&id)? != project {
+                return Err(io::Error::other("Project changed during confirmation"));
+            }
+            let project = registry.set_active(&id, false)?;
+            Ok(Response::ProjectChanged {
+                entry: project_entry(&registry, project)?,
+            })
+        }
+        Request::ProjectRestore { id } => {
+            let _lock = projects::MUTATION_LOCK
+                .lock()
+                .map_err(|_| io::Error::other("Project registry lock poisoned"))?;
+            let project = registry.set_active(&id, true)?;
+            Ok(Response::ProjectChanged {
+                entry: project_entry(&registry, project)?,
+            })
+        }
+        Request::ProjectDeleteBrain { id } => {
+            let project = registry.read(&id)?;
+            let database = registry.database_path(&id)?;
+            project_confirmation(
+                stream,
+                &format!(
+                    "Delete inactive project '{}' and its private brain at {}; source folder {} remains. Backups may retain old records",
+                    project.name,
+                    database.display(),
+                    project.root.display(),
+                ),
+            )?;
+            let _lock = projects::MUTATION_LOCK
+                .lock()
+                .map_err(|_| io::Error::other("Project registry lock poisoned"))?;
+            if registry.read(&id)? != project {
+                return Err(io::Error::other("Project changed during confirmation"));
+            }
+            registry.delete_brain(&id)?;
+            Ok(Response::ProjectDeleted { id })
+        }
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Not a project request",
+        )),
+    }
+}
+
 fn handle_client(
     mut stream: UnixStream,
     started: Instant,
@@ -328,6 +542,22 @@ fn handle_client(
             Ok(Request::Models) => Response::Models {
                 configured: config.model.clone(),
                 available: crate::inference::models(&config),
+            },
+
+            Ok(
+                request @ (Request::ProjectList { .. }
+                | Request::ProjectCreate { .. }
+                | Request::ProjectCreateNew { .. }
+                | Request::ProjectRename { .. }
+                | Request::ProjectRelink { .. }
+                | Request::ProjectUnregister { .. }
+                | Request::ProjectRestore { .. }
+                | Request::ProjectDeleteBrain { .. }),
+            ) => match handle_project_request(&config, &mut stream, request) {
+                Ok(response) => response,
+                Err(error) => Response::Error {
+                    message: format!("Project operation failed: {error}"),
+                },
             },
 
             Ok(Request::ObservationChange {
@@ -1392,7 +1622,12 @@ fn request_at_with_approval(
         | Request::MemoryDormantDelete { .. }
         | Request::MemoryClear
         | Request::MemoryDeleteAll { .. }
-        | Request::MemoryReuse { .. } => Duration::from_secs(180),
+        | Request::MemoryReuse { .. }
+        | Request::ProjectCreate { .. }
+        | Request::ProjectCreateNew { .. }
+        | Request::ProjectRelink { .. }
+        | Request::ProjectUnregister { .. }
+        | Request::ProjectDeleteBrain { .. } => Duration::from_secs(180),
         Request::ObservationChange {
             action: ObservationAction::Grant { .. },
             ..
@@ -1850,6 +2085,77 @@ mod tests {
             )),
             context_started: true,
         })
+    }
+
+    #[test]
+    fn project_ipc_requires_exact_confirmation_and_preserves_general_and_source_files() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let config_parent = temp.path().join(".config");
+        fs::create_dir(&config_parent).unwrap();
+        fs::set_permissions(&config_parent, fs::Permissions::from_mode(0o700)).unwrap();
+        let home = config_parent.join("dope-agent");
+        let source = temp.path().join("owner-project");
+        fs::create_dir(&source).unwrap();
+        fs::set_permissions(&source, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(source.join("main.rs"), "owner source").unwrap();
+        let mut config = Arc::try_unwrap(test_config()).ok().unwrap();
+        config.memory_path = home.join("memory.db");
+        let server = RunningServer::with_config(Arc::new(config));
+        let create = Request::ProjectCreate {
+            name: "Rust Lessons".into(),
+            root: source.to_str().unwrap().into(),
+        };
+        let denied = request_at_with_approval(&create, &server.socket.path, &mut |_, summary| {
+            assert!(summary.contains("bounded reads"));
+            Ok(false)
+        })
+        .unwrap();
+        assert!(matches!(denied, Response::Error { .. }));
+        assert!(!home.exists());
+
+        fs::create_dir(&home).unwrap();
+        fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(home.join("memory.db"), b"untouched general store").unwrap();
+        let general_before = fs::read(home.join("memory.db")).unwrap();
+        let created = request_at_with_approval(&create, &server.socket.path, &mut |_, summary| {
+            assert!(summary.contains(source.to_str().unwrap()));
+            assert!(summary.contains("projects/"));
+            assert!(summary.contains("even if general memory is off"));
+            Ok(true)
+        })
+        .unwrap();
+        let Response::ProjectChanged { entry } = created else {
+            panic!("project not created: {created:?}");
+        };
+        assert_eq!(entry.name, "Rust Lessons");
+        assert!(std::path::Path::new(&entry.database_path).exists());
+        assert!(!source.join("memory.db").exists());
+        let page = server.request(&Request::ProjectList { after_id: None });
+        assert!(matches!(page, Response::ProjectPage { entries, .. } if entries.len() == 1));
+        let inactive = request_at_with_approval(
+            &Request::ProjectUnregister {
+                id: entry.id.clone(),
+            },
+            &server.socket.path,
+            &mut |_, _| Ok(true),
+        )
+        .unwrap();
+        assert!(matches!(inactive, Response::ProjectChanged { entry } if !entry.active));
+        let deleted = request_at_with_approval(
+            &Request::ProjectDeleteBrain {
+                id: entry.id.clone(),
+            },
+            &server.socket.path,
+            &mut |_, _| Ok(true),
+        )
+        .unwrap();
+        assert_eq!(deleted, Response::ProjectDeleted { id: entry.id });
+        assert_eq!(
+            fs::read_to_string(source.join("main.rs")).unwrap(),
+            "owner source"
+        );
+        assert_eq!(fs::read(home.join("memory.db")).unwrap(), general_before);
     }
 
     fn wav_fixture() -> Vec<u8> {

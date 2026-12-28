@@ -116,6 +116,46 @@ pub enum Request {
         expected_revision: i64,
         expected_epoch: u64,
     },
+    ProjectList {
+        after_id: Option<String>,
+    },
+    ProjectCreate {
+        name: String,
+        root: String,
+    },
+    ProjectCreateNew {
+        name: String,
+        parent: String,
+        folder: String,
+    },
+    ProjectRename {
+        id: String,
+        name: String,
+    },
+    ProjectRelink {
+        id: String,
+        root: String,
+    },
+    ProjectUnregister {
+        id: String,
+    },
+    ProjectRestore {
+        id: String,
+    },
+    ProjectDeleteBrain {
+        id: String,
+    },
+}
+
+/// Management metadata only. Selection and memory routing use a separate
+/// daemon-owned brain identity in later Mentor tasks.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectEntry {
+    pub id: String,
+    pub name: String,
+    pub root: String,
+    pub database_path: String,
+    pub active: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -229,6 +269,17 @@ pub enum Response {
     },
     MemoryReused {
         id: i64,
+    },
+    ProjectPage {
+        entries: Vec<ProjectEntry>,
+        next_after_id: Option<String>,
+        invalid_ids: Vec<String>,
+    },
+    ProjectChanged {
+        entry: ProjectEntry,
+    },
+    ProjectDeleted {
+        id: String,
     },
     Error {
         message: String,

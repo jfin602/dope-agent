@@ -1,6 +1,6 @@
 # Projects — selected experience and storage contract
 
-**Decision: 2026-12-27. Status: approved design, not implemented.** This document supersedes any earlier Mentor Mode design requiring a separate mode toggle or mixing all project memories in one physical database. The existing `AGENTS.md` teaching contract remains in force. See [MENTOR.md](MENTOR.md), [MEMORY.md](MEMORY.md), [CONTEXT.md](CONTEXT.md), [CONFIG.md](CONFIG.md) and [TOOLS.md](TOOLS.md).
+**Decision: 2026-12-27. Status: registry and private brains implemented in the Mentor integration branch; selection, UI and teaching remain planned.** This document supersedes any earlier Mentor Mode design requiring a separate mode toggle or mixing all project memories in one physical database. The existing `AGENTS.md` teaching contract remains in force. See [MENTOR.md](MENTOR.md), [MEMORY.md](MEMORY.md), [CONTEXT.md](CONTEXT.md), [CONFIG.md](CONFIG.md) and [TOOLS.md](TOOLS.md).
 
 ## Product behavior
 
@@ -20,7 +20,7 @@ The selection is daemon-owned, shared by CLI/desktop/voice clients. Dismissing t
 
 Use the **same versioned SQLite context-engine schema, migrations, indexing, retrieval, provenance, retention, inspection/correction/forget and privacy contract** for the general assistant and all projects. **Each brain is its own SQLite database file and own transient context**. Do not build an independent second transcript, vector or teaching-memory system.
 
-Planned application-owned layout (not present in current source):
+Application-owned layout (project directories appear only after explicit registration):
 
 ```text
 ~/.config/dope-agent/
@@ -68,4 +68,4 @@ Terminal is a **separate per-project opt-in**. It starts with validated diagnost
 7. Terminal cannot execute without separate opt-in; sandbox escape, network and host-secret tests fail closed. No project selection alone enables screen capture.
 8. Deleting one project's brain leaves its source folder, other project brains and general `memory.db` unchanged.
 
-Treat isolated source tests, live model, native desktop and installed/service qualification as distinct receipts. **No item above is currently claimed passed.**
+Treat isolated source tests, live model, native desktop and installed/service qualification as distinct receipts. The registry's source fixtures cover creation, private storage, naming, re-link, unregister and deletion. Selection, native desktop flow, live voice and sandboxed diagnostics remain unqualified.

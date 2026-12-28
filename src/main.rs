@@ -12,6 +12,7 @@ mod observation;
 #[allow(dead_code)] // P6 connects this tested intake after the P3/P5 gates.
 mod observation_events;
 mod pocket;
+mod projects;
 mod protocol;
 mod screen_capture;
 mod speech_ipc;
@@ -337,6 +338,60 @@ fn main() -> ExitCode {
                 _ => {
                     eprintln!(
                         "Usage: dope-agent memory list [before-id] | search <query> | inspect <id> | correct <id> <revision> <claim> | delete <id> | clear | delete-all | reuse <id> <revision> | dormant list [before-id] | dormant search <query> | dormant inspect <id> | dormant delete <id> | dormant delete-all"
+                    );
+                    ExitCode::FAILURE
+                }
+            }
+        }
+
+        Some("project") => {
+            let args = env::args().skip(2).collect::<Vec<_>>();
+            match args.as_slice() {
+                [action] if action == "list" => {
+                    commands::ipc_action(Request::ProjectList { after_id: None })
+                }
+                [action, after_id] if action == "list" => {
+                    commands::ipc_action(Request::ProjectList {
+                        after_id: Some(after_id.clone()),
+                    })
+                }
+                [action, name, root] if action == "create" => {
+                    commands::ipc_action(Request::ProjectCreate {
+                        name: name.clone(),
+                        root: root.clone(),
+                    })
+                }
+                [action, name, parent, folder] if action == "create-new" => {
+                    commands::ipc_action(Request::ProjectCreateNew {
+                        name: name.clone(),
+                        parent: parent.clone(),
+                        folder: folder.clone(),
+                    })
+                }
+                [action, id, name] if action == "rename" => {
+                    commands::ipc_action(Request::ProjectRename {
+                        id: id.clone(),
+                        name: name.clone(),
+                    })
+                }
+                [action, id, root] if action == "relink" => {
+                    commands::ipc_action(Request::ProjectRelink {
+                        id: id.clone(),
+                        root: root.clone(),
+                    })
+                }
+                [action, id] if action == "unregister" => {
+                    commands::ipc_action(Request::ProjectUnregister { id: id.clone() })
+                }
+                [action, id] if action == "restore" => {
+                    commands::ipc_action(Request::ProjectRestore { id: id.clone() })
+                }
+                [action, id] if action == "delete-brain" => {
+                    commands::ipc_action(Request::ProjectDeleteBrain { id: id.clone() })
+                }
+                _ => {
+                    eprintln!(
+                        "Usage: dope-agent project list [after-id] | create <name> <absolute-root> | create-new <name> <absolute-parent> <folder> | rename <id> <name> | relink <id> <absolute-root> | unregister <id> | restore <id> | delete-brain <inactive-id>"
                     );
                     ExitCode::FAILURE
                 }

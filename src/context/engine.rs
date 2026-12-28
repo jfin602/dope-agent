@@ -242,6 +242,40 @@ impl ContextEngine {
         Self::open_inner(path, false)
     }
 
+    /// Validate a registered project's current database without migrating or
+    /// repairing it. Listing projects must remain a read-only operation.
+    pub(crate) fn check_current_at(path: &Path) -> io::Result<()> {
+        let parent = path
+            .parent()
+            .ok_or_else(|| invalid("Database parent is missing"))?;
+        if !path.is_absolute() || path.file_name().is_none() {
+            return Err(invalid("Database path must be absolute"));
+        }
+        check_dir(parent, true)?;
+        if fs::canonicalize(parent)? != parent {
+            return Err(invalid("Database parent contains a symlink"));
+        }
+        for suffix in ["-journal", "-wal", "-shm"] {
+            let mut name = path.as_os_str().to_os_string();
+            name.push(suffix);
+            if let Some(meta) = optional_metadata(Path::new(&name))? {
+                check_private_file(&meta)?;
+                if suffix != "-journal" {
+                    return Err(invalid("Unexpected SQLite WAL sidecar"));
+                }
+            }
+        }
+        check_private_file(&fs::symlink_metadata(path)?)?;
+        let readonly = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(db_error)?;
+        check_capabilities(&readonly)?;
+        if database_version(&readonly)? != VERSION {
+            return Err(invalid("Project brain needs a controlled schema upgrade"));
+        }
+        validate_existing(&readonly)?;
+        validate_v9_index(&readonly)
+    }
+
     fn open_inner(path: &Path, create: bool) -> io::Result<Self> {
         let parent = path
             .parent()

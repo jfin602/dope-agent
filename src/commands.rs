@@ -45,7 +45,27 @@ pub fn ipc_action(request: Request) -> ExitCode {
             ..
         }
     );
+    let project_confirmation = matches!(
+        &request,
+        Request::ProjectCreate { .. }
+            | Request::ProjectCreateNew { .. }
+            | Request::ProjectRelink { .. }
+            | Request::ProjectUnregister { .. }
+            | Request::ProjectDeleteBrain { .. }
+    );
     match crate::ipc::request_with_approval(&request, &mut |_, summary| {
+        if project_confirmation {
+            if !io::stdin().is_terminal() {
+                eprintln!(
+                    "Project creation, re-link and removal require an interactive terminal confirmation."
+                );
+                return Ok(false);
+            }
+            eprint!("{summary}? Type yes to confirm: ");
+            io::stderr().flush()?;
+            let mut answer = String::new();
+            return Ok(io::stdin().read_line(&mut answer)? > 0 && answer.trim() == "yes");
+        }
         if let Some(expected) = &memory_approval {
             if summary != expected || !io::stdin().is_terminal() {
                 eprintln!("Changing stored context requires an interactive terminal confirmation.");
@@ -209,6 +229,52 @@ pub fn ipc_action(request: Request) -> ExitCode {
             revision,
         }) => {
             println!("Correction #{id} (revision {revision}) supersedes #{source_id}.");
+            ExitCode::SUCCESS
+        }
+
+        Ok(Response::ProjectPage {
+            entries,
+            next_after_id,
+            invalid_ids,
+        }) => {
+            if entries.is_empty() {
+                println!("No projects on this page.");
+            }
+            for entry in entries {
+                println!(
+                    "{}  {}{}\n  Root: {}\n  Private brain: {}",
+                    entry.id,
+                    entry.name,
+                    if entry.active { "" } else { " [unregistered]" },
+                    entry.root,
+                    entry.database_path
+                );
+            }
+            for id in invalid_ids {
+                eprintln!("Project entry {id} is invalid and cannot be selected.");
+            }
+            if let Some(id) = next_after_id {
+                println!("More: dope-agent project list {id}");
+            }
+            ExitCode::SUCCESS
+        }
+
+        Ok(Response::ProjectChanged { entry }) => {
+            println!(
+                "Project {}: {}{}\n  Root: {}\n  Private brain: {}",
+                entry.id,
+                entry.name,
+                if entry.active { "" } else { " [unregistered]" },
+                entry.root,
+                entry.database_path
+            );
+            ExitCode::SUCCESS
+        }
+
+        Ok(Response::ProjectDeleted { id }) => {
+            println!(
+                "Deleted private brain for project {id}. Its source folder remains. Backups may retain old records."
+            );
             ExitCode::SUCCESS
         }
 
