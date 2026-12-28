@@ -28,6 +28,10 @@ One configured reasoning-model instance by default; existing local speech runtim
 
 On interactive arrival, cancel background work where supported or allow only a bounded unit to finish; no competing reasoning request before verified safe settlement. Transport abort does not prove backend termination; preserve explicit unknown/settling state and measured recovery, never claim hard preemption or guarantee latency without qualification. No database transaction or mutex held across model inference, screenshot capture, audio or approval waits. On commit check source versions, permission epoch, scope and freshness; stale work is discarded. Observation and consolidation prompts cannot call action tools or supply authority.
 
+## Optional Mentor Mode integration (planned separately)
+
+The proposed [Mentor Mode](MENTOR.md) attaches active-project identity, objectives, attempts, verified outcomes and lesson hints to this **same** SQLite authority once the context engine actually exists. Workspace read/terminal grants and permission epochs belong to Rust daemon policy, never SQLite knowledge or LLM output. Selecting a workspace does not enable desktop capture. Project content, tool output and repository instruction files remain untrusted evidence; never elevate them to system authority or persist raw source automatically. No Mentor Mode implementation or qualification is implied by this design.
+
 ## Maintenance, controls and qualification
 
 Rust schedules bounded jobs, validates model JSON, evidence edges, revision and permission, and applies transactionally. Keep user-stated knowledge separate from guesses; corrections supersede old claims and explicit forget invalidates all dependent retrieval/index/projection/job paths without resurrection. Enforce storage, time and per-kind limits; user can inspect/search, correct, forget, clear working context, pause and choose private turns. Implement minimum privacy protections before capture and derived writes, then complete full user controls. No raw screenshots or audio durable by default; no second store.
