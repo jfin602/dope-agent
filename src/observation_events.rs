@@ -19,6 +19,7 @@ use crate::screen_capture::{Frame, ScreenSource};
 const MAX_EVENT_AGE: Duration = Duration::from_secs(2);
 const MIN_CAPTURE_INTERVAL: Duration = Duration::from_secs(1);
 const MAX_CAPTURE_UNIT: Duration = Duration::from_secs(1);
+const MAX_DISPLAY_CAPTURE_UNIT: Duration = Duration::from_secs(5);
 const MAX_RETRIES: u32 = 2;
 
 /// A source revision identifies a meaningful change in the granted window.
@@ -160,13 +161,21 @@ impl ObservationInbox {
         check_visible: &mut dyn FnMut() -> io::Result<()>,
         acknowledge: &mut dyn FnMut(ObservationPhase) -> io::Result<()>,
     ) -> io::Result<CaptureOutcome> {
+        let limit =
+            if self.pending.as_ref().is_some_and(|pending| {
+                matches!(&pending.event.scope, ObservationScope::Display { .. })
+            }) {
+                MAX_DISPLAY_CAPTURE_UNIT
+            } else {
+                MAX_CAPTURE_UNIT
+            };
         self.capture_with_limit(
             policy,
             source,
             coordinator,
             check_visible,
             acknowledge,
-            MAX_CAPTURE_UNIT,
+            limit,
         )
     }
 

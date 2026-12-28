@@ -1,4 +1,4 @@
-//! Narrow, on-demand X11 window capture. Frames never cross the IPC or storage boundary.
+//! Bounded X11 window or full-display capture. Frames never cross IPC or storage.
 //!
 //! X11 metadata is used to reject accidental target changes; it is not an
 //! authentication mechanism or a reliable way to detect sensitive content.
@@ -21,7 +21,10 @@ use x11rb::x11_utils::TryParse;
 
 pub(crate) const MAX_WIDTH: u16 = 1024;
 pub(crate) const MAX_HEIGHT: u16 = 768;
-pub(crate) const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
+/// The virtual desktop is bounded before X11 allocates its image reply.
+pub(crate) const MAX_FRAME_BYTES: usize = 4096 * 2160 * 4;
+const MAX_DISPLAY_WIDTH: u16 = 4096;
+const MAX_DISPLAY_HEIGHT: u16 = 2160;
 const MAX_CAPTURE_TIME: Duration = Duration::from_secs(5);
 const MAX_X11_SETUP_BYTES: usize = 64 * 1024;
 const MAX_X11_PACKET_BYTES: usize = MAX_FRAME_BYTES + 32;
@@ -427,6 +430,59 @@ fn identify_on(
     })
 }
 
+/// Bind the current X11 virtual desktop. Its root window contains every
+/// connected display, so a changed resolution invalidates an in-flight frame.
+fn identify_root(conn: &impl Connection, root: u32) -> io::Result<WindowIdentity> {
+    let screen = conn
+        .setup()
+        .roots
+        .iter()
+        .find(|screen| screen.root == root)
+        .ok_or_else(|| rejected("X11 display is unavailable"))?;
+    let width = screen.width_in_pixels;
+    let height = screen.height_in_pixels;
+    let format_ok = conn
+        .setup()
+        .pixmap_formats
+        .iter()
+        .any(|format| format.depth == screen.root_depth && format.bits_per_pixel == 32);
+    let visual_ok = screen
+        .allowed_depths
+        .iter()
+        .flat_map(|depth| &depth.visuals)
+        .any(|visual| {
+            visual.visual_id == screen.root_visual
+                && visual.class == VisualClass::TRUE_COLOR
+                && visual.red_mask == 0x00ff0000
+                && visual.green_mask == 0x0000ff00
+                && visual.blue_mask == 0x000000ff
+        });
+    if width == 0
+        || height == 0
+        || width > MAX_DISPLAY_WIDTH
+        || height > MAX_DISPLAY_HEIGHT
+        || screen.root_depth != 24
+        || !format_ok
+        || !visual_ok
+    {
+        return Err(rejected("Full screen exceeds supported capture limits"));
+    }
+    Ok(WindowIdentity {
+        id: root,
+        root,
+        parent: 0,
+        instance: "screen".to_owned(),
+        class: "screen".to_owned(),
+        pid: 0,
+        x: 0,
+        y: 0,
+        width,
+        height,
+        depth: screen.root_depth,
+        visual: screen.root_visual,
+    })
+}
+
 fn connect() -> io::Result<(RustConnection<BoundedStream>, u32)> {
     if std::env::var("XDG_SESSION_TYPE").as_deref() != Ok("x11") {
         return Err(io::Error::new(
@@ -466,13 +522,23 @@ fn connect() -> io::Result<(RustConnection<BoundedStream>, u32)> {
 impl ScreenSource for X11Source {
     fn identify(&self, id: u32, excluded: &[String]) -> io::Result<WindowIdentity> {
         let (conn, root) = connect()?;
+        if id == 0 || id == root {
+            return identify_root(&conn, root);
+        }
         identify_on(&conn, root, id, excluded)
     }
 
     fn capture(&self, baseline: &WindowIdentity, excluded: &[String]) -> io::Result<Frame> {
         let started = Instant::now();
         let (conn, root) = connect()?;
-        if identify_on(&conn, root, baseline.id, excluded)? != *baseline {
+        let identify = || {
+            if baseline.id == root {
+                identify_root(&conn, root)
+            } else {
+                identify_on(&conn, root, baseline.id, excluded)
+            }
+        };
+        if identify()? != *baseline {
             return Err(rejected("Selected window changed before capture"));
         }
         let raw = conn
@@ -497,7 +563,7 @@ impl ScreenSource for X11Source {
         let reply = x11rb::protocol::xproto::GetImageReply::try_parse(&raw)
             .map_err(x11_error)?
             .0;
-        if identify_on(&conn, root, baseline.id, excluded)? != *baseline
+        if identify()? != *baseline
             || reply.depth != baseline.depth
             || reply.visual != baseline.visual
             || started.elapsed() > MAX_CAPTURE_TIME
@@ -564,6 +630,31 @@ mod bounded_transport_tests {
     use super::*;
     use std::io::Write;
     use std::os::unix::net::UnixStream;
+
+    #[test]
+    #[ignore = "requires a local X11 desktop; reads display metadata only"]
+    fn full_display_identity_is_bounded_without_reading_pixels() {
+        let identity = X11Source.identify(0, &[]).unwrap();
+        assert_eq!(identity.id, identity.root);
+        assert!(identity.width > 0 && identity.height > 0);
+        assert!(identity.width <= MAX_DISPLAY_WIDTH && identity.height <= MAX_DISPLAY_HEIGHT);
+    }
+
+    #[test]
+    #[ignore = "requires an isolated synthetic X11 display"]
+    fn synthetic_full_display_capture_has_complete_pixels() {
+        assert_eq!(
+            std::env::var("DOPE_TEST_SYNTHETIC_DISPLAY").as_deref(),
+            Ok("1")
+        );
+        let identity = X11Source.identify(0, &[]).unwrap();
+        let frame = X11Source.capture(&identity, &[]).unwrap();
+        assert_eq!(frame.identity, identity);
+        assert_eq!(
+            frame.bytes.len(),
+            usize::from(identity.width) * usize::from(identity.height) * 4
+        );
+    }
 
     fn pair() -> (BoundedStream, UnixStream) {
         let (client, server) = UnixStream::pair().unwrap();

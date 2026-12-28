@@ -1,10 +1,12 @@
-//! Daemon-owned, restart-off observation consent. No model or client state grants capture.
+//! Daemon-owned screen permission. A saved Settings checkbox can arm the full
+//! display at startup; no model output or request can grant capture.
 //!
 //! Every effective change advances an unpredictable per-process epoch. A turn keeps a
 //! lease and checks it again around slow capture and provider work. The lock is held
 //! only for these small transitions, never across I/O.
 
 use std::fs::File;
+use std::hash::{Hash, Hasher};
 use std::io::{self, Read};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -41,7 +43,7 @@ pub(crate) struct StorageLease {
     pub(crate) scope: ObservationScope,
 }
 
-/// Live permission lives only in the daemon. No startup setting restores a grant.
+/// Effective permission and capture leases live only in this daemon instance.
 pub(crate) struct ObservationPolicy {
     epoch: u64,
     epoch_signal: Arc<AtomicU64>,
@@ -52,6 +54,8 @@ pub(crate) struct ObservationPolicy {
     identity: Option<WindowIdentity>,
     capture_grant_id: Option<String>,
     frame: Option<Frame>,
+    background_capture: bool,
+    last_background_digest: Option<(u64, u64)>,
     storage_phase: StoragePhase,
     storage_scope: Option<ObservationScope>,
     storage_expires_at: Option<Instant>,
@@ -59,6 +63,43 @@ pub(crate) struct ObservationPolicy {
 }
 
 impl ObservationPolicy {
+    /// A saved Settings checkbox authorizes the whole X11 display until the
+    /// daemon stops or the owner turns it off. The root identity is checked on
+    /// every capture; no numeric window selection is exposed to the owner.
+    pub(crate) fn enable_screen_monitor(
+        &mut self,
+        identity: WindowIdentity,
+        memory_enabled: bool,
+    ) -> io::Result<()> {
+        if identity.id != identity.root || identity.width == 0 || identity.height == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Invalid display identity",
+            ));
+        }
+        let scope = ObservationScope::Display {
+            name: "all".to_owned(),
+        };
+        let capture_grant_id = Self::fresh_grant_id()?;
+        let storage_grant_id = memory_enabled.then(Self::fresh_grant_id).transpose()?;
+        self.advance()?;
+        self.phase = ObservationPhase::Armed;
+        self.scope = Some(scope.clone());
+        self.identity = Some(identity);
+        self.capture_grant_id = Some(capture_grant_id);
+        self.excluded_apps.clear();
+        self.expires_at = None;
+        self.frame = None;
+        self.last_background_digest = None;
+        self.reset_storage(StoragePhase::Off);
+        if let Some(storage_grant_id) = storage_grant_id {
+            self.storage_phase = StoragePhase::Armed;
+            self.storage_scope = Some(scope);
+            self.storage_grant_id = Some(storage_grant_id);
+        }
+        Ok(())
+    }
+
     #[cfg(test)]
     pub(crate) fn frame_is_empty_for_test(&self) -> bool {
         self.frame.is_none()
@@ -87,6 +128,8 @@ impl ObservationPolicy {
             identity: None,
             capture_grant_id: None,
             frame: None,
+            background_capture: false,
+            last_background_digest: None,
             storage_phase: StoragePhase::Off,
             storage_scope: None,
             storage_expires_at: None,
@@ -114,14 +157,25 @@ impl ObservationPolicy {
             .ok_or_else(|| io::Error::other("Observation epoch exhausted; restart the daemon"))?;
         // This is a queue invalidation hint; policy checks remain authoritative.
         self.epoch_signal.store(self.epoch, Ordering::Release);
+        self.background_capture = false;
+        self.last_background_digest = None;
         Ok(())
     }
 
     /// A context clear or delete invalidates captured frames, queued hints
     /// and in-flight leases without changing the owner's active grants.
     pub(crate) fn invalidate_work(&mut self) -> io::Result<()> {
+        let interrupted = matches!(
+            self.phase,
+            ObservationPhase::Capturing | ObservationPhase::SendingImage
+        );
         self.advance()?;
         self.frame = None;
+        if interrupted && self.scope.is_some() {
+            // The old capture/send fails its epoch check. Restore admission
+            // for a new question instead of leaving the policy stuck busy.
+            self.phase = ObservationPhase::Armed;
+        }
         Ok(())
     }
 
@@ -424,18 +478,17 @@ impl ObservationPolicy {
         }
     }
 
-    /// Discard a prepared background frame if its owner-visible status path
-    /// disappears before the frame can be handed to a later worker.
+    /// Discard a prepared background frame when its observation lease changes.
     pub(crate) fn discard_frame(&mut self, lease: &ObservationLease) {
         if self.epoch == lease.epoch {
             self.frame = None;
         }
     }
 
-    /// A lost visibility path invalidates any pending pixels, regardless of
-    /// which selected-window turn placed them in the one RAM slot.
+    /// Invalidate any pending pixels, including on monitor shutdown.
     pub(crate) fn clear_frame(&mut self) {
         self.frame = None;
+        self.last_background_digest = None;
     }
 
     /// Retain at most one recent frame. The caller must not hold the policy lock
@@ -470,6 +523,8 @@ impl ObservationPolicy {
             ));
         }
         self.phase = ObservationPhase::Armed;
+        let was_background = self.background_capture;
+        self.background_capture = false;
         let mut frame = match result {
             Ok(frame) => frame,
             Err(error) => {
@@ -491,10 +546,20 @@ impl ObservationPolicy {
         }
         frame.epoch = lease.epoch;
         self.purge_stale_frame();
-        let duplicate = self
-            .frame
-            .as_ref()
-            .is_some_and(|prior| prior.epoch == lease.epoch && prior.bytes == frame.bytes);
+        let duplicate = if was_background {
+            // The interpretation worker moves the frame out of RAM. Retain
+            // only a digest so an unchanged next sample is still skipped.
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            frame.bytes.hash(&mut hasher);
+            let signature = (lease.epoch, hasher.finish());
+            let same = self.last_background_digest == Some(signature);
+            self.last_background_digest = Some(signature);
+            same
+        } else {
+            self.frame
+                .as_ref()
+                .is_some_and(|prior| prior.epoch == lease.epoch && prior.bytes == frame.bytes)
+        };
         // A duplicate still carries a new capture time for this request.
         self.frame = Some(frame);
         Ok(duplicate)
@@ -558,17 +623,20 @@ impl ObservationPolicy {
 
     /// Source access only follows checked policy admission. A late result is
     /// dropped if revoke, expiry, pause or a new scope changed the epoch.
-    #[allow(dead_code)] // P5 connects interactive requests to this capture boundary.
     pub(crate) fn capture_requested(
         policy: &std::sync::Mutex<Self>,
         source: &dyn ScreenSource,
         requested: &ObservationScope,
         private: bool,
     ) -> io::Result<bool> {
-        let lease = policy
-            .lock()
-            .map_err(|_| io::Error::other("Observation state unavailable"))?
-            .begin_capture(requested, private)?;
+        let lease = {
+            let mut state = policy
+                .lock()
+                .map_err(|_| io::Error::other("Observation state unavailable"))?;
+            let lease = state.begin_capture(requested, private)?;
+            state.background_capture = true;
+            lease
+        };
         let result = source.capture(&lease.identity, &lease.excluded_apps);
         policy
             .lock()
@@ -583,10 +651,18 @@ impl ObservationPolicy {
         source: &dyn ScreenSource,
         requested: &ObservationScope,
     ) -> io::Result<ObservationLease> {
-        let lease = policy
-            .lock()
-            .map_err(|_| io::Error::other("Observation state unavailable"))?
-            .begin_capture(requested, false)?;
+        let lease = {
+            let mut state = policy
+                .lock()
+                .map_err(|_| io::Error::other("Observation state unavailable"))?;
+            // A new question takes priority over an in-progress periodic
+            // sample. Its late pixels fail the epoch check and are discarded.
+            if state.background_capture && state.phase == ObservationPhase::Capturing {
+                state.advance()?;
+                state.phase = ObservationPhase::Armed;
+            }
+            state.begin_capture(requested, false)?
+        };
         let result = source.capture(&lease.identity, &lease.excluded_apps);
         policy
             .lock()
@@ -689,6 +765,28 @@ fn validate_scope(scope: &ObservationScope, excluded_apps: &[String]) -> io::Res
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::screen_capture::FixtureSource;
+
+    #[test]
+    fn screen_checkbox_arms_full_display_without_expiry_or_separate_storage_prompt() {
+        let mut policy = ObservationPolicy::with_epoch(42);
+        let mut identity = FixtureSource::identity(1);
+        identity.root = identity.id;
+        policy.enable_screen_monitor(identity, true).unwrap();
+        let status = policy.status().unwrap();
+        assert_eq!(status.phase, ObservationPhase::Armed);
+        assert_eq!(
+            status.scope,
+            Some(ObservationScope::Display { name: "all".into() })
+        );
+        assert_eq!(status.expires_in_seconds, None);
+        assert_eq!(status.storage_phase, StoragePhase::Armed);
+        assert!(status.capture_supported);
+        policy
+            .change(status.epoch, ObservationAction::Revoke)
+            .unwrap();
+        assert_eq!(policy.status().unwrap().phase, ObservationPhase::Off);
+    }
 
     fn window() -> ObservationScope {
         ObservationScope::Window { id: 42 }
@@ -981,6 +1079,12 @@ mod capture_tests {
         );
         assert_eq!(source.calls.load(Ordering::SeqCst), 2);
         let mut state = policy.lock().unwrap();
+        let lease = state.lease(&scope(42)).unwrap();
+        drop(state.take_for_send(&lease).unwrap());
+        drop(state);
+        assert!(ObservationPolicy::capture_requested(&policy, &source, &scope(42), false).unwrap());
+        assert_eq!(source.calls.load(Ordering::SeqCst), 3);
+        let mut state = policy.lock().unwrap();
         let epoch = state.status().unwrap().epoch;
         state.change(epoch, ObservationAction::Pause).unwrap();
         assert!(state.frame.is_none());
@@ -992,7 +1096,7 @@ mod capture_tests {
         assert!(state.frame.is_none());
         drop(state);
         assert!(ObservationPolicy::capture_requested(&policy, &source, &scope(42), false).is_err());
-        assert_eq!(source.calls.load(Ordering::SeqCst), 2);
+        assert_eq!(source.calls.load(Ordering::SeqCst), 3);
     }
 
     #[test]
@@ -1127,6 +1231,72 @@ mod capture_tests {
         release_tx.send(()).unwrap();
         assert!(worker.join().unwrap().is_err());
         assert!(policy.lock().unwrap().frame.is_none());
+    }
+
+    #[test]
+    fn foreground_capture_preempts_background_sample_and_rejects_late_pixels() {
+        struct SlowSource {
+            entered: mpsc::Sender<()>,
+            release: Mutex<mpsc::Receiver<()>>,
+        }
+        impl ScreenSource for SlowSource {
+            fn identify(&self, id: u32, excluded: &[String]) -> io::Result<WindowIdentity> {
+                FixtureSource.identify(id, excluded)
+            }
+            fn capture(&self, baseline: &WindowIdentity, excluded: &[String]) -> io::Result<Frame> {
+                self.entered.send(()).unwrap();
+                self.release.lock().unwrap().recv().unwrap();
+                FixtureSource.capture(baseline, excluded)
+            }
+        }
+        let policy = Arc::new(armed());
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let background = Arc::clone(&policy);
+        let worker = std::thread::spawn(move || {
+            ObservationPolicy::capture_requested(
+                &background,
+                &SlowSource {
+                    entered: entered_tx,
+                    release: Mutex::new(release_rx),
+                },
+                &scope(42),
+                false,
+            )
+        });
+        entered_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        let foreground = ObservationPolicy::capture_for_turn(&policy, &FixtureSource, &scope(42))
+            .expect("foreground capture must not wait for the background source");
+        release_tx.send(()).unwrap();
+        assert!(worker.join().unwrap().is_err());
+        assert_eq!(
+            policy.lock().unwrap().frame.as_ref().unwrap().epoch,
+            foreground.epoch
+        );
+    }
+
+    #[test]
+    fn context_clear_discards_background_pixels_and_restores_capture_admission() {
+        let policy = armed();
+        let old = {
+            let mut state = policy.lock().unwrap();
+            let lease = state.begin_capture(&scope(42), false).unwrap();
+            state.background_capture = true;
+            state.invalidate_work().unwrap();
+            assert_eq!(state.phase, ObservationPhase::Armed);
+            lease
+        };
+        let late = FixtureSource
+            .capture(&old.identity, &old.excluded_apps)
+            .unwrap();
+        assert!(
+            policy
+                .lock()
+                .unwrap()
+                .finish_capture(&old, Ok(late))
+                .is_err()
+        );
+        ObservationPolicy::capture_for_turn(&policy, &FixtureSource, &scope(42)).unwrap();
     }
 
     #[test]

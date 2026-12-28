@@ -689,6 +689,27 @@ fn wait_for_turn_settlement(turn_id: u64) -> bool {
     false
 }
 
+/// Use the monitor for requests that actually refer to visible content.
+/// Other questions keep the normal saved-memory path while the switch is on.
+fn asks_about_screen(prompt: &str) -> bool {
+    let prompt = prompt.to_ascii_lowercase();
+    [
+        "screen",
+        "screenshot",
+        "this window",
+        "this page",
+        "on the page",
+        "look at",
+        "what do you see",
+        "visible",
+        "shown here",
+        "this error",
+        "fix this",
+    ]
+    .iter()
+    .any(|phrase| prompt.contains(phrase))
+}
+
 pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
     let window = AssistantWindow::new()?;
     let pending = Arc::new(Mutex::new(None::<mpsc::Sender<bool>>));
@@ -1334,18 +1355,20 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
         if matches!(ui.get_inference_state().as_str(), "processing" | "approval" | "settling") {
             return;
         }
-        let screen = ui.get_screen_next();
-        if screen && ui.get_private_next() {
-            ui.set_status("Screen not examined: private requests cannot use screen observation.".into());
-            ui.set_screen_next(false);
-            return;
-        }
-        if screen && (!ui.get_read_path().is_empty() || !ui.get_write_path().is_empty()) {
-            ui.set_status("Screen request needs an unselected file path; clear the file fields and retry.".into());
-            return;
-        }
-        let screen_scope = ui.get_observation_active_window_id().parse::<u32>().ok()
-            .map(|id| crate::protocol::ObservationScope::Window { id });
+        // A checked Screen monitor uses a fresh full-display frame for normal
+        // text and voice turns. Private turns and explicit file/model choices
+        // keep their existing isolated paths.
+        let screen = ui.get_observation_display_enabled()
+            && asks_about_screen(&prompt)
+            && !ui.get_private_next()
+            && ui.get_read_path().is_empty()
+            && ui.get_write_path().is_empty()
+            && ui.get_image_path().is_empty()
+            && (ui.get_selected_model().is_empty()
+                || ui.get_selected_model() == ui.get_configured_model());
+        let screen_scope = screen.then(|| crate::protocol::ObservationScope::Display {
+            name: "all".to_owned(),
+        });
         let screen_epoch = ui.get_observation_epoch().parse::<u64>().unwrap_or(0);
         let foreground_window = if screen {
             match x11_sticky::window_id(ui.window()) {
@@ -1356,7 +1379,6 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         } else { 0 };
-        ui.set_screen_next(false);
         let voice_id = submit_pending_voice.swap(0, Ordering::AcqRel);
         let voice_id = if ui.get_voice_muted() { 0 } else { voice_id };
         submit_queued_voice.lock().unwrap().take();
@@ -1943,9 +1965,17 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{answer, should_apply_progress, should_apply_result, spawn_ask};
+    use super::{answer, asks_about_screen, should_apply_progress, should_apply_result, spawn_ask};
     use crate::protocol::Response;
     use std::io;
+
+    #[test]
+    fn screen_monitor_routes_visual_questions_without_hijacking_memory_questions() {
+        assert!(asks_about_screen("What is on my screen?"));
+        assert!(asks_about_screen("How do I fix this error?"));
+        assert!(!asks_about_screen("Remember that my dog's name is Max."));
+        assert!(!asks_about_screen("What did I tell you about Max?"));
+    }
 
     #[test]
     fn late_results_cannot_replace_a_new_request() {

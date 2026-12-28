@@ -183,10 +183,18 @@ fn validate_payload(
                 .origin
                 .as_ref()
                 .ok_or_else(|| invalid("Observation origin missing"))?;
-            if !matches!(origin.scope, ObservationScope::Window { id } if id > 0)
+            let valid_scope = match &origin.scope {
+                ObservationScope::Window { id } => *id > 0 && origin.pid > 0,
+                ObservationScope::Display { name } => {
+                    name == "all"
+                        && origin.app_id == "screen"
+                        && origin.app_class == "screen"
+                        && origin.pid == 0
+                }
+            };
+            if !valid_scope
                 || !valid_label(&origin.app_id, 64)
                 || !valid_label(&origin.app_class, 64)
-                || origin.pid == 0
                 || origin.capture_epoch == 0
                 || origin.storage_epoch == 0
                 || origin.source_revision == 0
@@ -258,13 +266,14 @@ pub(super) fn owner_derived_description(
     }
     .to_string();
     if let Some(origin) = payload.origin {
-        let ObservationScope::Window { id: window_id } = origin.scope else {
-            return Err(invalid("Observation root has no selected window"));
+        let location = match origin.scope {
+            ObservationScope::Window { id } => format!("window #{id}"),
+            ObservationScope::Display { name } => format!("display {name}"),
         };
         let provenance = format!(
-            "Captured {} in window #{}; app {} class {} PID {}; capture grant {} epoch {}; storage grant {} epoch {}; model {}; event revision {}",
+            "Captured {} in {}; app {} class {} PID {}; capture grant {} epoch {}; storage grant {} epoch {}; model {}; event revision {}",
             origin.captured_at,
-            window_id,
+            location,
             origin.app_id,
             origin.app_class,
             origin.pid,
@@ -275,12 +284,7 @@ pub(super) fn owner_derived_description(
             origin.model_id,
             origin.source_revision,
         );
-        return Ok((
-            payload.text,
-            uncertainty,
-            format!("window #{window_id}"),
-            provenance,
-        ));
+        return Ok((payload.text, uncertainty, location, provenance));
     }
     let mut statement = connection.prepare(
         "SELECT parent_id, parent_revision FROM derived_edges WHERE child_id = ?1 ORDER BY parent_id"
@@ -926,9 +930,11 @@ impl ContextEngine {
         let mut statement = self
             .connection
             .prepare(
-                "SELECT id, revision, kind, json_extract(payload, '$.text') FROM documents \
-             WHERE kind IN ('observation', 'episode', 'knowledge', 'task') \
-             ORDER BY id DESC LIMIT ?1",
+                "SELECT d.id, d.revision, d.kind, json_extract(d.payload, '$.text') FROM documents d \
+             WHERE d.kind IN ('observation', 'episode', 'knowledge', 'task') \
+             AND (d.kind != 'observation' OR NOT EXISTS(SELECT 1 FROM maintenance_sources m \
+               WHERE m.source_id = d.id AND m.source_revision = d.revision)) \
+             ORDER BY d.id DESC LIMIT ?1",
             )
             .map_err(db_error)?;
         let rows = statement
@@ -1014,10 +1020,13 @@ impl ContextEngine {
             let Some((capture, storage)) = visual else {
                 return Ok(None);
             };
-            if capture.epoch != storage.epoch
-                || capture.scope != storage.scope
-                || !matches!(capture.scope, ObservationScope::Window { id } if id == capture.identity.id)
-            {
+            let current_scope = match &capture.scope {
+                ObservationScope::Window { id } => *id == capture.identity.id,
+                ObservationScope::Display { name } => {
+                    name == "all" && capture.identity.id == capture.identity.root
+                }
+            };
+            if capture.epoch != storage.epoch || capture.scope != storage.scope || !current_scope {
                 return Ok(None);
             }
             for root in &roots {
@@ -1172,6 +1181,114 @@ impl ContextEngine {
         Ok(None)
     }
 
+    /// Collapse repeated, current-grant display observations into one
+    /// uncertain episode. Raw frames never enter SQLite; source rows remain
+    /// inspectable as provenance but leave ordinary derived recall afterward.
+    pub(crate) fn compact_display_activity(
+        &mut self,
+        capture: &ObservationLease,
+        storage: &StorageLease,
+        expected_epoch: u64,
+        cancelled: &dyn Fn() -> bool,
+    ) -> io::Result<Option<i64>> {
+        self.ensure_private()?;
+        if capture.epoch != storage.epoch
+            || capture.scope != storage.scope
+            || !matches!(&capture.scope, ObservationScope::Display { name } if name == "all")
+            || capture.identity.id != capture.identity.root
+        {
+            return Err(input("Display compaction requires current screen consent"));
+        }
+        let now = now_utc(&self.connection)?;
+        let mut statement = self
+            .connection
+            .prepare(
+                "SELECT d.id, d.revision, d.payload FROM documents d \
+             WHERE d.kind = 'observation' AND d.lifecycle = 'active' \
+             AND d.expires_at > ?1 \
+             AND NOT EXISTS(SELECT 1 FROM maintenance_sources m \
+               WHERE m.source_id = d.id AND m.source_revision = d.revision) \
+             ORDER BY d.id LIMIT 256",
+            )
+            .map_err(db_error)?;
+        let rows = statement
+            .query_map([now], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })
+            .map_err(db_error)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(db_error)?;
+        drop(statement);
+
+        let mut sources = Vec::new();
+        let mut kinds = [false; 5];
+        for (id, revision, encoded) in rows {
+            let payload: DerivedPayload = serde_json::from_str(&encoded)
+                .map_err(|_| invalid("Invalid display observation payload"))?;
+            let Some(origin) = payload.origin.as_ref() else {
+                continue;
+            };
+            if origin.scope != capture.scope
+                || origin.capture_grant_id != capture.grant_id
+                || origin.capture_epoch != capture.epoch
+                || origin.storage_grant_id != storage.grant_id
+                || origin.storage_epoch != storage.epoch
+            {
+                continue;
+            }
+            let index = match payload.text.as_str() {
+                "Someone may be reading on the display." => 0,
+                "Someone may be writing on the display." => 1,
+                "Media may be playing on the display." => 2,
+                "Settings may be changing on the display." => 3,
+                "Files may be organized on the display." => 4,
+                _ => continue,
+            };
+            kinds[index] = true;
+            sources.push((id, revision));
+            if sources.len() == MAX_SOURCES {
+                break;
+            }
+        }
+        if sources.len() < 2 {
+            return Ok(None);
+        }
+        let labels = [
+            "reading",
+            "writing",
+            "viewing media",
+            "changing settings",
+            "organizing files",
+        ];
+        let activities = kinds
+            .iter()
+            .enumerate()
+            .filter_map(|(index, seen)| seen.then_some(labels[index]))
+            .collect::<Vec<_>>();
+        let summary = format!(
+            "Recent display activity may include {} ({} changed-screen observations).",
+            activities.join(", "),
+            sources.len(),
+        );
+        self.commit_consolidation_if(
+            expected_epoch,
+            &DerivedCandidate {
+                kind: DerivedKind::Episode,
+                text: summary,
+                attribution: Attribution::Synthesis,
+                origin: None,
+                sources,
+            },
+            Some(storage),
+            Some(capture),
+            cancelled,
+        )
+    }
+
     /// Commit a single source revision once. Rechecking the engine epoch and
     /// edge in this transaction makes retries idempotent across worker restarts.
     pub(crate) fn commit_consolidation(
@@ -1181,30 +1298,49 @@ impl ContextEngine {
         storage: Option<&StorageLease>,
         capture: Option<&ObservationLease>,
     ) -> io::Result<Option<i64>> {
+        self.commit_consolidation_if(snapshot_epoch, candidate, storage, capture, &|| false)
+    }
+
+    fn commit_consolidation_if(
+        &mut self,
+        snapshot_epoch: u64,
+        candidate: &DerivedCandidate,
+        storage: Option<&StorageLease>,
+        capture: Option<&ObservationLease>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> io::Result<Option<i64>> {
         self.ensure_private()?;
         if self.authority_epoch != snapshot_epoch
             || candidate.kind == DerivedKind::Observation
-            || candidate.sources.len() != 1
+            || !(1..=MAX_SOURCES).contains(&candidate.sources.len())
         {
             return Err(input("Maintenance source changed or candidate is invalid"));
         }
-        let (source_id, revision) = candidate.sources[0];
         let next_epoch = self
             .authority_epoch
             .checked_add(1)
             .ok_or_else(|| io::Error::other("Context epoch exhausted"))?;
         let transaction = self.connection.transaction().map_err(db_error)?;
-        if already_consolidated(&transaction, source_id, revision)? {
-            return Ok(None);
+        for (source_id, revision) in &candidate.sources {
+            if already_consolidated(&transaction, *source_id, *revision)? {
+                return Ok(None);
+            }
         }
         let id = insert_candidate(&transaction, candidate, 1, storage, capture, None)?;
-        transaction
-            .execute(
-                "INSERT INTO maintenance_sources(source_id, source_revision) VALUES (?1, ?2)",
-                params![source_id, revision],
-            )
-            .map_err(db_error)?;
+        for (source_id, revision) in &candidate.sources {
+            transaction
+                .execute(
+                    "INSERT INTO maintenance_sources(source_id, source_revision) VALUES (?1, ?2)",
+                    params![source_id, revision],
+                )
+                .map_err(db_error)?;
+        }
         retain_derived(&transaction)?;
+        if cancelled() {
+            // Dropping this transaction restores the complete pre-compaction
+            // state, including source markers and derived evidence edges.
+            return Ok(None);
+        }
         transaction.commit().map_err(db_error)?;
         self.authority_epoch = next_epoch;
         Ok(Some(id))
@@ -1677,6 +1813,146 @@ mod tests {
                 scope,
             },
         )
+    }
+
+    #[test]
+    fn full_display_observation_keeps_uncertain_origin_across_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let path = dir.path().join("memory.db");
+        let mut engine = ContextEngine::open_at(&path).unwrap();
+        let mut display_origin = origin(&engine);
+        display_origin.scope = ObservationScope::Display { name: "all".into() };
+        display_origin.app_id = "screen".into();
+        display_origin.app_class = "screen".into();
+        display_origin.pid = 0;
+        let storage = StorageLease {
+            scope: display_origin.scope.clone(),
+            ..storage_lease()
+        };
+        let id = engine
+            .insert_derived(
+                &DerivedCandidate {
+                    kind: DerivedKind::Observation,
+                    text: "Someone may be reading on the display.".into(),
+                    attribution: Attribution::UncertainVisual,
+                    origin: Some(display_origin),
+                    sources: Vec::new(),
+                },
+                Some(&storage),
+            )
+            .unwrap();
+        drop(engine);
+
+        let engine = ContextEngine::open_at(&path).unwrap();
+        let details = engine.inspect_document(id).unwrap();
+        assert!(details.provenance.contains("display all"));
+        assert!(details.text.contains("may be reading"));
+    }
+
+    #[test]
+    fn display_compaction_rolls_back_on_question_and_consumes_sources_once() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut engine = ContextEngine::open_at(&dir.path().join("memory.db")).unwrap();
+        let mut display_origin = origin(&engine);
+        display_origin.scope = ObservationScope::Display { name: "all".into() };
+        display_origin.app_id = "screen".into();
+        display_origin.app_class = "screen".into();
+        display_origin.pid = 0;
+        let storage = StorageLease {
+            scope: display_origin.scope.clone(),
+            ..storage_lease()
+        };
+        let capture = ObservationLease {
+            epoch: display_origin.capture_epoch,
+            grant_id: display_origin.capture_grant_id.clone(),
+            scope: display_origin.scope.clone(),
+            identity: crate::screen_capture::WindowIdentity {
+                id: 1,
+                root: 1,
+                parent: 0,
+                instance: "screen".into(),
+                class: "screen".into(),
+                pid: 0,
+                x: 0,
+                y: 0,
+                width: 800,
+                height: 600,
+                depth: 24,
+                visual: 1,
+            },
+            excluded_apps: Vec::new(),
+        };
+        // The fixture's independent storage epoch must match the capture
+        // epoch, just as enable_screen_monitor creates them in production.
+        display_origin.storage_epoch = capture.epoch;
+        let storage = StorageLease {
+            epoch: capture.epoch,
+            ..storage
+        };
+        for (revision, text) in [
+            "Someone may be reading on the display.",
+            "Someone may be writing on the display.",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            display_origin.source_revision = revision as u64 + 1;
+            engine
+                .insert_derived(
+                    &DerivedCandidate {
+                        kind: DerivedKind::Observation,
+                        text: text.into(),
+                        attribution: Attribution::UncertainVisual,
+                        origin: Some(display_origin.clone()),
+                        sources: Vec::new(),
+                    },
+                    Some(&storage),
+                )
+                .unwrap();
+        }
+        let epoch = engine.authority_epoch();
+        assert!(
+            engine
+                .compact_display_activity(&capture, &storage, epoch, &|| true)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            engine
+                .connection
+                .query_row("SELECT count(*) FROM maintenance_sources", [], |row| row
+                    .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        let id = engine
+            .compact_display_activity(&capture, &storage, epoch, &|| false)
+            .unwrap()
+            .unwrap();
+        let episode = engine.inspect_document(id).unwrap();
+        assert_eq!(episode.kind, "episode");
+        assert!(episode.text.contains("reading, writing"));
+        assert_eq!(
+            engine
+                .connection
+                .query_row("SELECT count(*) FROM maintenance_sources", [], |row| row
+                    .get::<_, i64>(0))
+                .unwrap(),
+            2
+        );
+        let recall = engine
+            .derived_recall("reading", Some((&capture, &storage)))
+            .unwrap();
+        assert!(recall.iter().any(|item| item.id == id));
+        assert!(recall.iter().all(|item| item.id == id));
+        assert!(
+            engine
+                .compact_display_activity(&capture, &storage, engine.authority_epoch(), &|| false)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]

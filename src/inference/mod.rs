@@ -2,12 +2,16 @@ pub(crate) mod consolidation;
 pub(crate) mod coordinator;
 mod image;
 #[allow(dead_code)]
-// Native event/capture transport remains gated; fixture worker is P6's source seam.
-mod observation_worker;
+// The screen timer and fixture path share one bounded interpretation worker.
+pub(crate) mod observation_worker;
 mod provider;
 mod recovery;
 mod request;
 mod stream;
+
+pub(crate) fn background_parallel_ready(config: &crate::config::AgentConfig) -> bool {
+    provider::has_parallel_capacity(&config.endpoint, &config.model)
+}
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
@@ -698,7 +702,7 @@ pub(crate) fn grounded_ask_with_provenance(
     ensure_active(cancelled)?;
     let Some(scope) = scope else {
         return Ok(GroundedAnswer::unavailable(
-            "Screen was not examined: no approved window is selected.",
+            "Screen was not examined: Screen monitor is off.",
         ));
     };
     {
@@ -708,7 +712,7 @@ pub(crate) fn grounded_ask_with_provenance(
             .map_err(|_| io::Error::other("Observation state unavailable"))?;
         if policy.status()?.epoch != expected_epoch || policy.lease(scope).is_err() {
             return Ok(GroundedAnswer::unavailable(
-                "Screen was not examined: the window grant is unavailable or changed.",
+                "Screen was not examined: Screen monitor is unavailable or changed.",
             ));
         }
     }
@@ -730,7 +734,7 @@ pub(crate) fn grounded_ask_with_provenance(
             .map_err(|_| io::Error::other("Observation state unavailable"))?;
         if policy.status()?.epoch != expected_epoch || policy.lease(scope).is_err() {
             return Ok(GroundedAnswer::unavailable(
-                "Screen was not examined: the window grant changed before capture.",
+                "Screen was not examined: Screen monitor changed before capture.",
             ));
         }
     }
@@ -1855,6 +1859,9 @@ mod tests {
             stream_reasoning_effort: None,
             budget: ContextBudget::new(65536, 512, 512),
             memory_enabled: false,
+            screen_monitor_enabled: false,
+            screen_capture_interval_secs: 15,
+            context_compaction_interval_secs: 300,
             memory_path: std::path::PathBuf::from("/nonexistent/unused-memory.db"),
             emission_fence: Arc::new(Mutex::new(())),
             engine: std::sync::Arc::new(Mutex::new(
@@ -3250,6 +3257,9 @@ mod tests {
             stream_reasoning_effort: None,
             budget: ContextBudget::new(65536, 512, 512),
             memory_enabled: false,
+            screen_monitor_enabled: false,
+            screen_capture_interval_secs: 15,
+            context_compaction_interval_secs: 300,
             memory_path: std::path::PathBuf::from("/nonexistent/unused-memory.db"),
             emission_fence: Arc::new(Mutex::new(())),
             engine: std::sync::Arc::new(Mutex::new(
@@ -3445,6 +3455,9 @@ mod tests {
             stream_reasoning_effort: None,
             budget: ContextBudget::new(1, 0, 0),
             memory_enabled: false,
+            screen_monitor_enabled: false,
+            screen_capture_interval_secs: 15,
+            context_compaction_interval_secs: 300,
             memory_path: std::path::PathBuf::from("/nonexistent/unused-memory.db"),
             emission_fence: Arc::new(Mutex::new(())),
             engine: std::sync::Arc::new(Mutex::new(

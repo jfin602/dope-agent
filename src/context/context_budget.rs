@@ -1,3 +1,4 @@
+#[derive(Clone)]
 pub(crate) struct ContextBudget {
     pub max_tokens: usize,
     pub reserved_output: usize,

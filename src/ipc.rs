@@ -1023,8 +1023,8 @@ fn stream_ask(
     }
 }
 
-/// One foreground stream has to complete the existing approval handshake
-/// before the daemon can enter the capture path. Stage events contain no pixels.
+/// A checked Screen monitor setting is the display capture permission. Legacy
+/// window requests retain their per-turn approval. Stage events contain no pixels.
 fn stream_grounded(
     stream: &mut UnixStream,
     config: &AgentConfig,
@@ -1041,12 +1041,16 @@ fn stream_grounded(
     let scope_text = scope
         .as_ref()
         .map_or("none".to_owned(), |scope| format!("{scope:?}"));
-    if !approval(
-        stream,
-        &format!(
-            "Capture {scope_text} once for this question; the question and answer remain transient"
-        ),
-    )? {
+    let settings_enabled = config.screen_monitor_enabled
+        && matches!(scope.as_ref(), Some(crate::protocol::ObservationScope::Display { name }) if name == "all");
+    if !settings_enabled
+        && !approval(
+            stream,
+            &format!(
+                "Capture {scope_text} once for this question; the question and answer remain transient"
+            ),
+        )?
+    {
         return stream_event(
             stream,
             turn_id,
@@ -1102,7 +1106,7 @@ fn stream_grounded(
             || {
                 crate::screen_capture::foreground_window_visible(foreground_window, peer)?;
                 let selected = scope.as_ref().ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::PermissionDenied, "Selected window missing")
+                    io::Error::new(io::ErrorKind::PermissionDenied, "Screen scope missing")
                 })?;
                 let lease = config
                     .observation
@@ -1111,9 +1115,14 @@ fn stream_grounded(
                     .lease(selected)?;
                 // Native identity lookup runs after the policy lock is gone;
                 // the delivery fence then rechecks the grant and epoch.
-                let identity = config
-                    .screen_source
-                    .identify(foreground_window, &lease.excluded_apps)?;
+                let identity =
+                    if matches!(selected, crate::protocol::ObservationScope::Display { .. }) {
+                        config.screen_source.identify(0, &[])?
+                    } else {
+                        config
+                            .screen_source
+                            .identify(foreground_window, &lease.excluded_apps)?
+                    };
                 if identity != lease.identity {
                     return Err(io::Error::new(
                         io::ErrorKind::PermissionDenied,
@@ -1826,6 +1835,9 @@ mod tests {
             stream_reasoning_effort: None,
             budget: ContextBudget::new(8192, 512, 512),
             memory_enabled: false,
+            screen_monitor_enabled: false,
+            screen_capture_interval_secs: 15,
+            context_compaction_interval_secs: 300,
             memory_path: std::path::PathBuf::from("/nonexistent/unused-memory.db"),
             emission_fence: std::sync::Arc::new(std::sync::Mutex::new(())),
             engine: std::sync::Arc::new(std::sync::Mutex::new(ContextEngine::transient().unwrap())),

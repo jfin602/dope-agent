@@ -16,8 +16,7 @@ use std::time::Duration;
 use super::{AssistantWindow, hotkey};
 use crate::config::{AgentConfig, AgentPaths, SettingsDraft};
 use crate::protocol::{
-    ObservationAction, ObservationPhase, ObservationScope, ObservationStatus, Request, Response,
-    SpeechRuntimeStatus,
+    ObservationPhase, ObservationScope, ObservationStatus, Request, Response, SpeechRuntimeStatus,
 };
 use crate::voice::VoiceConfig;
 use crate::voice_capture::ReleaseLatch;
@@ -93,11 +92,15 @@ fn refresh_observed_status(window: slint::Weak<AssistantWindow>, endpoint: Strin
 }
 
 fn show_observation_status(ui: &AssistantWindow, status: &ObservationStatus) {
-    if ui.get_observation_epoch() != status.epoch.to_string() {
-        ui.set_storage_confirming(false);
-    }
     let phase = observation_phase_label(status.phase);
     ui.set_observation_phase(phase.into());
+    ui.set_observation_display_enabled(
+        matches!(
+            status.phase,
+            ObservationPhase::Armed | ObservationPhase::Capturing | ObservationPhase::SendingImage
+        ) && matches!(&status.scope, Some(ObservationScope::Display { name }) if name == "all")
+            && status.capture_supported,
+    );
     ui.set_observation_active_window_id(match &status.scope {
         Some(ObservationScope::Window { id })
             if status.phase == ObservationPhase::Armed && status.capture_supported =>
@@ -108,13 +111,6 @@ fn show_observation_status(ui: &AssistantWindow, status: &ObservationStatus) {
     });
     ui.set_observation_epoch(status.epoch.to_string().into());
     ui.set_storage_phase(storage_phase_label(status.storage_phase).into());
-    let current = crate::commands::observation_status_text(status);
-    let error = ui.get_observation_error();
-    ui.set_observation_status(if error.is_empty() {
-        current.into()
-    } else {
-        format!("{error}\n{current}").into()
-    });
 }
 
 fn storage_phase_label(phase: crate::protocol::StoragePhase) -> &'static str {
@@ -148,30 +144,26 @@ fn fetch_observation_status(window: slint::Weak<AssistantWindow>, generation: Ar
                     Ok(false)
                 });
             let _ = window.upgrade_in_event_loop(move |ui| {
-                if generation.load(Ordering::Relaxed) != id || ui.get_observation_busy() {
+                if generation.load(Ordering::Relaxed) != id {
                     return;
                 }
                 match result {
                     Ok(Response::ObservationStatus { status }) => {
                         show_observation_status(&ui, &status)
                     }
-                    Ok(Response::Error { message }) => {
+                    Ok(Response::Error { .. }) => {
                         ui.set_observation_phase("unavailable".into());
+                        ui.set_observation_display_enabled(false);
                         ui.set_storage_phase("unavailable".into());
                         ui.set_observation_epoch("".into());
                         ui.set_observation_active_window_id("".into());
-                        ui.set_observation_status(
-                            format!("Screen status unavailable: {message}").into(),
-                        );
                     }
                     _ => {
                         ui.set_observation_phase("unavailable".into());
+                        ui.set_observation_display_enabled(false);
                         ui.set_storage_phase("unavailable".into());
                         ui.set_observation_epoch("".into());
                         ui.set_observation_active_window_id("".into());
-                        ui.set_observation_status(
-                            "Screen status unavailable: agent not responding".into(),
-                        );
                     }
                 }
             });
@@ -180,19 +172,11 @@ fn fetch_observation_status(window: slint::Weak<AssistantWindow>, generation: Ar
 
 fn schedule_observation_poll(window: slint::Weak<AssistantWindow>, generation: Arc<AtomicU64>) {
     slint::Timer::single_shot(Duration::from_secs(2), move || {
-        if let Some(ui) = window.upgrade() {
-            if !ui.get_observation_busy() {
-                fetch_observation_status(window.clone(), generation.clone());
-            }
+        if window.upgrade().is_some() {
+            fetch_observation_status(window.clone(), generation.clone());
             schedule_observation_poll(window, generation);
         }
     });
-}
-
-fn parse_window_id(raw: &str) -> io::Result<u32> {
-    raw.strip_prefix("0x")
-        .map_or_else(|| raw.parse::<u32>(), |hex| u32::from_str_radix(hex, 16))
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "Enter a valid X11 window ID"))
 }
 
 #[derive(Clone)]
@@ -383,103 +367,18 @@ pub(super) fn install(
     hotkey_origin: Arc<AtomicBool>,
     hotkey_release: Arc<Mutex<Option<ReleaseLatch>>>,
 ) {
+    // The main-window checkbox reflects the saved daemon setting before the
+    // owner opens Settings. The daemon still decides whether X11 is available.
+    if let Ok((draft, _)) = AgentPaths::new()
+        .map_err(io::Error::other)
+        .and_then(|paths| SettingsDraft::load(&paths))
+    {
+        window.set_settings_screen_enabled(draft.screen_monitor_enabled);
+    }
     let observation_generation = Arc::new(AtomicU64::new(0));
     fetch_observation_status(window.as_weak(), observation_generation.clone());
     schedule_observation_poll(window.as_weak(), observation_generation.clone());
     let applied_generation = observation_generation.clone();
-    let observation_window = window.as_weak();
-    window.on_observation_action(move |name| {
-        let Some(ui) = observation_window.upgrade() else { return; };
-        if ui.get_observation_busy() { return; }
-        let Ok(expected_epoch) = ui.get_observation_epoch().parse::<u64>() else {
-            let message = "Screen status is stale or unavailable. Refresh before changing permission.";
-            ui.set_observation_error(message.into());
-            ui.set_observation_status(message.into());
-            return;
-        };
-        let action = match name.as_str() {
-            "grant" => {
-                let (Ok(id), Ok(seconds)) = (
-                    parse_window_id(&ui.get_observation_window_id()),
-                    ui.get_observation_seconds().parse::<u32>(),
-                ) else {
-                    let message = "Enter a valid window ID and duration in seconds.";
-                    ui.set_observation_error(message.into());
-                    ui.set_observation_status(message.into());
-                    return;
-                };
-                ObservationAction::Grant {
-                    scope: ObservationScope::Window { id },
-                    excluded_apps: ui.get_observation_excluded_apps().split(',')
-                        .map(str::trim).filter(|app| !app.is_empty()).map(str::to_owned).collect(),
-                    seconds,
-                }
-            }
-            "pause" => ObservationAction::Pause,
-            "resume" => ObservationAction::Resume,
-            "revoke" => ObservationAction::Revoke,
-            "storage-grant" => {
-                let (Ok(id), Ok(seconds)) = (
-                    ui.get_storage_confirm_window_id().parse::<u32>(),
-                    ui.get_storage_confirm_seconds().parse::<u32>(),
-                ) else {
-                    ui.set_observation_error("Active selected window and duration required.".into());
-                    return;
-                };
-                if ui.get_observation_active_window_id() != id.to_string() {
-                    ui.set_observation_error("Selected window changed; confirm storage again.".into());
-                    return;
-                }
-                ObservationAction::StoreGrant { scope: ObservationScope::Window { id }, seconds }
-            }
-            "storage-pause" => ObservationAction::StorePause,
-            "storage-resume" => ObservationAction::StoreResume,
-            "storage-revoke" => ObservationAction::StoreRevoke,
-            _ => return,
-        };
-        let expected_summary = match &action {
-            ObservationAction::Grant { scope, excluded_apps, seconds } => Some(format!(
-                "Allow on-demand screen observation of {scope:?} for {seconds} seconds; excluded apps: {}",
-                if excluded_apps.is_empty() { "none".to_owned() } else { excluded_apps.join(", ") }
-            )),
-            ObservationAction::StoreGrant { scope, seconds } => Some(format!(
-                "Separately allow future minimized screen interpretations from {scope:?} to be saved for up to {seconds} seconds while capture and general memory remain enabled. Existing records require Forget to remove."
-            )),
-            _ => None,
-        };
-        ui.set_observation_busy(true);
-        ui.set_observation_error("".into());
-        ui.set_observation_status("Updating screen permission...".into());
-        let id = observation_generation.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
-        let result_window = observation_window.clone();
-        let result_generation = observation_generation.clone();
-        let spawn = std::thread::Builder::new().name("desktop-observation-change".into()).spawn(move || {
-            let result = crate::ipc::request_with_approval(
-                &Request::ObservationChange { expected_epoch, action },
-                &mut |_, summary| Ok(expected_summary.as_deref() == Some(summary)),
-            );
-            let _ = result_window.upgrade_in_event_loop(move |ui| {
-                if result_generation.load(Ordering::Relaxed) != id { return; }
-                ui.set_observation_busy(false);
-                match result {
-                    Ok(Response::ObservationStatus { status }) => show_observation_status(&ui, &status),
-                    Ok(Response::Error { message }) => {
-                        ui.set_observation_error(format!("Screen permission unchanged: {message}.").into());
-                        fetch_observation_status(ui.as_weak(), result_generation.clone());
-                    }
-                    other => {
-                        ui.set_observation_error(format!("Screen permission unavailable: {other:?}").into());
-                        fetch_observation_status(ui.as_weak(), result_generation.clone());
-                    }
-                }
-            });
-        });
-        if let Err(error) = spawn {
-            ui.set_observation_busy(false);
-            ui.set_observation_status(format!("Could not start screen permission request: {error}").into());
-        }
-    });
-
     let applied_window = window.as_weak();
     window.on_settings_restart_finished(move |restarted, error| {
         let Some(ui) = applied_window.upgrade() else {
@@ -494,7 +393,7 @@ pub(super) fn install(
             .map_err(io::Error::other)
             .and_then(|paths| AgentConfig::load(&paths));
         let config = match loaded {
-            Ok(config) => config.voice,
+            Ok(config) => config,
             Err(error) => {
                 hotkey_guard.borrow_mut().take();
                 *voice_config.borrow_mut() = None;
@@ -505,6 +404,8 @@ pub(super) fn install(
                 return;
             }
         };
+        ui.set_settings_screen_enabled(config.screen_monitor_enabled);
+        let config = config.voice;
         let enabled = config.enabled();
         *voice_config.borrow_mut() = enabled.then_some(config.clone());
         ui.set_voice_available(enabled);
@@ -536,6 +437,71 @@ pub(super) fn install(
     });
 
     let baseline = Rc::new(RefCell::new(None::<String>));
+
+    let quick_window = window.as_weak();
+    window.on_quick_screen_monitor(move |requested| {
+        let Some(ui) = quick_window.upgrade() else {
+            return;
+        };
+        let loaded = AgentPaths::new()
+            .map_err(io::Error::other)
+            .and_then(|paths| {
+                SettingsDraft::load(&paths).map(|(draft, original)| (paths, draft, original))
+            });
+        let (paths, mut draft, original) = match loaded {
+            Ok(loaded) => loaded,
+            Err(error) => {
+                ui.set_settings_screen_enabled(!requested);
+                ui.set_status(format!("Screen monitor setting unavailable: {error}").into());
+                return;
+            }
+        };
+        if draft.screen_monitor_enabled == requested {
+            return; // A programmatic settings refresh did not request a toggle.
+        }
+        if !may_restart_user_service() {
+            ui.set_settings_screen_enabled(draft.screen_monitor_enabled);
+            ui.set_status("Open Settings to change Screen monitor in this profile.".into());
+            return;
+        }
+        draft.screen_monitor_enabled = requested;
+        if let Err(error) = draft.save(&paths, &original) {
+            ui.set_settings_screen_enabled(!requested);
+            ui.set_status(format!("Screen monitor was not changed: {error}").into());
+            return;
+        }
+        ui.set_settings_screen_enabled(requested);
+        ui.set_settings_busy(true);
+        ui.set_status("Applying Screen monitor...".into());
+        let result_window = quick_window.clone();
+        let spawn = std::thread::Builder::new()
+            .name("desktop-screen-toggle".into())
+            .spawn(move || {
+                let result = restart_user_service();
+                let _ = result_window.upgrade_in_event_loop(move |ui| {
+                    ui.set_status(match &result {
+                        Ok(()) if requested => "Screen monitor on".into(),
+                        Ok(()) => "Screen monitor off".into(),
+                        Err(error) => {
+                            format!("Screen monitor saved, but restart failed: {error}").into()
+                        }
+                    });
+                    ui.invoke_settings_restart_finished(
+                        result.is_ok(),
+                        result
+                            .err()
+                            .map_or_else(String::new, |error| error.to_string())
+                            .into(),
+                    );
+                });
+            });
+        if let Err(error) = spawn {
+            ui.set_settings_busy(false);
+            ui.set_status(
+                format!("Screen monitor saved, but restart could not start: {error}").into(),
+            );
+        }
+    });
     let input_choices = Rc::new(RefCell::new(device_options("", "default", true)));
     let output_choices = Rc::new(RefCell::new(device_options("", "default", false)));
     let open_window = window.as_weak();
@@ -549,8 +515,6 @@ pub(super) fn install(
         if ui.get_settings_busy() {
             return;
         }
-        ui.set_observation_confirming(false);
-        ui.set_storage_confirming(false);
         ui.set_settings_status("Loading settings...".into());
         let result = AgentPaths::new()
             .map_err(io::Error::other)
@@ -571,6 +535,9 @@ pub(super) fn install(
         ui.set_settings_output_tokens(draft.output_tokens.into());
         ui.set_settings_headroom_tokens(draft.headroom_tokens.into());
         ui.set_settings_memory_enabled(draft.memory_enabled);
+        ui.set_settings_screen_enabled(draft.screen_monitor_enabled);
+        ui.set_settings_screen_capture_interval(draft.screen_capture_interval_secs.into());
+        ui.set_settings_compaction_interval(draft.context_compaction_interval_secs.into());
         ui.set_settings_voice_enabled(draft.voice_enabled);
         ui.set_settings_speech_source(draft.speech_source.into());
         ui.set_settings_stt_endpoint(draft.stt_endpoint.into());
@@ -652,6 +619,9 @@ pub(super) fn install(
             output_tokens: ui.get_settings_output_tokens().to_string(),
             headroom_tokens: ui.get_settings_headroom_tokens().to_string(),
             memory_enabled: ui.get_settings_memory_enabled(),
+            screen_monitor_enabled: ui.get_settings_screen_enabled(),
+            screen_capture_interval_secs: ui.get_settings_screen_capture_interval().to_string(),
+            context_compaction_interval_secs: ui.get_settings_compaction_interval().to_string(),
             voice_enabled: ui.get_settings_voice_enabled(),
             speech_source: ui.get_settings_speech_source().to_string(),
             audio_input: ui.get_settings_audio_input().to_string(),

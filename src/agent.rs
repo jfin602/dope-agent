@@ -10,28 +10,252 @@ use signal_hook::flag;
 use tracing::{debug, info, warn};
 
 use crate::inference::consolidation::ConsolidationWorker;
-use crate::inference::coordinator::background_retry_delay;
+use crate::inference::coordinator::{ReasoningCoordinator, background_retry_delay};
+use crate::inference::observation_worker::{ObservationResult, ObservationWorker};
 use crate::ipc::IpcServer;
+use crate::observation::ObservationPolicy;
+use crate::observation_events::ObservationEvent;
+use crate::protocol::ObservationScope;
 
-const MAINTENANCE_CADENCE: Duration = Duration::from_secs(1);
+/// The screen checkbox owns one bounded full-display sample at a time. Only
+/// changed pixels become one coarse, uncertain activity proposal after model
+/// proof; an arriving question invalidates the pending proposal before write.
+struct ScreenMonitor {
+    stop: Arc<AtomicBool>,
+    worker: Option<thread::JoinHandle<()>>,
+}
 
-/// The daemon owns one text-only maintenance worker. Its pending source lives
-/// only in this thread and disappears on shutdown; no native event source is
-/// attached while selected-window qualification remains open.
+impl ScreenMonitor {
+    fn start(config: Arc<AgentConfig>, background: Arc<AgentConfig>) -> io::Result<Self> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker = if config.screen_monitor_enabled {
+            let worker_stop = Arc::clone(&stop);
+            Some(
+                thread::Builder::new()
+                    .name(String::from("dope-screen-monitor"))
+                    .spawn(move || run_screen_monitor(config, background, worker_stop))?,
+            )
+        } else {
+            None
+        };
+        Ok(Self { stop, worker })
+    }
+
+    fn shutdown(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(worker) = self.worker.take()
+            && worker.join().is_err()
+        {
+            warn!("Screen monitor panicked during shutdown");
+        }
+    }
+}
+
+impl Drop for ScreenMonitor {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+/// A single capture unit also gives fixture tests an exact, device-free seam.
+fn sample_screen_once(config: &AgentConfig) -> io::Result<Option<bool>> {
+    if !config.screen_monitor_enabled || !config.reasoning.idle_for(Duration::ZERO)? {
+        return Ok(None);
+    }
+    let scope = ObservationScope::Display {
+        name: "all".to_owned(),
+    };
+    ObservationPolicy::capture_requested(
+        &config.observation,
+        config.screen_source.as_ref(),
+        &scope,
+        false,
+    )
+    .map(Some)
+}
+
+fn run_screen_monitor(
+    config: Arc<AgentConfig>,
+    background: Arc<AgentConfig>,
+    stop: Arc<AtomicBool>,
+) {
+    let cadence = Duration::from_secs(u64::from(config.screen_capture_interval_secs));
+    let mut observation = ObservationWorker::new();
+    let mut revision = 0_u64;
+    let mut next_sample = Instant::now() + cadence;
+    let mut last_error = None;
+    let mut last_activity_error = None;
+    while !stop.load(Ordering::Acquire) {
+        if Instant::now() < next_sample {
+            thread::sleep(Duration::from_millis(100));
+            continue;
+        }
+        next_sample = Instant::now() + cadence;
+        match sample_screen_once(&config) {
+            Ok(Some(duplicate)) => {
+                last_error = None;
+                if !duplicate {
+                    debug!("Screen changed");
+                    if background.memory_enabled
+                        && crate::inference::background_parallel_ready(&background)
+                    {
+                        revision = revision.saturating_add(1);
+                        match process_screen_change(
+                            &config,
+                            &background,
+                            &stop,
+                            &mut observation,
+                            revision,
+                        ) {
+                            Ok(()) => last_activity_error = None,
+                            Err(error) if last_activity_error != Some(error.kind()) => {
+                                warn!(%error, "Screen activity could not be processed");
+                                last_activity_error = Some(error.kind());
+                            }
+                            Err(_) => {}
+                        }
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(error) => {
+                // Capture can race with a foreground turn or a Settings change.
+                // Repeat errors are throttled; no pixels or window text enter logs.
+                let kind = error.kind();
+                if last_error != Some(kind) {
+                    warn!(%error, "Screen monitor could not capture");
+                    last_error = Some(kind);
+                }
+            }
+        }
+    }
+    if let Ok(mut policy) = config.observation.lock() {
+        policy.clear_frame();
+    }
+}
+
+/// Consent is the saved checkbox, not the presence of an open popup. The
+/// generation fence also rejects a result after a question has already ended.
+fn process_screen_change(
+    foreground: &AgentConfig,
+    background: &AgentConfig,
+    stop: &AtomicBool,
+    worker: &mut ObservationWorker,
+    revision: u64,
+) -> io::Result<()> {
+    let generation = foreground.reasoning.foreground_generation()?;
+    let mut active = || {
+        if stop.load(Ordering::Acquire)
+            || foreground.reasoning.foreground_generation()? != generation
+            || !foreground.reasoning.idle_for(Duration::ZERO)?
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "Question has priority",
+            ));
+        }
+        Ok(())
+    };
+    if !worker.prepare_monitor(background, &mut active)? {
+        return Ok(());
+    }
+    let status = background
+        .observation
+        .lock()
+        .map_err(|_| io::Error::other("Observation state unavailable"))?
+        .status()?;
+    let event = ObservationEvent {
+        scope: ObservationScope::Display {
+            name: "all".to_owned(),
+        },
+        epoch: status.epoch,
+        revision,
+        observed_at: Instant::now(),
+    };
+    if worker.offer(background, event, false, &mut active)? {
+        match worker.run_next(
+            background,
+            background.screen_source.as_ref(),
+            &mut active,
+            &mut |_| Ok(()),
+        ) {
+            Ok(ObservationResult::Stored(id)) => debug!(id, "Screen activity stored"),
+            Ok(_) => {}
+            Err(_) => return Err(io::Error::other("Screen interpretation failed")),
+        }
+    }
+    Ok(())
+}
+
+fn compact_activity_once(
+    config: &AgentConfig,
+    foreground: &ReasoningCoordinator,
+) -> io::Result<Option<i64>> {
+    if !config.screen_monitor_enabled
+        || !config.memory_enabled
+        || !foreground.idle_for(Duration::ZERO)?
+    {
+        return Ok(None);
+    }
+    let generation = foreground.foreground_generation()?;
+    let _emission = match config.emission_fence.try_lock() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::WouldBlock) => return Ok(None),
+        Err(std::sync::TryLockError::Poisoned(_)) => {
+            return Err(io::Error::other("Answer emission state poisoned"));
+        }
+    };
+    let scope = ObservationScope::Display {
+        name: "all".to_owned(),
+    };
+    let mut policy = config
+        .observation
+        .lock()
+        .map_err(|_| io::Error::other("Observation state unavailable"))?;
+    let capture = match policy.lease(&scope) {
+        Ok(lease) => lease,
+        Err(_) => return Ok(None),
+    };
+    let storage = policy.storage_lease(config.memory_enabled, false)?;
+    if foreground.foreground_generation()? != generation {
+        return Ok(None);
+    }
+    let mut engine = config
+        .engine
+        .lock()
+        .map_err(|_| io::Error::other("Context engine lock poisoned"))?;
+    let epoch = engine.authority_epoch();
+    engine.compact_display_activity(&capture, &storage, epoch, &|| {
+        foreground
+            .foreground_generation()
+            .map_or(true, |current| current != generation)
+    })
+}
+
+/// The daemon owns one low-priority maintenance worker. Its pending text
+/// source lives only in this thread; display episodes are grouped directly
+/// from validated current-grant observations at each timer tick.
 struct MaintenanceScheduler {
     stop: Arc<AtomicBool>,
     worker: Option<thread::JoinHandle<()>>,
 }
 
 impl MaintenanceScheduler {
-    fn start(config: Arc<AgentConfig>, allow_background: bool) -> io::Result<Self> {
+    fn start(
+        config: Arc<AgentConfig>,
+        foreground: Arc<ReasoningCoordinator>,
+        allow_background: bool,
+        require_parallel: bool,
+    ) -> io::Result<Self> {
         let stop = Arc::new(AtomicBool::new(false));
         let worker = if config.memory_enabled && allow_background {
             let worker_stop = Arc::clone(&stop);
             Some(
                 thread::Builder::new()
                     .name(String::from("dope-maintenance"))
-                    .spawn(move || run_maintenance(config, worker_stop))?,
+                    .spawn(move || {
+                        run_maintenance(config, foreground, require_parallel, worker_stop)
+                    })?,
             )
         } else {
             None
@@ -55,20 +279,26 @@ impl Drop for MaintenanceScheduler {
     }
 }
 
-fn run_maintenance(config: Arc<AgentConfig>, stop: Arc<AtomicBool>) {
+fn run_maintenance(
+    config: Arc<AgentConfig>,
+    foreground_reasoning: Arc<ReasoningCoordinator>,
+    require_parallel: bool,
+    stop: Arc<AtomicBool>,
+) {
+    let cadence = Duration::from_secs(u64::from(config.context_compaction_interval_secs));
     let mut worker = ConsolidationWorker::new();
     let mut last_authority = None;
     let mut last_observation = None;
     let mut last_foreground = None;
     let mut selection_failures: u32 = 0;
-    let mut next_scan = Instant::now() + MAINTENANCE_CADENCE;
+    let mut next_scan = Instant::now() + cadence;
 
     while !stop.load(Ordering::Acquire) {
         if Instant::now() < next_scan {
             thread::sleep(Duration::from_millis(100));
             continue;
         }
-        next_scan = Instant::now() + MAINTENANCE_CADENCE;
+        next_scan = Instant::now() + cadence;
 
         // Every owner mutation, consent change and foreground arrival drops a
         // queued snapshot. The worker independently revalidates just before a
@@ -85,7 +315,7 @@ fn run_maintenance(config: Arc<AgentConfig>, stop: Arc<AtomicBool>) {
                 .map_err(|_| io::Error::other("Observation state unavailable"))?
                 .status()?
                 .epoch;
-            let foreground = config.reasoning.foreground_generation()?;
+            let foreground = foreground_reasoning.foreground_generation()?;
             Ok::<_, io::Error>((authority, observation, foreground))
         })();
         let (authority, observation, foreground) = match current {
@@ -105,12 +335,10 @@ fn run_maintenance(config: Arc<AgentConfig>, stop: Arc<AtomicBool>) {
         last_observation = Some(observation);
         last_foreground = Some(foreground);
 
-        match config.reasoning.idle_for(MAINTENANCE_CADENCE) {
+        match foreground_reasoning.idle_for(cadence) {
             Ok(true) => {}
             Ok(false) => {
-                let _ = config
-                    .reasoning
-                    .set_consolidation_pending(worker.queue_len());
+                let _ = foreground_reasoning.set_consolidation_pending(worker.queue_len());
                 continue;
             }
             Err(error) => {
@@ -118,32 +346,37 @@ fn run_maintenance(config: Arc<AgentConfig>, stop: Arc<AtomicBool>) {
                 break;
             }
         }
+        match compact_activity_once(&config, &foreground_reasoning) {
+            Ok(Some(id)) => {
+                debug!(id, "Display activity compacted");
+                continue;
+            }
+            Ok(None) => {}
+            Err(error) => warn!(%error, "Display compaction failed"),
+        }
+        if require_parallel && !crate::inference::background_parallel_ready(&config) {
+            continue;
+        }
         if let Err(error) = worker.offer(&config, None) {
             warn!(%error, "Maintenance could not select a direct-user source");
             selection_failures = selection_failures.saturating_add(1);
-            next_scan = Instant::now()
-                + MAINTENANCE_CADENCE.max(background_retry_delay(selection_failures));
+            next_scan = Instant::now() + cadence.max(background_retry_delay(selection_failures));
             continue;
         }
         selection_failures = 0;
-        let _ = config
-            .reasoning
-            .set_consolidation_pending(worker.queue_len());
+        let _ = foreground_reasoning.set_consolidation_pending(worker.queue_len());
         let mut foreground_arrived = || {
-            config
-                .reasoning
+            foreground_reasoning
                 .foreground_generation()
                 .map_or(true, |current| current != foreground)
         };
         if let Err(error) = worker.run_one(&config, None, &mut || Ok(()), &mut foreground_arrived) {
             warn!(%error, "Bounded maintenance unit failed");
         }
-        let _ = config
-            .reasoning
-            .set_consolidation_pending(worker.queue_len());
+        let _ = foreground_reasoning.set_consolidation_pending(worker.queue_len());
     }
     worker.discard_pending();
-    let _ = config.reasoning.set_consolidation_pending(0);
+    let _ = foreground_reasoning.set_consolidation_pending(0);
 }
 
 pub struct Agent {
@@ -170,15 +403,39 @@ impl Agent {
         let paths = AgentPaths::new().map_err(io::Error::other)?;
         let mut settings = AgentConfig::load(&paths)?;
         settings.start_memory(&paths)?;
+        if settings.screen_monitor_enabled {
+            // Screen errors disable observation for this run without disabling
+            // ordinary text or voice requests.
+            match settings.screen_source.identify(0, &[]) {
+                Ok(identity) => {
+                    settings
+                        .observation
+                        .lock()
+                        .map_err(|_| io::Error::other("Observation state unavailable"))?
+                        .enable_screen_monitor(identity, settings.memory_enabled)?;
+                }
+                Err(error) => warn!(%error, "Screen monitor unavailable"),
+            }
+        }
         let config = Arc::new(settings);
 
         // Start the IPC server with shared configuration
         let mut ipc = IpcServer::bind(Arc::clone(&config))?;
         ipc.start_speech()?;
-        // A timed-out background provider call can leave the shared reasoning
-        // lane unsettled. Keep this unqualified work off in the installed
-        // daemon until a safe recovery route is available.
-        let mut maintenance = MaintenanceScheduler::start(config, false)?;
+        // Background calls use one separate admission lane. A provider timeout
+        // can settle that lane without making an arriving question unavailable;
+        // the provider must advertise two concurrent slots before work starts.
+        let background = Arc::new(AgentConfig {
+            reasoning: Arc::new(ReasoningCoordinator::new()),
+            ..config.as_ref().clone()
+        });
+        let mut maintenance = MaintenanceScheduler::start(
+            Arc::clone(&background),
+            Arc::clone(&config.reasoning),
+            true,
+            true,
+        )?;
+        let mut screen_monitor = ScreenMonitor::start(config, background)?;
 
         let started = Instant::now();
         let mut last_heartbeat = Instant::now();
@@ -207,6 +464,7 @@ impl Agent {
         // Shutdown handling happens outside the loop.
         info!(agent = %self.name, "Shutdown requested");
 
+        screen_monitor.shutdown();
         maintenance.shutdown();
         // Explicitly release the socket before reporting completion.
         drop(ipc);
@@ -231,6 +489,63 @@ mod tests {
     use std::net::{TcpListener, TcpStream};
     use std::os::unix::fs::PermissionsExt;
     use std::sync::{Mutex, mpsc};
+
+    struct SampleDisplay;
+
+    impl ScreenSource for SampleDisplay {
+        fn identify(&self, _: u32, _: &[String]) -> io::Result<WindowIdentity> {
+            Ok(display_identity())
+        }
+
+        fn capture(&self, baseline: &WindowIdentity, _: &[String]) -> io::Result<Frame> {
+            Ok(Frame {
+                identity: baseline.clone(),
+                bytes: vec![0; 16],
+                captured_at: Instant::now(),
+                epoch: 0,
+            })
+        }
+    }
+
+    fn display_identity() -> WindowIdentity {
+        WindowIdentity {
+            id: 1,
+            root: 1,
+            parent: 1,
+            instance: "fixture".into(),
+            class: "fixture".into(),
+            pid: 0,
+            x: 0,
+            y: 0,
+            width: 2,
+            height: 2,
+            depth: 24,
+            visual: 7,
+        }
+    }
+
+    #[test]
+    fn screen_timer_samples_only_when_enabled_and_keeps_one_ram_frame() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let (_home, mut config) = fixture_config(&listener, false);
+        assert_eq!(sample_screen_once(&config).unwrap(), None);
+        let mutable = Arc::get_mut(&mut config).unwrap();
+        mutable.screen_monitor_enabled = true;
+        mutable.screen_source = Arc::new(SampleDisplay);
+        mutable
+            .observation
+            .lock()
+            .unwrap()
+            .enable_screen_monitor(display_identity(), false)
+            .unwrap();
+        assert_eq!(sample_screen_once(&config).unwrap(), Some(false));
+        assert_eq!(sample_screen_once(&config).unwrap(), Some(true));
+        assert_eq!(
+            config.observation.lock().unwrap().frame_bytes_for_test(),
+            Some(16)
+        );
+        assert!(!config.memory_path.exists());
+    }
 
     /// Any native identify/capture call in these text-only daemon fixtures is
     /// a test failure, including when an observation grant was never made.
@@ -267,6 +582,9 @@ mod tests {
             stream_reasoning_effort: None,
             budget: ContextBudget::new(8192, 512, 512),
             memory_enabled: persistent,
+            screen_monitor_enabled: false,
+            screen_capture_interval_secs: 15,
+            context_compaction_interval_secs: 1,
             memory_path: path,
             engine: Arc::new(Mutex::new(engine)),
             emission_fence: Arc::new(Mutex::new(())),
@@ -321,7 +639,13 @@ mod tests {
             .unwrap()
             .commit_exchange("I want to visit Kyoto", "Okay", false)
             .unwrap();
-        let mut maintenance = MaintenanceScheduler::start(Arc::clone(&config), true).unwrap();
+        let mut maintenance = MaintenanceScheduler::start(
+            Arc::clone(&config),
+            Arc::clone(&config.reasoning),
+            true,
+            false,
+        )
+        .unwrap();
         assert!(maintenance.worker.is_none());
         assert_eq!(config.reasoning.status().unwrap().consolidation_waiting, 0);
         let model = thread::spawn(move || {
@@ -354,7 +678,13 @@ mod tests {
     fn saved_memory_does_not_start_unqualified_background_work() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let (_home, config) = fixture_config(&listener, true);
-        let mut maintenance = MaintenanceScheduler::start(Arc::clone(&config), false).unwrap();
+        let mut maintenance = MaintenanceScheduler::start(
+            Arc::clone(&config),
+            Arc::clone(&config.reasoning),
+            false,
+            false,
+        )
+        .unwrap();
         assert!(maintenance.worker.is_none());
         assert_eq!(config.reasoning.status().unwrap().consolidation_waiting, 0);
         maintenance.shutdown();
@@ -377,7 +707,13 @@ mod tests {
             send_reply(&mut wire, r#"{"kind":"task","text":"invented action"}"#);
         });
         let started = Instant::now();
-        let mut maintenance = MaintenanceScheduler::start(Arc::clone(&config), true).unwrap();
+        let mut maintenance = MaintenanceScheduler::start(
+            Arc::clone(&config),
+            Arc::clone(&config.reasoning),
+            true,
+            false,
+        )
+        .unwrap();
         let mut stored = false;
         for _ in 0..300 {
             let rows = config.engine.lock().unwrap().list_page(None).unwrap().0;
@@ -433,7 +769,13 @@ mod tests {
             assert!(body["messages"].to_string().contains("What is next?"));
             send_reply(&mut second, "Ask completed");
         });
-        let mut maintenance = MaintenanceScheduler::start(Arc::clone(&config), true).unwrap();
+        let mut maintenance = MaintenanceScheduler::start(
+            Arc::clone(&config),
+            Arc::clone(&config.reasoning),
+            true,
+            false,
+        )
+        .unwrap();
         started_rx.recv_timeout(Duration::from_secs(3)).unwrap();
         assert_eq!(
             config.reasoning.status().unwrap().lane,

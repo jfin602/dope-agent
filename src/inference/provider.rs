@@ -46,6 +46,50 @@ pub(super) fn list_models(endpoint: &str) -> io::Result<Vec<String>> {
         .collect())
 }
 
+/// Background inference may share a model only when this exact loaded LM
+/// Studio instance reserves another request slot for an arriving question.
+/// An absent or unfamiliar provider response leaves background work off.
+pub(super) fn has_parallel_capacity(endpoint: &str, model: &str) -> bool {
+    let Ok(mut url) = reqwest::Url::parse(endpoint) else {
+        return false;
+    };
+    if url.scheme() != "http"
+        || !matches!(url.host_str(), Some("127.0.0.1" | "localhost"))
+        || url.path() != "/v1/chat/completions"
+        || url.query().is_some()
+    {
+        return false;
+    }
+    url.set_path("/api/v1/models");
+    let Ok(client) = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(2))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+    else {
+        return false;
+    };
+    let Ok(list) = model_list_json(&client, &url) else {
+        return false;
+    };
+    parallel_instance_in(&list, model)
+}
+
+fn parallel_instance_in(list: &Value, model: &str) -> bool {
+    list["models"].as_array().is_some_and(|models| {
+        models.iter().any(|entry| {
+            entry["key"] == model
+                && entry["loaded_instances"]
+                    .as_array()
+                    .is_some_and(|instances| {
+                        instances.iter().any(|instance| {
+                            instance["id"] == model
+                                && instance["config"]["parallel"].as_u64().unwrap_or(0) >= 2
+                        })
+                    })
+        })
+    })
+}
+
 fn valid_model_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 128 && !id.chars().any(char::is_control)
 }
@@ -626,5 +670,22 @@ mod tests {
         ] {
             assert!(parse_gemma_calls(text, 0).is_err(), "{text}");
         }
+    }
+
+    #[test]
+    fn background_capacity_requires_exact_loaded_model_with_two_slots() {
+        let one = serde_json::json!({"models":[{"key":"exact", "loaded_instances":[
+            {"id":"exact", "config":{"parallel":1}}
+        ]}]});
+        assert!(!parallel_instance_in(&one, "exact"));
+        let two = serde_json::json!({"models":[{"key":"exact", "loaded_instances":[
+            {"id":"exact", "config":{"parallel":2}}
+        ]}]});
+        assert!(parallel_instance_in(&two, "exact"));
+        assert!(!parallel_instance_in(&two, "different"));
+        assert!(!parallel_instance_in(
+            &serde_json::json!({"models":[]}),
+            "exact"
+        ));
     }
 }

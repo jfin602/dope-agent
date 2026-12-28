@@ -57,8 +57,8 @@ export component AssistantWindow inherits Window {
     callback voice-release();
     callback voice-cancel();
     callback open-settings();
-    callback observation-action(string);
     callback save-settings();
+    callback quick-screen-monitor(bool);
     callback settings-restart-finished(bool, string);
     focus-input => { input.focus(); }
     in-out property <bool> pinned: false;
@@ -76,7 +76,6 @@ export component AssistantWindow inherits Window {
     in-out property <bool> picking-attachment: false;
     in-out property <string> status: "";
     in-out property <bool> private-next: false;
-    in-out property <bool> screen-next: false;
     in-out property <string> inference-state: "idle";
     in-out property <string> reply: "";
     in-out property <string> provisional-reply: "";
@@ -90,19 +89,10 @@ export component AssistantWindow inherits Window {
     in-out property <bool> settings-busy: false;
     in-out property <string> settings-status: "";
     in-out property <string> observation-phase: "unavailable";
-    in-out property <string> observation-status: "Screen status unavailable.";
-    in-out property <string> observation-error: "";
+    in-out property <bool> observation-display-enabled: false;
     in-out property <string> observation-epoch: "";
-    in-out property <string> observation-window-id: "";
     in-out property <string> observation-active-window-id: "";
-    in-out property <string> observation-excluded-apps: "";
-    in-out property <string> observation-seconds: "60";
-    in-out property <bool> observation-busy: false;
-    in-out property <bool> observation-confirming: false;
     in-out property <string> storage-phase: "off";
-    in-out property <bool> storage-confirming: false;
-    in-out property <string> storage-confirm-window-id: "";
-    in-out property <string> storage-confirm-seconds: "";
     in-out property <string> settings-model: "";
     in-out property <string> settings-endpoint: "";
     in-out property <string> settings-reasoning: "default";
@@ -110,6 +100,9 @@ export component AssistantWindow inherits Window {
     in-out property <string> settings-output-tokens: "";
     in-out property <string> settings-headroom-tokens: "";
     in-out property <bool> settings-memory-enabled: true;
+    in-out property <bool> settings-screen-enabled: false;
+    in-out property <string> settings-screen-capture-interval: "15";
+    in-out property <string> settings-compaction-interval: "300";
     in-out property <bool> settings-voice-enabled: false;
     in-out property <string> settings-speech-source: "Bundled Balanced";
     in-out property <string> settings-speech-status: "";
@@ -460,11 +453,10 @@ export component AssistantWindow inherits Window {
             }
         }
 
-        CheckBox {
+        Button {
             x: 8px; y: 42px; width: parent.width - 16px; height: 27px;
-            text: "Existing dormant memory.db (only while saving is off)";
-            checked <=> root.memory-dormant;
-            toggled => { root.memory-confirming = false; root.memory-selected-id = ""; root.memory-detail = ""; root.load-memory(); }
+            text: root.memory-dormant ? "Viewing saved memory file (click for current)" : "View saved memory file";
+            clicked => { root.memory-dormant = !root.memory-dormant; root.memory-confirming = false; root.memory-selected-id = ""; root.memory-detail = ""; root.load-memory(); }
         }
 
         HorizontalLayout {
@@ -599,7 +591,7 @@ export component AssistantWindow inherits Window {
     Text {
         x: 14px;
         y: root.height - root.composer-height - 32px;
-        width: root.width - 278px;
+        width: root.width - 178px;
         height: 19px;
         text: root.voice-state == "settling" ? root.voice-status : (root.inference-state == "approval" ? "Approve or deny this exact action (expires in 60s)" : (root.voice-state == "listening" ? "Listening... release to send" : (root.voice-state == "transcribing" ? "Transcribing..." : (root.voice-state == "synthesizing" || root.voice-state == "speaking" ? root.voice-status : (root.inference-state == "processing" ? "Waiting for the agent response..." : (root.voice-status != "" ? root.voice-status : root.status))))));
         color: root.voice-state == "error" || root.inference-state == "error" ? #f1a5a5 : #929eaf;
@@ -609,23 +601,18 @@ export component AssistantWindow inherits Window {
     }
 
     CheckBox {
-        x: root.width - 247px;
+        x: root.width - 156px;
         y: root.height - root.composer-height - 32px;
-        width: 110px;
+        width: 140px;
         height: 20px;
-        text: "Screen next";
-        checked <=> root.screen-next;
-        enabled: !root.private-next && root.inference-state != "processing" && root.inference-state != "approval";
-    }
-
-    CheckBox {
-        x: root.width - 132px;
-        y: root.height - root.composer-height - 32px;
-        width: 116px;
-        height: 20px;
-        text: "Private next";
-        checked <=> root.private-next;
-        enabled: root.inference-state != "processing" && root.inference-state != "approval";
+        text: "Screen monitor";
+        checked: root.settings-screen-enabled;
+        enabled: !root.settings-open && !root.settings-busy && root.inference-state != "processing" && root.inference-state != "approval" && root.inference-state != "settling";
+        toggled => {
+            if (self.checked != root.settings-screen-enabled) {
+                root.quick-screen-monitor(self.checked);
+            }
+        }
     }
 
     if root.attachment-name != "" && root.inference-state != "approval": Text {
@@ -848,8 +835,14 @@ export component AssistantWindow inherits Window {
             VerticalLayout {
                 width: parent.width - 8px;
                 spacing: 6px;
-                Text { text: "Memory"; color: #efefec; font-size: 13px; font-weight: 600; height: 22px; }
-                CheckBox { text: "Save completed exchanges"; checked <=> root.settings-memory-enabled; }
+                CheckBox { text: "Memory enabled"; checked <=> root.settings-memory-enabled; }
+                CheckBox { text: "Private next question"; checked <=> root.private-next; }
+                CheckBox { text: "Screen monitor"; checked <=> root.settings-screen-enabled; }
+                SettingsTextField { label: "Screen capture interval (seconds)"; value <=> root.settings-screen-capture-interval; }
+                SettingsTextField { label: "Context compaction interval (seconds)"; value <=> root.settings-compaction-interval; }
+                Text { text: "Automatic compaction is waiting for safe interruption support."; color: #e2b078; font-size: 11px; height: 30px; wrap: word-wrap; }
+                Text { text: "Watches the entire screen for changes between questions. Screen questions use a fresh screenshot. Images are temporary."; color: #b4b4ae; font-size: 11px; height: 36px; wrap: word-wrap; }
+                if root.settings-screen-enabled && !root.observation-display-enabled: Text { text: "Screen capture will start after Save, or is unavailable in this session."; color: #e2b078; font-size: 11px; height: 30px; wrap: word-wrap; }
                 Text { text: "Desktop"; color: #efefec; font-size: 13px; font-weight: 600; height: 22px; }
                 Button {
                     text: root.sticky ? "All workspaces: on" : "All workspaces: off";
@@ -889,43 +882,6 @@ export component AssistantWindow inherits Window {
                 SettingsTextField { label: "Output tokens"; value <=> root.settings-output-tokens; }
                 SettingsTextField { label: "Headroom tokens"; value <=> root.settings-headroom-tokens; }
 
-                Text { text: "Screen observation"; color: #f2f4f8; font-size: 13px; font-weight: 600; height: 22px; }
-                Text { text: root.observation-status; color: #c7d0df; font-size: 11px; height: 145px; wrap: word-wrap; }
-                Text { text: "Select one X11 window ID. Display scope is unsupported. Capture is unavailable until the native adapter is added."; color: #929eaf; font-size: 11px; height: 42px; wrap: word-wrap; }
-                SettingsTextField { label: "Selected X11 window ID (decimal or 0x hex)"; value <=> root.observation-window-id; }
-                SettingsTextField { label: "Excluded app IDs (comma-separated, optional)"; value <=> root.observation-excluded-apps; }
-                SettingsTextField { label: "Grant duration, seconds (1–900)"; value <=> root.observation-seconds; }
-                HorizontalLayout {
-                    height: 32px; spacing: 5px;
-                    Button { text: "Grant window"; enabled: !root.observation-busy && root.observation-epoch != ""; clicked => { root.observation-confirming = true; } }
-                    Button { text: "Pause"; enabled: !root.observation-busy && (root.observation-phase == "armed" || root.observation-phase == "capturing" || root.observation-phase == "sending image"); clicked => { root.observation-action("pause"); } }
-                    Button { text: "Resume"; enabled: !root.observation-busy && root.observation-phase == "paused"; clicked => { root.observation-action("resume"); } }
-                    Button { text: "Revoke"; enabled: !root.observation-busy && root.observation-epoch != ""; clicked => { root.observation-action("revoke"); } }
-                }
-                if root.observation-confirming: VerticalLayout {
-                    height: 70px; spacing: 4px;
-                    Text { text: "Allow window " + root.observation-window-id + " for " + root.observation-seconds + " seconds? Excluded: " + root.observation-excluded-apps; color: #f2f4f8; font-size: 11px; height: 32px; wrap: word-wrap; }
-                    HorizontalLayout { spacing: 5px;
-                        Button { text: "Cancel"; clicked => { root.observation-confirming = false; } }
-                        Button { text: "Confirm grant"; clicked => { root.observation-confirming = false; root.observation-action("grant"); } }
-                    }
-                }
-                Text { text: "Interpretation storage: " + root.storage-phase + ". Screen questions remain transient. General memory, capture and separate storage consent are all required for future derived writes."; color: #929eaf; font-size: 11px; height: 43px; wrap: word-wrap; }
-                HorizontalLayout {
-                    height: 32px; spacing: 5px;
-                    Button { text: "Allow storage"; enabled: !root.observation-busy && root.observation-active-window-id != ""; clicked => { root.storage-confirm-window-id = root.observation-active-window-id; root.storage-confirm-seconds = root.observation-seconds; root.storage-confirming = true; } }
-                    Button { text: "Pause storage"; enabled: !root.observation-busy && root.storage-phase == "armed"; clicked => { root.observation-action("storage-pause"); } }
-                    Button { text: "Resume storage"; enabled: !root.observation-busy && root.storage-phase == "paused"; clicked => { root.observation-action("storage-resume"); } }
-                    Button { text: "Stop storage"; enabled: !root.observation-busy && root.observation-epoch != ""; clicked => { root.observation-action("storage-revoke"); } }
-                }
-                if root.storage-confirming: VerticalLayout {
-                    height: 76px; spacing: 4px;
-                    Text { text: "Separately save future minimized interpretations of window " + root.storage-confirm-window-id + " for up to " + root.storage-confirm-seconds + " seconds? Existing records need Forget to remove."; color: #f2f4f8; font-size: 11px; height: 40px; wrap: word-wrap; }
-                    HorizontalLayout { spacing: 5px;
-                        Button { text: "Cancel"; clicked => { root.storage-confirming = false; } }
-                        Button { text: "Confirm storage"; clicked => { root.storage-confirming = false; root.observation-action("storage-grant"); } }
-                    }
-                }
                 Text { text: "Save applies settings and restarts the agent."; color: #929eaf; font-size: 11px; height: 28px; wrap: word-wrap; }
             }
         }

@@ -187,7 +187,13 @@ pub(super) fn verify_provider_with_timeout(
         let image = encode_rgb(4, 4, &rgb.repeat(16))?;
         let mut body = json!({"model": config.model,
             "messages": [{"role":"user","content":"Identify the solid color in the image. Reply with one lowercase color word."}],
-            "max_tokens": 16, "stream": false});
+            "max_tokens": 64, "stream": false});
+        // A reasoning model can spend a tiny output cap before producing a
+        // final color word. Honor the configured no-reasoning mode for the
+        // same model that will answer the later screen question.
+        if let Some(effort) = &config.stream_reasoning_effort {
+            body["reasoning_effort"] = Value::String(effort.clone());
+        }
         attach(&mut body, &image, &config.budget, false)?;
         if let Some(reasoning) = reasoning.as_deref_mut() {
             reasoning.provider_started();
@@ -385,6 +391,9 @@ mod tests {
             stream_reasoning_effort: None,
             budget: ContextBudget::new(8192, 512, 512),
             memory_enabled: false,
+            screen_monitor_enabled: false,
+            screen_capture_interval_secs: 15,
+            context_compaction_interval_secs: 300,
             memory_path: std::path::PathBuf::from("/nonexistent/unused-memory.db"),
             emission_fence: std::sync::Arc::new(std::sync::Mutex::new(())),
             engine: Arc::new(Mutex::new(ContextEngine::transient().unwrap())),
@@ -394,6 +403,21 @@ mod tests {
             context_started: true,
             voice: crate::voice::VoiceConfig::default(),
         }
+    }
+
+    #[test]
+    #[ignore = "requires an explicitly loaded local model and two synthetic image requests"]
+    fn exact_local_model_distinguishes_synthetic_image_colors() {
+        assert_eq!(
+            std::env::var("DOPE_TEST_LOCAL_IMAGE_PROBE").as_deref(),
+            Ok("1")
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut config = config(&listener);
+        config.model = std::env::var("DOPE_TEST_MODEL_ID").unwrap();
+        config.endpoint = "http://127.0.0.1:1234/v1/chat/completions".into();
+        config.stream_reasoning_effort = Some("none".into());
+        verify_provider(&config, None).unwrap();
     }
 
     fn request(stream: &mut TcpStream) -> (String, Value) {

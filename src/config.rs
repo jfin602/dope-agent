@@ -14,12 +14,18 @@ use crate::observation::ObservationPolicy;
 use crate::screen_capture::{ScreenSource, X11Source};
 use crate::voice::{VoiceConfig, VoiceSettings};
 
+#[derive(Clone)]
 pub(crate) struct AgentConfig {
     pub(crate) model: String,
     pub(crate) endpoint: String,
     pub(crate) stream_reasoning_effort: Option<String>,
     pub(crate) budget: ContextBudget,
     pub(crate) memory_enabled: bool,
+    pub(crate) screen_monitor_enabled: bool,
+    /// Seconds between full-display samples; a running question skips a sample.
+    pub(crate) screen_capture_interval_secs: u32,
+    /// Seconds between idle context compaction attempts.
+    pub(crate) context_compaction_interval_secs: u32,
     /// Exact configured store path for explicit dormant inspection/deletion.
     pub(crate) memory_path: PathBuf,
     pub(crate) engine: Arc<Mutex<ContextEngine>>,
@@ -52,6 +58,9 @@ impl AgentConfig {
         let mut output_tokens = 512;
         let mut headroom_tokens = 512;
         let mut memory_enabled = true;
+        let mut screen_monitor_enabled = false;
+        let mut screen_capture_interval_secs = 15;
+        let mut context_compaction_interval_secs = 300;
         let mut voice = VoiceSettings::default();
 
         for (index, line) in contents.lines().enumerate() {
@@ -124,6 +133,15 @@ impl AgentConfig {
                         }
                     };
                 }
+                "DOPE_SCREEN_MONITOR_ENABLED" => {
+                    screen_monitor_enabled = parse_bool(key, value)?;
+                }
+                "DOPE_SCREEN_CAPTURE_INTERVAL_SECS" => {
+                    screen_capture_interval_secs = parse_interval(key, value, 2, 3600)?;
+                }
+                "DOPE_CONTEXT_COMPACTION_INTERVAL_SECS" => {
+                    context_compaction_interval_secs = parse_interval(key, value, 60, 86400)?;
+                }
 
                 "DOPE_VOICE_ENABLED" => voice.enabled = parse_bool(key, value)?,
                 "DOPE_VOICE_MODE" => voice.mode = value.to_owned(),
@@ -190,6 +208,9 @@ impl AgentConfig {
             stream_reasoning_effort,
             budget,
             memory_enabled,
+            screen_monitor_enabled,
+            screen_capture_interval_secs,
+            context_compaction_interval_secs,
             memory_path: paths.memory_db().to_path_buf(),
             emission_fence: Arc::new(Mutex::new(())),
             engine: Arc::new(Mutex::new(ContextEngine::transient()?)),
@@ -226,6 +247,22 @@ fn parse_tokens(key: &str, value: &str) -> io::Result<usize> {
     })
 }
 
+fn parse_interval(key: &str, value: &str, minimum: u32, maximum: u32) -> io::Result<u32> {
+    let seconds = value.parse::<u32>().map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{key} must be whole seconds"),
+        )
+    })?;
+    if !(minimum..=maximum).contains(&seconds) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{key} must be between {minimum} and {maximum} seconds"),
+        ));
+    }
+    Ok(seconds)
+}
+
 fn parse_bool(key: &str, value: &str) -> io::Result<bool> {
     match value {
         "true" => Ok(true),
@@ -247,6 +284,9 @@ pub(crate) struct SettingsDraft {
     pub output_tokens: String,
     pub headroom_tokens: String,
     pub memory_enabled: bool,
+    pub screen_monitor_enabled: bool,
+    pub screen_capture_interval_secs: String,
+    pub context_compaction_interval_secs: String,
     pub voice_enabled: bool,
     pub speech_source: String,
     pub audio_input: String,
@@ -273,6 +313,12 @@ impl SettingsDraft {
                 output_tokens: value("DOPE_OUTPUT_TOKENS", "512"),
                 headroom_tokens: value("DOPE_HEADROOM_TOKENS", "512"),
                 memory_enabled: value("DOPE_MEMORY_ENABLED", "true") == "true",
+                screen_monitor_enabled: value("DOPE_SCREEN_MONITOR_ENABLED", "false") == "true",
+                screen_capture_interval_secs: value("DOPE_SCREEN_CAPTURE_INTERVAL_SECS", "15"),
+                context_compaction_interval_secs: value(
+                    "DOPE_CONTEXT_COMPACTION_INTERVAL_SECS",
+                    "300",
+                ),
                 voice_enabled: value("DOPE_VOICE_ENABLED", "false") == "true",
                 speech_source: match (
                     value("DOPE_STT_PROVIDER", "voice-lab").as_str(),
@@ -317,6 +363,18 @@ impl SettingsDraft {
             ("DOPE_OUTPUT_TOKENS", self.output_tokens.clone()),
             ("DOPE_HEADROOM_TOKENS", self.headroom_tokens.clone()),
             ("DOPE_MEMORY_ENABLED", self.memory_enabled.to_string()),
+            (
+                "DOPE_SCREEN_MONITOR_ENABLED",
+                self.screen_monitor_enabled.to_string(),
+            ),
+            (
+                "DOPE_SCREEN_CAPTURE_INTERVAL_SECS",
+                self.screen_capture_interval_secs.clone(),
+            ),
+            (
+                "DOPE_CONTEXT_COMPACTION_INTERVAL_SECS",
+                self.context_compaction_interval_secs.clone(),
+            ),
             ("DOPE_VOICE_ENABLED", self.voice_enabled.to_string()),
             ("DOPE_VOICE_MODE", "push-to-talk".into()),
             ("DOPE_STT_PROVIDER", stt_provider.into()),
@@ -594,6 +652,44 @@ mod tests {
         }
         fs::write(&paths.config, "DOPE_MEMORY_ENABLED=yes\n").unwrap();
         assert!(AgentConfig::load(&paths).is_err());
+    }
+
+    #[test]
+    fn screen_monitor_defaults_off_and_settings_persist_its_choice() {
+        let (_dir, paths) = isolated_paths();
+        let config = AgentConfig::load(&paths).unwrap();
+        assert!(!config.screen_monitor_enabled);
+        let (mut draft, baseline) = SettingsDraft::load(&paths).unwrap();
+        assert!(!draft.screen_monitor_enabled);
+        draft.screen_monitor_enabled = true;
+        let saved = draft.save(&paths, &baseline).unwrap();
+        assert!(saved.contains("DOPE_SCREEN_MONITOR_ENABLED=true"));
+        assert!(AgentConfig::load(&paths).unwrap().screen_monitor_enabled);
+    }
+
+    #[test]
+    fn context_timers_are_bounded_and_saved_with_settings() {
+        let (_dir, paths) = isolated_paths();
+        let loaded = AgentConfig::load(&paths).unwrap();
+        assert_eq!(loaded.screen_capture_interval_secs, 15);
+        assert_eq!(loaded.context_compaction_interval_secs, 300);
+        let (mut draft, original) = SettingsDraft::load(&paths).unwrap();
+        draft.screen_capture_interval_secs = "30".into();
+        draft.context_compaction_interval_secs = "600".into();
+        draft.save(&paths, &original).unwrap();
+        let loaded = AgentConfig::load(&paths).unwrap();
+        assert_eq!(loaded.screen_capture_interval_secs, 30);
+        assert_eq!(loaded.context_compaction_interval_secs, 600);
+        for (key, value) in [
+            ("DOPE_SCREEN_CAPTURE_INTERVAL_SECS", "1"),
+            ("DOPE_SCREEN_CAPTURE_INTERVAL_SECS", "3601"),
+            ("DOPE_CONTEXT_COMPACTION_INTERVAL_SECS", "0"),
+            ("DOPE_CONTEXT_COMPACTION_INTERVAL_SECS", "86401"),
+            ("DOPE_CONTEXT_COMPACTION_INTERVAL_SECS", "abc"),
+        ] {
+            fs::write(&paths.config, format!("{key}={value}\n")).unwrap();
+            assert!(AgentConfig::load(&paths).is_err(), "{key}={value}");
+        }
     }
 
     #[test]
