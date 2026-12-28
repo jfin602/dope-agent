@@ -1,6 +1,6 @@
 # Task 03 — Isolated brain routing, workspace grants and teacher behavior
 
-Read root AGENTS.md, docs/PROJECTS.md, docs/MENTOR.md, docs/CONTEXT.md, docs/MEMORY.md and MVP 5 task 02. Inspect \`src/inference/mod.rs\`, \`src/context/agent_context.rs\`, \`src/config.rs\`, \`src/ipc.rs\`, \`src/protocol.rs\` and \`src/tools/read.rs\`.
+Read root AGENTS.md, docs/PROJECTS.md, docs/MENTOR.md, docs/CONTEXT.md, docs/MEMORY.md and MVP 5 task 02. Inspect `src/inference/mod.rs`, `src/context/agent_context.rs`, `src/config.rs`, `src/ipc.rs`, `src/protocol.rs` and `src/tools/read.rs`.
 
 Wire a daemon-owned active brain (general or a stable project ID). Project selection automatically enables trusted mentor instructions, not a separate mode switch. Scope all successful exchanges, prompt assembly, recent working context, retrieval, FTS, derived observations, learning records and memory inspect/delete by that brain. Every voice/text request and callback binds immutable brain ID + permission epoch; late callbacks never write/reply under a newly selected project. General remains independent (durable only if configured). Project persistence follows explicit project creation, with private turns transient and absent from all normal memories. No cross-brain recall, consolidation, global context leakage or use of a shared mutable five-exchange history across brains.
 
