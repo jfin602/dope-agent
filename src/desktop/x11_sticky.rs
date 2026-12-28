@@ -84,6 +84,12 @@ pub(super) fn set(window: u32, enabled: bool) -> Result<()> {
 }
 
 pub(super) fn activate(window: u32) -> Result<()> {
+    activate_at(window, 0)
+}
+
+/// A hotkey supplies its key-down time so the window manager recognizes the
+/// raise request as a direct user action, even when another app has focus.
+pub(super) fn activate_at(window: u32, key_time: u32) -> Result<()> {
     let (conn, screen) = x11rb::connect(None)?;
     let root = conn.setup().roots[screen].root;
     let active = atom(&conn, b"_NET_ACTIVE_WINDOW")?;
@@ -91,7 +97,7 @@ pub(super) fn activate(window: u32) -> Result<()> {
         false,
         root,
         EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
-        ClientMessageEvent::new(32, window, active, [1_u32, 0, 0, 0, 0]),
+        ClientMessageEvent::new(32, window, active, [1_u32, key_time, 0, 0, 0]),
     )?
     .check()?;
     conn.flush()?;

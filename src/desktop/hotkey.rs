@@ -18,6 +18,47 @@ use crate::voice::HotkeyBinding;
 use super::AssistantWindow;
 use crate::voice_capture::ReleaseLatch;
 
+const MICROPHONE_HOLD: Duration = Duration::from_millis(300);
+
+/// Keep a short summon tap separate from a deliberate push-to-talk hold.
+#[derive(Default)]
+struct HoldState {
+    pressed_at: Option<Instant>,
+    voice_started: bool,
+    window_ready: Arc<AtomicBool>,
+}
+
+impl HoldState {
+    fn press(&mut self, now: Instant) -> Option<Arc<AtomicBool>> {
+        if self.pressed_at.is_some() {
+            return None;
+        }
+        self.pressed_at = Some(now);
+        self.window_ready = Arc::new(AtomicBool::new(false));
+        Some(self.window_ready.clone())
+    }
+
+    fn begin_voice(&mut self, now: Instant) -> bool {
+        if self.voice_started
+            || !self.window_ready.load(Ordering::Acquire)
+            || !self
+                .pressed_at
+                .is_some_and(|pressed_at| now.duration_since(pressed_at) >= MICROPHONE_HOLD)
+        {
+            return false;
+        }
+        self.voice_started = true;
+        true
+    }
+
+    fn release(&mut self) -> bool {
+        let voice_started = self.voice_started;
+        self.pressed_at = None;
+        self.voice_started = false;
+        voice_started
+    }
+}
+
 pub(super) struct HotkeyGuard {
     stop: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
@@ -66,30 +107,36 @@ pub(super) fn start(
     let worker = thread::Builder::new()
         .name("voice-x11-hotkey".into())
         .spawn(move || {
-            let mut pressed = false;
+            let mut hold = HoldState::default();
             while !thread_stop.load(Ordering::Acquire) {
                 match conn.poll_for_event() {
                     Ok(Some(Event::KeyPress(event))) if event.detail == binding.keycode => {
-                        if pressed {
+                        let Some(window_ready) = hold.press(Instant::now()) else {
                             continue;
-                        }
-                        pressed = true;
+                        };
                         let started = Instant::now();
-                        let origin = origin.clone();
+                        let key_time = event.time;
                         let _ = window.upgrade_in_event_loop(move |ui| {
-                            if !ui.window().is_visible()
-                                && let Err(error) = ui.window().show()
-                            {
-                                eprintln!("Could not show voice window: {error}");
-                                return;
+                            let was_visible = ui.window().is_visible();
+                            if !was_visible {
+                                if let Err(error) = ui.window().show() {
+                                    eprintln!("Could not show voice window: {error}");
+                                    return;
+                                }
+                                // X11 cannot reliably activate an unmapped window.
+                                let shown_window = ui.as_weak();
+                                slint::Timer::single_shot(Duration::from_millis(100), move || {
+                                    if let Some(ui) = shown_window.upgrade()
+                                        && let Ok(id) = super::x11_sticky::window_id(ui.window())
+                                    {
+                                        let _ = super::x11_sticky::activate_at(id, key_time);
+                                    }
+                                });
+                            } else if let Ok(id) = super::x11_sticky::window_id(ui.window()) {
+                                let _ = super::x11_sticky::activate_at(id, key_time);
                             }
-                            if let Ok(id) = super::x11_sticky::window_id(ui.window()) {
-                                let _ = super::x11_sticky::activate(id);
-                            }
-                            if ui.get_voice_muted() {
-                                ui.invoke_focus_input();
-                                return;
-                            }
+                            ui.invoke_focus_input();
+                            window_ready.store(true, Ordering::Release);
                             if matches!(
                                 ui.get_voice_state().as_str(),
                                 "transcribing"
@@ -101,9 +148,6 @@ pub(super) fn start(
                             ) {
                                 ui.invoke_voice_cancel();
                             }
-                            origin.store(true, Ordering::Release);
-                            ui.invoke_voice_press();
-                            origin.store(false, Ordering::Release);
                             tracing::debug!(
                                 elapsed_ms = started.elapsed().as_millis(),
                                 "Voice hotkey press handled"
@@ -121,14 +165,12 @@ pub(super) fn start(
                                     != 0
                             })
                             .unwrap_or(false);
-                        if held || !pressed {
+                        if held || hold.pressed_at.is_none() {
                             continue;
                         }
-                        pressed = false;
-                        if let Some(latch) = release_latch.lock().unwrap().take() {
-                            latch.release();
+                        if hold.release() {
+                            let _ = window.upgrade_in_event_loop(|ui| ui.invoke_voice_release());
                         }
-                        let _ = window.upgrade_in_event_loop(|ui| ui.invoke_voice_release());
                     }
                     Ok(Some(_)) => {}
                     Ok(None) => thread::sleep(Duration::from_millis(10)),
@@ -136,6 +178,9 @@ pub(super) fn start(
                         eprintln!("Voice hotkey event stream failed: {error}");
                         break;
                     }
+                }
+                if hold.begin_voice(Instant::now()) {
+                    let _ = window.upgrade_in_event_loop(|ui| ui.invoke_voice_press());
                 }
             }
             for mask in masks {
@@ -147,4 +192,35 @@ pub(super) fn start(
         stop,
         worker: Some(worker),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{HoldState, MICROPHONE_HOLD};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn quick_tap_summons_without_starting_microphone() {
+        let start = Instant::now();
+        let mut hold = HoldState::default();
+        let ready = hold.press(start).unwrap();
+        ready.store(true, super::Ordering::Release);
+        assert!(hold.press(start + Duration::from_millis(10)).is_none());
+        assert!(!hold.begin_voice(start + MICROPHONE_HOLD - Duration::from_millis(1)));
+        assert!(!hold.release());
+        assert!(!hold.begin_voice(start + MICROPHONE_HOLD));
+    }
+
+    #[test]
+    fn long_press_starts_and_releases_one_voice_capture() {
+        let start = Instant::now();
+        let mut hold = HoldState::default();
+        let ready = hold.press(start).unwrap();
+        assert!(!hold.begin_voice(start + MICROPHONE_HOLD));
+        ready.store(true, super::Ordering::Release);
+        assert!(hold.begin_voice(start + MICROPHONE_HOLD));
+        assert!(!hold.begin_voice(start + MICROPHONE_HOLD + Duration::from_secs(1)));
+        assert!(hold.release());
+        assert!(!hold.release());
+    }
 }
