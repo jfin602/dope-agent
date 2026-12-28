@@ -26,6 +26,14 @@ export struct MemoryRow {
     storage-consent: string,
 }
 
+export struct ProjectRow {
+    id: string,
+    name: string,
+    root: string,
+    database-path: string,
+    active: bool,
+}
+
 export component AssistantWindow inherits Window {
     title: "Dope Agent";
     width: 460px;
@@ -58,6 +66,11 @@ export component AssistantWindow inherits Window {
     callback voice-cancel();
     callback open-settings();
     callback save-settings();
+    callback load-projects();
+    callback pick-project-folder();
+    callback project-action(string);
+    callback project-confirm();
+    callback project-cancel();
     callback quick-screen-monitor(bool);
     callback settings-restart-finished(bool, string);
     focus-input => { input.focus(); }
@@ -86,6 +99,21 @@ export component AssistantWindow inherits Window {
     in-out property <string> approval-summary: "";
     in-out property <bool> memory-open: false;
     in-out property <bool> settings-open: false;
+    in-out property <bool> projects-open: false;
+    in-out property <bool> projects-busy: false;
+    in-out property <bool> projects-picking: false;
+    in-out property <string> projects-status: "";
+    in-out property <[ProjectRow]> project-rows: [];
+    in-out property <string> project-selected-id: "";
+    in-out property <string> project-selected-name: "";
+    in-out property <string> project-selected-root: "";
+    in-out property <string> project-selected-database: "";
+    in-out property <bool> project-selected-active: false;
+    in-out property <string> project-form: "list";
+    in-out property <string> project-name-input: "";
+    in-out property <string> project-root-input: "";
+    in-out property <string> project-folder-input: "";
+    in-out property <string> project-confirmation: "";
     in-out property <bool> settings-busy: false;
     in-out property <string> settings-status: "";
     in-out property <string> observation-phase: "unavailable";
@@ -162,7 +190,7 @@ export component AssistantWindow inherits Window {
     WindowMoveArea {
         x: 0px;
         y: 0px;
-        width: root.width - 226px;
+        width: root.width - 316px;
         height: 44px;
 
         Text {
@@ -172,6 +200,62 @@ export component AssistantWindow inherits Window {
             color: #efefec;
             font-size: 14px;
             font-weight: 700;
+        }
+    }
+
+    // The Projects control shares the top row with Pin and Sticky. The
+    // daemon remains authoritative; opening this page never selects a brain.
+    Rectangle {
+        x: root.width - 312px;
+        y: 6px;
+        width: 52px;
+        height: 32px;
+        border-radius: 3px;
+        background: root.projects-open ? #ff7a1a : (projects-touch.has-hover ? #484848 : #262626);
+        accessible-role: button;
+        accessible-label: root.projects-open ? "Close Projects" : "Open Projects";
+        accessible-action-default => {
+            if (root.inference-state != "approval" && !root.projects-busy) {
+                root.projects-open = !root.projects-open;
+                if (root.projects-open) {
+                    root.memory-open = false;
+                    root.settings-open = false;
+                    root.project-form = "list";
+                    root.load-projects();
+                }
+            }
+        }
+        Text { text: "Projects"; color: root.projects-open ? #1f1f1f : #efefec; font-size: 10px; horizontal-alignment: center; vertical-alignment: center; }
+        projects-touch := TouchArea {
+            enabled: root.inference-state != "approval" && !root.projects-busy;
+            clicked => {
+                root.projects-open = !root.projects-open;
+                if (root.projects-open) {
+                    root.memory-open = false;
+                    root.settings-open = false;
+                    root.project-form = "list";
+                    root.load-projects();
+                }
+            }
+        }
+    }
+
+    // Sticky and Pin are independent: one controls workspaces, the other
+    // controls window stacking. Keep both reachable from the main header.
+    Rectangle {
+        x: root.width - 256px;
+        y: 6px;
+        width: 32px;
+        height: 32px;
+        border-radius: 3px;
+        background: root.sticky ? (sticky-touch.has-hover ? #ffb15c : #ff7a1a) : (sticky-touch.has-hover ? #484848 : #262626);
+        accessible-role: button;
+        accessible-label: root.sticky ? "Show on current workspace only" : "Show on all workspaces";
+        accessible-action-default => { if (root.sticky-available && !root.sticky-pending) { root.toggle-sticky(); } }
+        Text { text: "▦"; color: root.sticky ? #1f1f1f : #efefec; font-size: 18px; horizontal-alignment: center; vertical-alignment: center; }
+        sticky-touch := TouchArea {
+            enabled: root.sticky-available && !root.sticky-pending;
+            clicked => { root.toggle-sticky(); }
         }
     }
 
@@ -185,17 +269,17 @@ export component AssistantWindow inherits Window {
         accessible-role: button;
         accessible-label: root.settings-open ? "Close settings" : "Open settings";
         accessible-action-default => {
-            if (root.inference-state != "approval" && !root.settings-busy) {
+            if (root.inference-state != "approval" && !root.settings-busy && !root.projects-busy) {
                 root.settings-open = !root.settings-open;
-                if (root.settings-open) { root.memory-open = false; root.open-settings(); }
+                if (root.settings-open) { root.memory-open = false; root.projects-open = false; root.open-settings(); }
             }
         }
         Text { text: "⚙"; color: root.settings-open ? #1f1f1f : #efefec; font-size: 17px; horizontal-alignment: center; vertical-alignment: center; }
         settings-touch := TouchArea {
-            enabled: root.inference-state != "approval" && !root.settings-busy;
+            enabled: root.inference-state != "approval" && !root.settings-busy && !root.projects-busy;
             clicked => {
                 root.settings-open = !root.settings-open;
-                if (root.settings-open) { root.memory-open = false; root.open-settings(); }
+                if (root.settings-open) { root.memory-open = false; root.projects-open = false; root.open-settings(); }
             }
         }
     }
@@ -210,11 +294,12 @@ export component AssistantWindow inherits Window {
         accessible-role: button;
         accessible-label: root.memory-open ? "Close context" : "Inspect context";
         accessible-action-default => {
-            if (root.inference-state != "approval") {
+            if (root.inference-state != "approval" && !root.projects-busy) {
                 root.memory-open = !root.memory-open;
                 root.memory-confirming = false;
                 if (root.memory-open) {
                     root.settings-open = false;
+                    root.projects-open = false;
                     if (!root.window-extended) { root.toggle-window-mode(); }
                     root.load-memory();
                 }
@@ -230,12 +315,13 @@ export component AssistantWindow inherits Window {
         }
 
         memory-touch := TouchArea {
-            enabled: root.inference-state != "approval";
+            enabled: root.inference-state != "approval" && !root.projects-busy;
             clicked => {
                 root.memory-open = !root.memory-open;
                 root.memory-confirming = false;
                 if (root.memory-open) {
                     root.settings-open = false;
+                    root.projects-open = false;
                     if (!root.window-extended) { root.toggle-window-mode(); }
                     root.load-memory();
                 }
@@ -810,6 +896,134 @@ export component AssistantWindow inherits Window {
                         root.submit(input.text);
                         input.text = "";
                     }
+                }
+            }
+        }
+    }
+
+    if root.projects-open: Rectangle {
+        x: 10px;
+        y: 48px;
+        width: root.width - 20px;
+        height: root.height - 58px;
+        background: #262626;
+        border-color: #484848;
+        border-width: 1px;
+        border-radius: 3px;
+        clip: true;
+
+        if root.project-form == "list": VerticalLayout {
+            x: 8px; y: 8px; width: parent.width - 16px; height: parent.height - 16px;
+            spacing: 5px;
+            HorizontalLayout {
+                height: 30px; spacing: 5px;
+                Text { text: "Projects"; color: #efefec; font-size: 15px; font-weight: 700; vertical-alignment: center; }
+                Button { text: "Refresh"; enabled: !root.projects-busy; clicked => { root.load-projects(); } }
+                Button { text: "Back"; enabled: !root.projects-busy; clicked => { root.projects-open = false; } }
+            }
+            Text {
+                height: 31px;
+                text: root.projects-busy ? "Working..." : (root.projects-status == "" ? "No project selected. Registered brains are separate and persistent." : root.projects-status);
+                color: #c7d0df; font-size: 10px; wrap: word-wrap;
+            }
+            ScrollView {
+                width: parent.width;
+                vertical-stretch: 1;
+                VerticalLayout {
+                    width: parent.width;
+                    spacing: 4px;
+                    for project in root.project-rows: Rectangle {
+                        height: 62px;
+                        background: root.project-selected-id == project.id ? #382c23 : #303030;
+                        border-radius: 5px;
+                        Text { x: 7px; y: 4px; width: parent.width - 14px; height: 16px; text: project.name + (project.active ? " · registered" : " · inactive"); color: #efefec; font-size: 12px; overflow: elide; }
+                        Text { x: 7px; y: 23px; width: parent.width - 14px; height: 15px; text: project.root; color: #b4b4ae; font-size: 10px; overflow: elide; }
+                        Text { x: 7px; y: 42px; width: parent.width - 14px; height: 15px; text: "Brain: " + project.database-path; color: #929eaf; font-size: 9px; overflow: elide; }
+                        TouchArea { clicked => {
+                            root.project-selected-id = project.id;
+                            root.project-selected-name = project.name;
+                            root.project-selected-root = project.root;
+                            root.project-selected-database = project.database-path;
+                            root.project-selected-active = project.active;
+                        } }
+                    }
+                }
+            }
+            ScrollView {
+                height: 44px;
+                VerticalLayout {
+                    width: parent.width;
+                    Text {
+                        width: parent.width; wrap: word-wrap; color: #b4b4ae; font-size: 10px;
+                        text: root.project-selected-id == "" ? "Select a row for its full folder path." :
+                            "Folder: " + root.project-selected-root + "\nPrivate brain: " + root.project-selected-database;
+                    }
+                }
+            }
+            HorizontalLayout {
+                height: 28px; spacing: 4px;
+                Button { text: "Create"; enabled: !root.projects-busy; clicked => { root.project-form = "existing"; root.project-name-input = ""; root.project-root-input = ""; root.project-folder-input = ""; } }
+                Button { text: "Select (soon)"; enabled: false; }
+                Button { text: "General assistant"; enabled: false; }
+            }
+            HorizontalLayout {
+                height: 28px; spacing: 4px;
+                Button { text: "Rename"; enabled: !root.projects-busy && root.project-selected-id != ""; clicked => { root.project-form = "rename"; root.project-name-input = root.project-selected-name; } }
+                Button { text: "Re-link"; enabled: !root.projects-busy && root.project-selected-id != ""; clicked => { root.project-form = "relink"; root.project-root-input = root.project-selected-root; } }
+                Button { text: root.project-selected-active ? "Unregister" : "Restore"; enabled: !root.projects-busy && root.project-selected-id != ""; clicked => { root.project-action(root.project-selected-active ? "unregister" : "restore"); } }
+                Button { text: "Delete brain"; enabled: !root.projects-busy && root.project-selected-id != "" && !root.project-selected-active; clicked => { root.project-action("delete"); } }
+            }
+            Text { height: 15px; text: "Terminal Diagnostics unavailable · registered projects cannot be selected yet."; color: #929eaf; font-size: 9px; }
+        }
+
+        if root.project-form != "list": VerticalLayout {
+            x: 10px; y: 8px; width: parent.width - 20px; height: parent.height - 16px;
+            spacing: 6px;
+            HorizontalLayout {
+                height: 30px; spacing: 5px;
+                Text { text: root.project-form == "existing" || root.project-form == "new" ? "Create Project" : (root.project-form == "rename" ? "Rename Project" : "Re-link Project"); color: #efefec; font-size: 15px; font-weight: 700; vertical-alignment: center; }
+                Button { text: "Back"; enabled: !root.projects-busy; clicked => { root.project-form = "list"; } }
+            }
+            if root.project-form == "existing" || root.project-form == "new": HorizontalLayout {
+                height: 29px; spacing: 5px;
+                Button { text: "Existing folder"; enabled: !root.projects-busy; clicked => { root.project-form = "existing"; root.project-root-input = ""; } }
+                Button { text: "New folder"; enabled: !root.projects-busy; clicked => { root.project-form = "new"; root.project-root-input = ""; } }
+            }
+            if root.project-form != "relink": Text { height: 15px; text: "Display name"; color: #efefec; font-size: 11px; }
+            if root.project-form != "relink": LineEdit { height: 27px; text <=> root.project-name-input; enabled: !root.projects-busy; }
+            if root.project-form != "rename": Text { height: 15px; text: root.project-form == "new" ? "Choose parent folder" : "Choose existing project folder"; color: #efefec; font-size: 11px; }
+            if root.project-form != "rename": HorizontalLayout {
+                height: 29px; spacing: 5px;
+                LineEdit { text <=> root.project-root-input; enabled: !root.projects-busy; horizontal-stretch: 1; }
+                Button { text: root.projects-picking ? "Picking..." : "Browse"; enabled: !root.projects-busy && !root.projects-picking; clicked => { root.pick-project-folder(); } }
+            }
+            if root.project-form == "new": Text { height: 15px; text: "New folder name"; color: #efefec; font-size: 11px; }
+            if root.project-form == "new": LineEdit { height: 27px; text <=> root.project-folder-input; enabled: !root.projects-busy; }
+            Text {
+                vertical-stretch: 1; wrap: word-wrap; color: #c7d0df; font-size: 11px;
+                text: root.project-form == "rename" ? "The stable project ID and private brain stay the same." :
+                    (root.project-form == "relink" ? "Changing the root requires a new read grant when selection becomes available. The private brain stays at " + root.project-selected-database :
+                    "Creating a project stores a separate persistent SQLite brain under ~/.config/dope-agent/projects/<id>/memory.db, even when general memory is off. Selection later permits bounded reads under the confirmed folder. It never permits terminal or screen access.");
+            }
+            Text { height: 24px; text: root.projects-status; color: #f1a5a5; font-size: 10px; wrap: word-wrap; }
+            Button {
+                height: 30px;
+                text: root.project-form == "existing" || root.project-form == "new" ? "Create Project" : (root.project-form == "rename" ? "Save name" : "Confirm re-link");
+                enabled: !root.projects-busy && (root.project-form == "relink" || root.project-name-input != "") && (root.project-form == "rename" || root.project-root-input != "") && (root.project-form != "new" || root.project-folder-input != "");
+                clicked => { root.project-action(root.project-form); }
+            }
+        }
+
+        if root.project-confirmation != "": Rectangle {
+            width: parent.width; height: parent.height; background: #202020;
+            VerticalLayout {
+                x: 12px; y: 12px; width: parent.width - 24px; height: parent.height - 24px; spacing: 10px;
+                Text { height: 26px; text: "Confirm project change"; color: #efefec; font-size: 15px; font-weight: 700; }
+                Text { vertical-stretch: 1; text: root.project-confirmation; color: #efefec; font-size: 12px; wrap: word-wrap; }
+                HorizontalLayout {
+                    height: 32px; spacing: 8px;
+                    Button { text: "Cancel"; clicked => { root.project-cancel(); } }
+                    Button { text: "Confirm once"; clicked => { root.project-confirm(); } }
                 }
             }
         }

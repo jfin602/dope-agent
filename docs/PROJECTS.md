@@ -1,6 +1,6 @@
 # Projects — selected experience and storage contract
 
-**Decision: 2026-12-27. Status: registry and private brains implemented in the Mentor integration branch; selection, UI and teaching remain planned.** This document supersedes any earlier Mentor Mode design requiring a separate mode toggle or mixing all project memories in one physical database. The existing `AGENTS.md` teaching contract remains in force. See [MENTOR.md](MENTOR.md), [MEMORY.md](MEMORY.md), [CONTEXT.md](CONTEXT.md), [CONFIG.md](CONFIG.md) and [TOOLS.md](TOOLS.md).
+**Decision: 2026-12-27. Status: registry, private brains and in-window Projects management page implemented in the Mentor integration branch; selection and teaching remain planned.** This document supersedes any earlier Mentor Mode design requiring a separate mode toggle or mixing all project memories in one physical database. The existing `AGENTS.md` teaching contract remains in force. See [MENTOR.md](MENTOR.md), [MEMORY.md](MEMORY.md), [CONTEXT.md](CONTEXT.md), [CONFIG.md](CONFIG.md) and [TOOLS.md](TOOLS.md).
 
 ## Product behavior
 

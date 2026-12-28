@@ -19,6 +19,7 @@ use crate::voice_playback;
 mod acknowledgement;
 mod activation;
 mod hotkey;
+mod projects;
 mod settings;
 mod x11_position;
 mod x11_sticky;
@@ -691,6 +692,7 @@ fn wait_for_turn_settlement(turn_id: u64) -> bool {
 
 pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
     let window = AssistantWindow::new()?;
+    projects::wire(&window);
     let pending = Arc::new(Mutex::new(None::<mpsc::Sender<bool>>));
     let voice_state = Arc::new(Mutex::new(VoiceState::new()));
     let voice_capture = Rc::new(RefCell::new(None::<(u64, Capture)>));
@@ -787,10 +789,12 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
             eprintln!("Could not close desktop window: {error}");
         }
         if let Some(ui) = close_window.upgrade() {
+            ui.invoke_project_cancel();
             ui.set_request_progress("".into());
             ui.set_provisional_reply("".into());
             ui.set_memory_open(false);
             ui.set_settings_open(false);
+            ui.set_projects_open(false);
             ui.set_memory_confirming(false);
             ui.set_voice_state(
                 if ui.get_inference_state() == "processing"
