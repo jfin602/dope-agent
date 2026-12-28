@@ -6,7 +6,7 @@ Read [root AGENTS.md](../../../AGENTS.md), [context contract](../../CONTEXT.md),
 
 ## Scope
 
-Run source checks and isolated fixtures; verify current configured local model with permissioned real Mint/X11 text/voice screen scenarios and restart recall. Compare observation off/on warm and cold latency distributions, first token/audio, idle CPU/RAM, storage growth and queue bounds. Preserve MVP4/P7/C receipts, do not declare them passed. No installed restart or deployment without separate authorization.
+Run source checks and isolated fixtures; verify current configured local model with permissioned real Mint/X11 text/voice screen scenarios and restart recall. Validate that the new engine can be independently instantiated for more than one SQLite file without shared histories or indexes; full Projects UI and selection are handled separately by the planned [Mentor task stack](../mentor-mode/README.md). Compare observation off/on warm and cold latency distributions, first token/audio, idle CPU/RAM, storage growth and queue bounds. Preserve MVP4/P7/C receipts, do not declare them passed. No installed restart or deployment without separate authorization.
 
 ## Acceptance
 
