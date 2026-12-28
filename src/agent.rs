@@ -24,9 +24,9 @@ struct MaintenanceScheduler {
 }
 
 impl MaintenanceScheduler {
-    fn start(config: Arc<AgentConfig>) -> io::Result<Self> {
+    fn start(config: Arc<AgentConfig>, allow_background: bool) -> io::Result<Self> {
         let stop = Arc::new(AtomicBool::new(false));
-        let worker = if config.memory_enabled {
+        let worker = if config.memory_enabled && allow_background {
             let worker_stop = Arc::clone(&stop);
             Some(
                 thread::Builder::new()
@@ -175,7 +175,10 @@ impl Agent {
         // Start the IPC server with shared configuration
         let mut ipc = IpcServer::bind(Arc::clone(&config))?;
         ipc.start_speech()?;
-        let mut maintenance = MaintenanceScheduler::start(config)?;
+        // A timed-out background provider call can leave the shared reasoning
+        // lane unsettled. Keep this unqualified work off in the installed
+        // daemon until a safe recovery route is available.
+        let mut maintenance = MaintenanceScheduler::start(config, false)?;
 
         let started = Instant::now();
         let mut last_heartbeat = Instant::now();
@@ -318,7 +321,7 @@ mod tests {
             .unwrap()
             .commit_exchange("I want to visit Kyoto", "Okay", false)
             .unwrap();
-        let mut maintenance = MaintenanceScheduler::start(Arc::clone(&config)).unwrap();
+        let mut maintenance = MaintenanceScheduler::start(Arc::clone(&config), true).unwrap();
         assert!(maintenance.worker.is_none());
         assert_eq!(config.reasoning.status().unwrap().consolidation_waiting, 0);
         let model = thread::spawn(move || {
@@ -348,6 +351,16 @@ mod tests {
     }
 
     #[test]
+    fn saved_memory_does_not_start_unqualified_background_work() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let (_home, config) = fixture_config(&listener, true);
+        let mut maintenance = MaintenanceScheduler::start(Arc::clone(&config), false).unwrap();
+        assert!(maintenance.worker.is_none());
+        assert_eq!(config.reasoning.status().unwrap().consolidation_waiting, 0);
+        maintenance.shutdown();
+    }
+
+    #[test]
     fn daemon_maintenance_stores_one_eligible_text_record_and_stops_cleanly() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let (_home, config) = fixture_config(&listener, true);
@@ -364,7 +377,7 @@ mod tests {
             send_reply(&mut wire, r#"{"kind":"task","text":"invented action"}"#);
         });
         let started = Instant::now();
-        let mut maintenance = MaintenanceScheduler::start(Arc::clone(&config)).unwrap();
+        let mut maintenance = MaintenanceScheduler::start(Arc::clone(&config), true).unwrap();
         let mut stored = false;
         for _ in 0..300 {
             let rows = config.engine.lock().unwrap().list_page(None).unwrap().0;
@@ -420,7 +433,7 @@ mod tests {
             assert!(body["messages"].to_string().contains("What is next?"));
             send_reply(&mut second, "Ask completed");
         });
-        let mut maintenance = MaintenanceScheduler::start(Arc::clone(&config)).unwrap();
+        let mut maintenance = MaintenanceScheduler::start(Arc::clone(&config), true).unwrap();
         started_rx.recv_timeout(Duration::from_secs(3)).unwrap();
         assert_eq!(
             config.reasoning.status().unwrap().lane,
