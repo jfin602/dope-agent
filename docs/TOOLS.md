@@ -19,9 +19,9 @@ Keep distinct: (a) the few model-facing function schemas, (b) private internal R
 
 Advertise only relevant enabled schemas. A file selection enables `read`; prompt terms enable `inspect` or `open`; a selected output path enables `write`. A required read happens before any other tool in that turn. One model-facing tool can invoke many internal Rust functions. Add `edit` or constrained `bash` only in a separately authorized future coding mode if warranted; no unrestricted model-generated shell execution in the default assistant.
 
-## Project-selected Mentor Mode tools (planned; not available today)
+## Proposed optional Mentor Mode scope (not implemented)
 
-[PROJECTS.md](PROJECTS.md) and [MENTOR.md](MENTOR.md) define explicitly user-selected project folder scopes. Project selection activates the teaching behavior and may grant bounded regular-file reads under the canonical root after confirmation. The current exact-file `ReadGrant` remains the only implemented read scope; it is *not* workspace-wide today. A project-selected user also has a separate opt-in for diagnostic terminal commands, which must execute under a proven Linux OS sandbox, not merely `Command::current_dir` and an allowlist. Normal mode retains only the present read/inspect/open/write tools; project files and model output cannot authorize access. No general shell or automatically executed source edits. Keep every request/action bound to trusted active brain ID and selection epoch, and prevent stale approvals after project switch.
+[MENTOR.md](MENTOR.md) defines a future explicit project-root read grant and separately opted-in, sandbox-confined terminal diagnostics. The current single-file read grant and four model-facing tools remain the implemented behavior. A workspace root is not conferred by prompt text or daemon working directory. Ordinary `current_dir` or an allowlist cannot confine arbitrary subprocess access to the host; any Mentor terminal must have a qualified OS sandbox, fail closed without it, and obtain separate user authorization. Mentor Mode does not make Dope Agent a default coding agent or permit silent edits.
 
 ## OpenAI-compatible structured protocol and Gemma 4 fallback
 
