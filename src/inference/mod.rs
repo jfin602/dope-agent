@@ -960,7 +960,10 @@ fn ask_selected_inner(
     // This instance is scoped to one request and cannot see or mutate normal records.
     let mut private_engine = private.then(ContextEngine::transient).transpose()?;
     let local_capabilities = image.is_none()
-        && (capability_question(prompt) || (read_path.is_none() && file_open_request(prompt)));
+        && (capability_question(prompt)
+            || (config.workspace_grant.is_none()
+                && read_path.is_none()
+                && file_open_request(prompt)));
     let mut grant = if local_capabilities {
         None
     } else {
@@ -992,8 +995,13 @@ fn ask_selected_inner(
         ));
     }
     let (inspect_enabled, open_enabled) = tool_relevance(prompt);
+    let workspace_enabled = config.workspace_grant.is_some() && !local_capabilities;
     let tool_turn = !local_capabilities
-        && (grant.is_some() || write_path.is_some() || inspect_enabled || open_enabled);
+        && (grant.is_some()
+            || write_path.is_some()
+            || inspect_enabled
+            || open_enabled
+            || workspace_enabled);
     let (messages, snapshot_epoch) = {
         let (projection, recent_activity, derived, epoch) = match private_engine.as_ref() {
             Some(engine) => (
@@ -1041,6 +1049,9 @@ fn ask_selected_inner(
         if grant.is_some() {
             possible_tools.push("read");
         }
+        if workspace_enabled {
+            possible_tools.extend(["workspace_read", "workspace_list"]);
+        }
         if inspect_enabled {
             possible_tools.push("inspect");
         }
@@ -1067,9 +1078,14 @@ fn ask_selected_inner(
             })?;
         (messages, epoch)
     };
+    let mut workspace_used = false;
     let (answer, persistable) = if local_capabilities {
         (
-            request::capability_answer(read_path.is_some(), write_path.is_some()),
+            if config.workspace_grant.is_some() {
+                request::project_capability_answer()
+            } else {
+                request::capability_answer(read_path.is_some(), write_path.is_some())
+            },
             true,
         )
     } else {
@@ -1088,6 +1104,7 @@ fn ask_selected_inner(
                 on_answer: turn_id.map(|_| on_answer as &mut AnswerSink<'_>),
                 cancelled,
                 reasoning: Some(&mut reasoning),
+                workspace_used: Some(&mut workspace_used),
             },
             confirm,
         )?
@@ -1110,6 +1127,10 @@ fn ask_selected_inner(
         )
         .into());
     }
+    // File bytes and grounded answers can quote private source. Keep the
+    // complete tool-backed exchange transient until a separate explicit
+    // learning-record write is implemented.
+    let persistable = persistable && !workspace_used;
     let authority_epoch = if persistable {
         if let Some(engine) = private_engine.as_mut() {
             engine.commit_exchange(prompt, &answer, tool_turn)?;
@@ -1218,6 +1239,8 @@ const MAX_ARGUMENT_BYTES: usize = 8192;
 
 enum CheckedCall {
     Read(String),
+    WorkspaceRead(String),
+    WorkspaceList(String),
     Inspect(crate::tools::inspect::Topic),
     Open(crate::tools::open::Destination, String),
     Write(crate::tools::write::Proposal, String),
@@ -1231,6 +1254,7 @@ struct AgentRun<'a, 'b> {
     on_answer: Option<&'a mut AnswerSink<'a>>,
     cancelled: Option<&'a AtomicBool>,
     reasoning: Option<&'a mut ReasoningLease<'b>>,
+    workspace_used: Option<&'a mut bool>,
 }
 
 /// Compare serialized request bytes with the configured output reserve and
@@ -1288,10 +1312,16 @@ fn run_agent_with_status(
     let mut calls_used = 0;
     let mut read_succeeded = false;
     let mut write_attempted = false;
+    let mut workspace_operations = 0;
+    let mut workspace_deadline = None;
     let mut action_outcomes = Vec::new();
     let mut action_failed = false;
     let deadline = std::time::Instant::now() + recovery::TURN_TIMEOUT;
-    let final_only = grant.is_some() || write_path.is_some() || inspect_enabled || open_enabled;
+    let final_only = grant.is_some()
+        || config.workspace_grant.is_some()
+        || write_path.is_some()
+        || inspect_enabled
+        || open_enabled;
     let mut retried = false;
     let mut emitted = false;
     let run = (|| -> AgentResult<String> {
@@ -1300,6 +1330,11 @@ fn run_agent_with_status(
             let mut enabled = Vec::new();
             if grant.is_some() && !read_succeeded {
                 enabled.push("read");
+            }
+            if config.workspace_grant.is_some()
+                && workspace_operations < crate::tools::workspace_read::MAX_OPERATIONS
+            {
+                enabled.extend(["workspace_read", "workspace_list"]);
             }
             let after_required_read = grant.is_none() || read_succeeded;
             if inspect_enabled && after_required_read {
@@ -1417,6 +1452,7 @@ fn run_agent_with_status(
                     }
                     let mut checked = Vec::new();
                     let mut writes_in_round = 0;
+                    let mut workspace_in_round = 0;
                     for call in &calls {
                         if !call.has_valid_shape()
                             || call.arguments().len() > MAX_ARGUMENT_BYTES
@@ -1435,12 +1471,30 @@ fn run_agent_with_status(
                             )
                             .into());
                         }
+                        if matches!(call.name(), "workspace_read" | "workspace_list") {
+                            workspace_in_round += 1;
+                            if workspace_operations + workspace_in_round
+                                > crate::tools::workspace_read::MAX_OPERATIONS
+                            {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    "Project file operation limit exceeded",
+                                )
+                                .into());
+                            }
+                        }
                         let item = match call.name() {
                             "read" => CheckedCall::Read(
                                 grant
                                     .as_ref()
                                     .expect("read enabled")
                                     .authorize(call.arguments())?,
+                            ),
+                            "workspace_read" => CheckedCall::WorkspaceRead(
+                                crate::tools::workspace_read::parse(call.arguments(), false)?,
+                            ),
+                            "workspace_list" => CheckedCall::WorkspaceList(
+                                crate::tools::workspace_read::parse(call.arguments(), true)?,
                             ),
                             "inspect" => CheckedCall::Inspect(crate::tools::inspect::parse(
                                 call.arguments(),
@@ -1478,6 +1532,42 @@ fn run_agent_with_status(
                                 )?;
                                 read_succeeded = true;
                                 serde_json::json!({"ok":true,"text":content,"truncated":truncated})
+                            }
+                            CheckedCall::WorkspaceRead(path) => {
+                                workspace_operations += 1;
+                                if let Some(used) = options.workspace_used.as_deref_mut() {
+                                    *used = true;
+                                }
+                                let (content, truncated) = crate::tools::workspace_read::read(
+                                    config
+                                        .workspace_grant
+                                        .as_deref()
+                                        .expect("workspace read enabled"),
+                                    &path,
+                                    *workspace_deadline.get_or_insert_with(|| {
+                                        std::time::Instant::now()
+                                            + crate::tools::workspace_read::MAX_TIME
+                                    }),
+                                )?;
+                                serde_json::json!({"ok":true,"path":path,"text":content,"truncated":truncated})
+                            }
+                            CheckedCall::WorkspaceList(path) => {
+                                workspace_operations += 1;
+                                if let Some(used) = options.workspace_used.as_deref_mut() {
+                                    *used = true;
+                                }
+                                let (entries, truncated) = crate::tools::workspace_read::list(
+                                    config
+                                        .workspace_grant
+                                        .as_deref()
+                                        .expect("workspace list enabled"),
+                                    &path,
+                                    *workspace_deadline.get_or_insert_with(|| {
+                                        std::time::Instant::now()
+                                            + crate::tools::workspace_read::MAX_TIME
+                                    }),
+                                )?;
+                                serde_json::json!({"ok":true,"path":path,"entries":entries,"truncated":truncated})
                             }
                             CheckedCall::Inspect(topic) => {
                                 serde_json::json!({"ok":true,"data":crate::tools::inspect::execute_topic(topic)?})
@@ -1603,6 +1693,7 @@ fn run_agent(
             on_answer: None,
             cancelled: None,
             reasoning: None,
+            workspace_used: None,
         },
         confirm,
     )
@@ -1878,6 +1969,7 @@ mod tests {
             context_compaction_interval_secs: 300,
             memory_path: std::path::PathBuf::from("/nonexistent/unused-memory.db"),
             emission_fence: Arc::new(Mutex::new(())),
+            workspace_grant: None,
             brains: crate::projects::selection::BrainRouter::new(engine.clone()).unwrap(),
             engine,
             reasoning: Arc::new(coordinator::ReasoningCoordinator::new()),
@@ -3131,6 +3223,74 @@ mod tests {
     }
 
     #[test]
+    fn project_workspace_tool_reads_relative_file_without_saving_source_bytes() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let parent = temp.path().join(".config");
+        fs::create_dir(&parent).unwrap();
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+        let root = temp.path().join("source");
+        fs::create_dir(&root).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(root.join("main.rs"), "private source token\n").unwrap();
+        let registry = crate::projects::Registry::new(parent.join("dope-agent"));
+        let project = registry.create_existing("Fixture", &root).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut config = test_config(&listener);
+        config.memory_path = parent.join("dope-agent/memory.db");
+        config
+            .brains
+            .select_project(&registry, &project.id)
+            .unwrap();
+        let lease = config.brains.admit().unwrap();
+        config.engine = lease.engine.clone();
+        config.workspace_grant = lease.root_grant.clone();
+        let server = thread::spawn(move || {
+            for round in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let body = mock_request(&mut stream);
+                let reply = if round == 0 {
+                    assert!(
+                        body["tools"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .any(|tool| tool["function"]["name"] == "workspace_read")
+                    );
+                    assert!(!body.to_string().contains("private source token"));
+                    tool_call("workspace_read", r#"{"path":"main.rs"}"#)
+                } else {
+                    let messages = body["messages"].as_array().unwrap();
+                    let result = &messages[messages.len() - 1];
+                    let content: serde_json::Value =
+                        serde_json::from_str(result["content"].as_str().unwrap()).unwrap();
+                    assert_eq!(content["text"], "private source token\n");
+                    text_reply("The file contains a private token.")
+                };
+                mock_response(&mut stream, "200 OK", &reply.to_string());
+            }
+        });
+        let answer = ask_selected_context_outcome(
+            &config,
+            "Read main.rs and explain it",
+            TurnSelection::default(),
+            &mut |_| Ok(false),
+        )
+        .unwrap();
+        assert_eq!(answer.text, "The file contains a private token.");
+        assert!(
+            config
+                .engine
+                .lock()
+                .unwrap()
+                .recent_exchanges()
+                .unwrap()
+                .is_empty()
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
     fn completes_read_agent_round_trip() {
         // Create a real file for the tool to read.
         let filename = format!("dope-agent-loop-{}.txt", std::process::id());
@@ -3279,6 +3439,7 @@ mod tests {
             context_compaction_interval_secs: 300,
             memory_path: std::path::PathBuf::from("/nonexistent/unused-memory.db"),
             emission_fence: Arc::new(Mutex::new(())),
+            workspace_grant: None,
             brains: crate::projects::selection::BrainRouter::new(engine.clone()).unwrap(),
             engine,
             reasoning: Arc::new(coordinator::ReasoningCoordinator::new()),
@@ -3479,6 +3640,7 @@ mod tests {
             context_compaction_interval_secs: 300,
             memory_path: std::path::PathBuf::from("/nonexistent/unused-memory.db"),
             emission_fence: Arc::new(Mutex::new(())),
+            workspace_grant: None,
             brains: crate::projects::selection::BrainRouter::new(engine.clone()).unwrap(),
             engine,
             reasoning: Arc::new(coordinator::ReasoningCoordinator::new()),

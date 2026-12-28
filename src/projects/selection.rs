@@ -14,9 +14,8 @@ use crate::protocol::BrainId;
 
 use super::{Project, Registry, canonical_source};
 
-/// The root descriptor pins the confirmed directory identity. Task 05 adds
-/// bounded descriptor-relative file reads; no path-based read grant is exposed
-/// while that capability is absent.
+/// The root descriptor pins the confirmed directory identity. Workspace reads
+/// use this descriptor rather than resolving model paths from the process cwd.
 pub(crate) struct RootGrant {
     pub(crate) root: PathBuf,
     directory: File,
@@ -48,7 +47,12 @@ impl RootGrant {
         Ok((metadata.dev(), metadata.ino()))
     }
 
-    fn check_current(&self) -> io::Result<()> {
+    pub(crate) fn directory_fd(&self) -> std::os::fd::RawFd {
+        use std::os::fd::AsRawFd;
+        self.directory.as_raw_fd()
+    }
+
+    pub(crate) fn check_current(&self) -> io::Result<()> {
         if canonical_source(&self.root)? != self.root {
             return Err(io::Error::other("Project root changed since selection"));
         }
@@ -161,6 +165,9 @@ impl BrainRouter {
             .state
             .lock()
             .map_err(|_| io::Error::other("Brain router poisoned"))?;
+        if let Some(grant) = &state.root_grant {
+            grant.check_current()?;
+        }
         Ok((
             state.active.clone(),
             state.name.clone(),
@@ -169,10 +176,8 @@ impl BrainRouter {
         ))
     }
 
-    /// This internal transition is not exposed through IPC until Task 05
-    /// installs secure subtree reads. Callers hold the registry mutation lock
-    /// and complete the visible confirmation before invoking this method.
-    #[allow(dead_code)] // Public selection is intentionally closed until Task 05.
+    /// Callers hold the registry mutation lock and complete the visible
+    /// confirmation before invoking this atomic brain-and-grant transition.
     pub(crate) fn select_project(&self, registry: &Registry, id: &str) -> io::Result<u64> {
         if self
             .state
@@ -191,6 +196,7 @@ impl BrainRouter {
             return Err(io::Error::other("Project is inactive"));
         }
         let root_grant = Arc::new(RootGrant::open(&project)?);
+        crate::tools::workspace_read::verify_root(&root_grant)?;
         let database = registry.database_path(id)?;
         ContextEngine::check_current_at(&database)?;
         let engine = Arc::new(Mutex::new(ContextEngine::open_existing_at(&database)?));
@@ -215,7 +221,6 @@ impl BrainRouter {
         Ok(state.epoch)
     }
 
-    #[allow(dead_code)] // Public selection is intentionally closed until Task 05.
     pub(crate) fn select_general(&self) -> io::Result<u64> {
         let mut state = self
             .state

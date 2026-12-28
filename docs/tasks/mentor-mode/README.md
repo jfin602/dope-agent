@@ -1,6 +1,6 @@
 # Project Mentor Mode — implementation prompt stack
 
-**Implementation underway on `codex/mentor-integration`, 2026-12-28. Main remains unchanged.** The owner authorized this run. The shared MVP 5 engine and v1 migration are integrated; Tasks 01–02 and Task 03 internal brain routing are source-qualified. Public selection, workspace reads and teaching remain pending. Selecting a registered project must automatically enable Mentor Mode; there is no mode toggle. The general assistant remains available. [PROJECTS.md](../../PROJECTS.md) and [MENTOR.md](../../MENTOR.md) are product authority.
+**Implementation underway on `codex/mentor-integration`, 2026-12-28. Main remains unchanged.** The owner authorized this run. The shared MVP 5 engine and v1 migration are integrated; Tasks 01–03 and 05 are source-qualified. Public selection is available through typed IPC/CLI with exact root confirmation; desktop activation and teaching remain pending. Selecting a registered project must automatically enable Mentor Mode; there is no mode toggle. The general assistant remains available. [PROJECTS.md](../../PROJECTS.md) and [MENTOR.md](../../MENTOR.md) are product authority.
 
 ## Verified source baseline
 

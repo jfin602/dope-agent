@@ -1,6 +1,6 @@
 # Mentor Mode — workspace-scoped local teaching
 
-**Owner-updated 2026-12-27. Status: planned, not implemented.** [PROJECTS.md](PROJECTS.md) is authoritative for projects, the header/page, separate SQLite brains, storage and selection lifecycle. This replaces the obsolete idea of a standalone Mentor Mode toggle. The existing [AGENTS.md](../AGENTS.md) teaching contract and [COURSE.md](COURSE.md) govern learning behavior. A Task 07 internal sandbox runner is staged in an isolated worktree with a PARTIAL qualification receipt; it has no user or model activation.
+**Status 2026-12-28: registry, private brains, confirmed project selection and bounded workspace reads are implemented in source on the Mentor integration branch. Desktop activation, trusted teaching instructions, learning records and terminal wiring remain pending.** [PROJECTS.md](PROJECTS.md) is authoritative for projects, the header/page, separate SQLite brains, storage and selection lifecycle. This replaces the obsolete idea of a standalone Mentor Mode toggle. The existing [AGENTS.md](../AGENTS.md) teaching contract and [COURSE.md](COURSE.md) govern learning behavior. Task 07 has an internal sandbox runner in this integration branch; it has no user or model activation.
 
 ## Experience
 

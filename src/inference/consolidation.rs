@@ -446,6 +446,7 @@ mod tests {
             context_compaction_interval_secs: 300,
             memory_path: path.to_path_buf(),
             emission_fence: Arc::new(Mutex::new(())),
+            workspace_grant: None,
             brains: crate::projects::selection::BrainRouter::new(Arc::clone(&engine)).unwrap(),
             engine,
             reasoning: Arc::new(ReasoningCoordinator::new()),

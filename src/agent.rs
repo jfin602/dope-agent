@@ -620,6 +620,7 @@ mod tests {
             screen_capture_interval_secs: 15,
             context_compaction_interval_secs: 1,
             memory_path: path,
+            workspace_grant: None,
             brains: crate::projects::selection::BrainRouter::new(Arc::clone(&engine)).unwrap(),
             engine,
             emission_fence: Arc::new(Mutex::new(())),

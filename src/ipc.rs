@@ -697,6 +697,7 @@ fn handle_client(
     let mut selected_config = config.as_ref().clone();
     if let Some(lease) = &brain_lease {
         selected_config.engine = Arc::clone(&lease.engine);
+        selected_config.workspace_grant = lease.root_grant.clone();
         if matches!(lease.id, BrainId::Project(_)) {
             // A registered project explicitly owns durable memory even when
             // General was configured as transient.
@@ -742,7 +743,7 @@ fn handle_client(
 
             Ok(Request::BrainStatus) => match config.brains.status() {
                 Ok((brain, name, epoch, root)) => Response::BrainStatus {
-                    read_granted: false,
+                    read_granted: root.is_some(),
                     brain,
                     name,
                     root: root.and_then(|path| path.to_str().map(str::to_owned)),
@@ -753,11 +754,65 @@ fn handle_client(
                 },
             },
 
-            Ok(Request::ProjectSelect { .. } | Request::ProjectGeneral) => Response::Error {
-                message:
-                    "Project selection is unavailable until secure workspace reads are installed"
-                        .into(),
-            },
+            Ok(Request::ProjectSelect { id }) => {
+                let result = (|| -> io::Result<Response> {
+                    let registry = project_registry(&config)?;
+                    let project = registry.read(&id)?;
+                    if !project.active {
+                        return Err(io::Error::other("Project is inactive"));
+                    }
+                    let root = projects::canonical_source(&project.root)?;
+                    if root != project.root {
+                        return Err(io::Error::other("Project root changed since registration"));
+                    }
+                    project_confirmation(
+                        &mut stream,
+                        &format!(
+                            "Select project '{}' at {}? This grants bounded on-demand reads of regular files under this folder, including hidden files that may contain secrets. It does not grant terminal, writes or screen access",
+                            project.name,
+                            root.display(),
+                        ),
+                    )?;
+                    let _lock = projects::MUTATION_LOCK
+                        .lock()
+                        .map_err(|_| io::Error::other("Project registry lock poisoned"))?;
+                    if registry.read(&id)? != project {
+                        return Err(io::Error::other("Project changed during confirmation"));
+                    }
+                    config.brains.select_project(&registry, &id)?;
+                    let (brain, name, epoch, root) = config.brains.status()?;
+                    Ok(Response::BrainStatus {
+                        brain,
+                        name,
+                        epoch,
+                        read_granted: true,
+                        root: root.and_then(|path| path.to_str().map(str::to_owned)),
+                    })
+                })();
+                result.unwrap_or_else(|error| Response::Error {
+                    message: error.to_string(),
+                })
+            }
+            Ok(Request::ProjectGeneral) => {
+                let changed = (|| -> io::Result<u64> {
+                    let _lock = projects::MUTATION_LOCK
+                        .lock()
+                        .map_err(|_| io::Error::other("Project registry lock poisoned"))?;
+                    config.brains.select_general()
+                })();
+                match changed {
+                    Ok(epoch) => Response::BrainStatus {
+                        brain: BrainId::General,
+                        name: "Dope Agent".into(),
+                        root: None,
+                        epoch,
+                        read_granted: false,
+                    },
+                    Err(error) => Response::Error {
+                        message: error.to_string(),
+                    },
+                }
+            }
 
             Ok(
                 request @ (Request::ProjectList { .. }
@@ -2373,6 +2428,7 @@ mod tests {
             context_compaction_interval_secs: 300,
             memory_path: std::path::PathBuf::from("/nonexistent/unused-memory.db"),
             emission_fence: std::sync::Arc::new(std::sync::Mutex::new(())),
+            workspace_grant: None,
             brains: crate::projects::selection::BrainRouter::new(engine.clone()).unwrap(),
             engine,
             reasoning: std::sync::Arc::new(
@@ -2545,6 +2601,79 @@ mod tests {
         assert!(matches!(server.request(&Request::MemoryListScoped {
             brain: BrainId::Project(b.id.clone()), epoch: epoch_b, before_id: None,
         }), Response::ScopedMemoryPage { entries, .. } if entries.len() == 1 && entries[0].user_preview == "B secret"));
+    }
+
+    #[test]
+    fn project_selection_confirms_root_and_revokes_grant_on_return_to_general() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let parent = temp.path().join(".config");
+        fs::create_dir(&parent).unwrap();
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+        let registry = Registry::new(parent.join("dope-agent"));
+        let root = temp.path().join("source");
+        fs::create_dir(&root).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        let project = registry.create_existing("Rust Lessons", &root).unwrap();
+        let mut config = Arc::try_unwrap(test_config()).ok().unwrap();
+        config.memory_path = parent.join("dope-agent/memory.db");
+        let server = RunningServer::with_config(Arc::new(config));
+        let selection = Request::ProjectSelect {
+            id: project.id.clone(),
+        };
+        let denied =
+            request_at_with_approval(&selection, &server.socket.path, &mut |_, summary| {
+                assert!(summary.contains(root.to_str().unwrap()));
+                assert!(summary.contains("hidden files"));
+                Ok(false)
+            })
+            .unwrap();
+        assert!(matches!(denied, Response::Error { .. }));
+        assert!(matches!(
+            server.request(&Request::BrainStatus),
+            Response::BrainStatus {
+                brain: BrainId::General,
+                read_granted: false,
+                ..
+            }
+        ));
+
+        let selected =
+            request_at_with_approval(&selection, &server.socket.path, &mut |_, _| Ok(true))
+                .unwrap();
+        let selected_epoch = match selected {
+            Response::BrainStatus {
+                brain: BrainId::Project(id),
+                root: Some(path),
+                read_granted: true,
+                epoch,
+                ..
+            } => {
+                assert_eq!(id, project.id);
+                assert_eq!(path, root.to_str().unwrap());
+                epoch
+            }
+            other => panic!("Unexpected selection response: {other:?}"),
+        };
+        assert!(matches!(
+            server.request(&Request::BrainStatus),
+            Response::BrainStatus {
+                brain: BrainId::Project(_),
+                read_granted: true,
+                ..
+            }
+        ));
+        assert!(
+            matches!(server.request(&Request::ProjectGeneral), Response::BrainStatus { brain: BrainId::General, read_granted: false, epoch, .. } if epoch > selected_epoch)
+        );
+        assert!(matches!(
+            server.request(&Request::BrainStatus),
+            Response::BrainStatus {
+                root: None,
+                read_granted: false,
+                ..
+            }
+        ));
     }
 
     #[test]

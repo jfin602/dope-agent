@@ -435,6 +435,7 @@ mod tests {
             context_compaction_interval_secs: 300,
             memory_path: std::path::PathBuf::from("/nonexistent/unused-memory.db"),
             emission_fence: std::sync::Arc::new(std::sync::Mutex::new(())),
+            workspace_grant: None,
             brains: crate::projects::selection::BrainRouter::new(Arc::clone(&engine)).unwrap(),
             engine,
             reasoning: Arc::new(crate::inference::coordinator::ReasoningCoordinator::new()),

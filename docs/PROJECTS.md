@@ -1,6 +1,6 @@
 # Projects — selected experience and storage contract
 
-**Decision: 2026-12-27. Status: registry, Projects page and internal General/project brain routing implemented in the Mentor integration branch; public selection and teaching remain planned.** This document supersedes any earlier Mentor Mode design requiring a separate mode toggle or mixing all project memories in one physical database. The existing `AGENTS.md` teaching contract remains in force. See [MENTOR.md](MENTOR.md), [MEMORY.md](MEMORY.md), [CONTEXT.md](CONTEXT.md), [CONFIG.md](CONFIG.md) and [TOOLS.md](TOOLS.md).
+**Decision: 2026-12-27. Status: registry, Projects page, private brains, confirmed public selection and bounded workspace reads implemented in the Mentor integration branch; desktop activation and teaching remain pending.** This document supersedes any earlier Mentor Mode design requiring a separate mode toggle or mixing all project memories in one physical database. The existing `AGENTS.md` teaching contract remains in force. See [MENTOR.md](MENTOR.md), [MEMORY.md](MEMORY.md), [CONTEXT.md](CONTEXT.md), [CONFIG.md](CONFIG.md) and [TOOLS.md](TOOLS.md).
 
 ## Product behavior
 
@@ -68,4 +68,4 @@ Terminal is a **separate per-project opt-in**. It starts with validated diagnost
 7. Terminal cannot execute without separate opt-in; sandbox escape, network and host-secret tests fail closed. No project selection alone enables screen capture.
 8. Deleting one project's brain leaves its source folder, other project brains and general `memory.db` unchanged.
 
-Treat isolated source tests, live model, native desktop and installed/service qualification as distinct receipts. The registry's source fixtures cover creation, private storage, naming, re-link, unregister and deletion. Selection, native desktop flow, live voice and sandboxed diagnostics remain unqualified.
+Treat isolated source tests, live model, native desktop and installed/service qualification as distinct receipts. Source fixtures cover creation, private storage, naming, re-link, unregister, deletion, confirmed selection, revocation and bounded file reads. Native desktop flow, live voice and model answers, and sandboxed diagnostics remain unqualified.

@@ -21,8 +21,7 @@ pub enum Request {
     },
     Models,
     BrainStatus,
-    /// Public selection remains disabled until the secure workspace read
-    /// capability and complete UI transition are installed.
+    /// Selection requires an exact confirmation of the canonical project root.
     ProjectSelect {
         id: String,
     },

@@ -62,6 +62,20 @@ pub(super) fn build_with_tools(
                     }
                 }
             }),
+            "workspace_read" => json!({
+                "type": "function", "function": {
+                    "name": "workspace_read",
+                    "description": "Read at most 4096 bytes of a regular UTF-8 file under the confirmed project folder. Use a relative path; no symlinks or mount crossings.",
+                    "parameters": {"type":"object","properties":{"path":{"type":"string","description":"Relative project file path"}},"required":["path"],"additionalProperties":false}
+                }
+            }),
+            "workspace_list" => json!({
+                "type": "function", "function": {
+                    "name": "workspace_list",
+                    "description": "List a bounded set of regular files and directories under the confirmed project folder. Use . for the root or a relative directory path.",
+                    "parameters": {"type":"object","properties":{"path":{"type":"string","description":"Relative project directory path or ."}},"required":["path"],"additionalProperties":false}
+                }
+            }),
             "inspect" => {
                 json!({"type":"function","function":{"name":"inspect","description":"Inspect current Linux system status","parameters":{"type":"object","properties":{"topic":{"type":"string","enum":["os","memory","cpu","disk","uptime","processes"]}},"required":["topic"],"additionalProperties":false}}})
             }
@@ -142,6 +156,10 @@ pub(super) fn capability_answer(read_selected: bool, write_selected: bool) -> St
         "For this reply, no action tools are enabled or executed and no model request is made.",
     );
     answer
+}
+
+pub(super) fn project_capability_answer() -> String {
+    "This project has a confirmed folder-read grant. I can list up to 24 regular files and directories at a time and read the first 4096 UTF-8 bytes of a relative file path, with at most four workspace operations per turn. Hidden files are in scope. I cannot follow symlinks, cross mounts, run terminal commands, write project files, or capture the screen from this grant. File contents and tool results are temporary; no model request or file read was made for this capability answer.".into()
 }
 
 pub(super) fn tool_result(call_id: &str, content: &str) -> Value {

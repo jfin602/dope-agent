@@ -348,6 +348,10 @@ fn main() -> ExitCode {
             let args = env::args().skip(2).collect::<Vec<_>>();
             match args.as_slice() {
                 [action] if action == "status" => commands::ipc_action(Request::BrainStatus),
+                [action, id] if action == "select" => {
+                    commands::ipc_action(Request::ProjectSelect { id: id.clone() })
+                }
+                [action] if action == "general" => commands::ipc_action(Request::ProjectGeneral),
                 [action] if action == "list" => {
                     commands::ipc_action(Request::ProjectList { after_id: None })
                 }
@@ -392,7 +396,7 @@ fn main() -> ExitCode {
                 }
                 _ => {
                     eprintln!(
-                        "Usage: dope-agent project list [after-id] | create <name> <absolute-root> | create-new <name> <absolute-parent> <folder> | rename <id> <name> | relink <id> <absolute-root> | unregister <id> | restore <id> | delete-brain <inactive-id>"
+                        "Usage: dope-agent project status | list [after-id] | select <id> | general | create <name> <absolute-root> | create-new <name> <absolute-parent> <folder> | rename <id> <name> | relink <id> <absolute-root> | unregister <id> | restore <id> | delete-brain <inactive-id>"
                     );
                     ExitCode::FAILURE
                 }
