@@ -8,6 +8,10 @@ The first target is a Linux Mint/Cinnamon/X11 desktop assistant built with **Sli
 
 Dope Agent will use one SQLite-backed document-relational context engine as its sole memory authority across text, voice, desktop observations, working context, episodes and knowledge. With persistence disabled, the same engine uses in-memory SQLite; private turns are isolated. A configurable local multimodal reasoning model (Gemma 4 is the initial target) interprets meaningful screen changes only with explicit permission, and interactive questions take priority over bounded background observation and consolidation. Raw screenshots and audio are not durable memory by default. See [context contract](docs/CONTEXT.md), [memory contract](docs/MEMORY.md) and [MVP 5 implementation prompts](docs/tasks/mvp5/README.md). The current five-exchange implementation remains until migration and qualification.
 
+## Mentor Mode — project-scoped teaching (planned)
+
+An optional [Mentor Mode](docs/MENTOR.md) will let the learner select a project directory as an explicit read scope. It will teach by explaining concepts, offering hints, reviewing attempts and using actual project evidence rather than automatically writing code. A separately opted-in terminal tool may run bounded diagnostic commands within a **verified OS sandbox** rooted at the selected workspace; setting the working directory alone is not confinement. This design is **not implemented**; there is no general shell tool in the current source. See the [staged implementation tasks](docs/tasks/mentor-mode/README.md).
+
 ## Long-term experience: animated desktop companions (planned)
 
 The intended main desktop interface is an expressive **customizable animated creature**, visible persistently or only on a configurable hotkey, with a background-only mode too. Real listening, thinking, speaking and failure events drive its animation. The current popup will remain accessible as a full **Slint settings/management window** for text, models, memory, action approvals, diagnostics and tasks needing a GUI. Closing either UI never shuts down the Rust daemon or clears context.
