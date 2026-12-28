@@ -8,6 +8,12 @@ The first target is a Linux Mint/Cinnamon/X11 desktop assistant built with **Sli
 
 Dope Agent will use one SQLite-backed document-relational context engine as its sole memory authority across text, voice, desktop observations, working context, episodes and knowledge. With persistence disabled, the same engine uses in-memory SQLite; private turns are isolated. A configurable local multimodal reasoning model (Gemma 4 is the initial target) interprets meaningful screen changes only with explicit permission, and interactive questions take priority over bounded background observation and consolidation. Raw screenshots and audio are not durable memory by default. See [context contract](docs/CONTEXT.md), [memory contract](docs/MEMORY.md) and [MVP 5 implementation prompts](docs/tasks/mvp5/README.md). The current five-exchange implementation remains until migration and qualification.
 
+## Projects and automatic Mentor Mode (planned)
+
+A **Projects** button in the top header will open an in-window project selection page where you can register an existing working directory or create a new project. Selecting a project automatically activates a learner-first **Mentor Mode** and replaces the header's "Dope Agent" title with the selected project name. Returning to General Assistant restores normal behavior. Each project gets a **separate physical SQLite `memory.db`** under `~/.config/dope-agent/projects/<stable-id>/`, isolated from all other projects and the existing general `~/.config/dope-agent/memory.db`. All brains use the same unified context-engine implementation; there will be no automatic cross-project recall.
+
+A selected project's root is the authorized scope for bounded file reads. Diagnostic terminal commands require **separate explicit permission and a Linux OS sandbox**; a process working directory alone does not restrict file access. Source edits remain learner-led, and project selection does not grant screen capture or always-on audio. This feature is documented but **not implemented**: see [project architecture](docs/PROJECTS.md), [Mentor teaching contract](docs/MENTOR.md) and [five implementation tasks](docs/tasks/mentor-mode/README.md).
+
 ## Long-term experience: animated desktop companions (planned)
 
 The intended main desktop interface is an expressive **customizable animated creature**, visible persistently or only on a configurable hotkey, with a background-only mode too. Real listening, thinking, speaking and failure events drive its animation. The current popup will remain accessible as a full **Slint settings/management window** for text, models, memory, action approvals, diagnostics and tasks needing a GUI. Closing either UI never shuts down the Rust daemon or clears context.
@@ -77,6 +83,8 @@ This formats source, checks and lints all targets, and runs tests. Use `cargo fm
 
 - [Product principles](docs/PRINCIPLES.md): Voice, Memory, Speed, Accuracy and supporting invariants.
 - [Product roadmap](docs/ROADMAP.md): MVP milestones and acceptance gates.
+- [Project selection and isolated brains](docs/PROJECTS.md): automatic Mentor Mode from selected project, Slint project page and per-project SQLite stores.
+- [Mentor contract and tasks](docs/MENTOR.md): learner-led project guidance, permissions and terminal-scoping contract.
 - [Voice experience](docs/VOICE.md): local runtime choices, interaction, streaming and cancellation contracts.
 - [Companion specification](docs/COMPANIONS.md): planned overlay, presence modes, animation state, safe packs, prompt kits and jfin.dev community.
 - [MVP 4 implementation prompts](docs/tasks/mvp4/README.md): ordered, separately authorized Codex tasks.
