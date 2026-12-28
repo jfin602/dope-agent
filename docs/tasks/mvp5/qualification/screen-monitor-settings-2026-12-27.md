@@ -1,6 +1,6 @@
 # Screen monitor, activity records and compaction — 2026-12-27
 
-Status: **source-qualified, live activity pending provider capacity and installed checks**. Work is in isolated branch `codex/mvp5-stack5-run`; the dirty owner checkout was not edited.
+Status: **source-qualified, installed activity observed; live compaction and latency qualification remain open**. Work is in isolated branch `codex/mvp5-stack5-run`; the dirty owner checkout was not edited.
 
 ## User controls and source behavior
 
@@ -20,3 +20,11 @@ Status: **source-qualified, live activity pending provider capacity and installe
 ## Installed boundary
 
 The final source was built into offline release `0.1.0-c8d2ac091552`. The package builder verified 26 pinned payload files; all 26 extracted checksums passed. The installed binary and source release binary share SHA-256 `2da131a6330240573ea1a691dfa98e19476672fc76889761b8340bfa6b294dd5`. The user service and desktop restarted as PIDs `38247` and `38248`; `ping` returned `pong`. The daemon inherited `DISPLAY=:0`, `XAUTHORITY=/home/jfin/.Xauthority` and `XDG_SESSION_TYPE=x11`, then reported capture Armed, scope display all, and storage consent Armed. The owner model still advertises one parallel request slot, so this installed build will not issue background image/model calls or create activity rows until that capacity changes. The live viewer still reports a compatible v8 store with zero records. Installed Ask latency under concurrent model load, physical voice, and ongoing full-screen interpretation quality remain unqualified.
+
+## Two-slot follow-up — 2026-12-28
+
+- The exact loaded `google/gemma-4-26b-a4b-qat` instance now advertises `parallel: 2`, and `/v1/models` lists that ID. Screen capture and storage consent remained armed; Memory Viewer still showed zero records after the two-slot change and a daemon restart.
+- The old background capability proof allowed only two seconds per synthetic image. A direct synthetic request to the same local model exceeded two seconds; the next warm request completed in 1.767 seconds. A timed-out request leaves the separate background lane in `Settling`, and two proof failures were permanently cached without an owner-visible error. This is the supported diagnosis for the empty activity store; no raw screen image or contents were inspected during diagnosis.
+- Raised the background proof request bound to eight seconds, retained the 30-second cooldown but removed the permanent failure count, and added an error log for proof failure. A transport timeout still leaves its background lane in `Settling` because the provider's completion is uncertain; daemon restart is the current recovery. The foreground lane remains separate.
+- `make verify` passed again: 298 tests passed, none failed, eight ignored, with all-target check and strict Clippy. Focused full-display and proof-cooldown tests passed. Release `0.1.0-07ad97257813` was built, 26 package files verified, and installed binary/source SHA-256 matched: `2e7100c102e8a0179b12c465902c491612981e32112d183b9913716a4224305f`.
+- With that release running, the viewer's live v8 store showed two `observation` rows within 25 seconds. A private foreground question completed in 6.27 seconds while the monitor was enabled; that is one installed sample, not a latency guarantee. Live timer compaction, sustained foreground latency, and physical voice remain open.

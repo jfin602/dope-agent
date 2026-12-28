@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use serde_json::json;
+use tracing::warn;
 
 use super::coordinator::{LaneState, WorkKind};
 use super::image::{self, VerifiedImageProvider};
@@ -20,8 +21,7 @@ use crate::screen_capture::ScreenSource;
 
 const PROOF_LIFETIME: Duration = Duration::from_secs(300);
 const FAILED_PROOF_COOLDOWN: Duration = Duration::from_secs(30);
-const MAX_PROOF_FAILURES: u8 = 2;
-const BACKGROUND_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+const BACKGROUND_PROBE_TIMEOUT: Duration = Duration::from_secs(8);
 const MAX_COMMIT_FRAME_AGE: Duration = Duration::from_secs(12);
 const MAX_PROPOSAL_BYTES: usize = 128;
 
@@ -87,12 +87,11 @@ pub(crate) enum ObservationResult {
 }
 
 /// At most one event, one frame and one proposal can be live in a worker.
-/// A failed synthetic probe is cooled down and never retried per event.
+/// A failed synthetic probe is cooled down before another changed sample can retry.
 pub(crate) struct ObservationWorker {
     inbox: ObservationInbox,
     proof: Option<CapabilityProof>,
     failed_identity: Option<(String, String)>,
-    proof_failures: u8,
     last_failed_probe: Option<Instant>,
 }
 
@@ -102,7 +101,6 @@ impl ObservationWorker {
             inbox: ObservationInbox::new(),
             proof: None,
             failed_identity: None,
-            proof_failures: 0,
             last_failed_probe: None,
         }
     }
@@ -162,13 +160,11 @@ impl ObservationWorker {
         self.proof = None;
         if self.failed_identity.as_ref() != Some(&identity) {
             self.failed_identity = Some(identity);
-            self.proof_failures = 0;
             self.last_failed_probe = None;
         }
-        if self.proof_failures >= MAX_PROOF_FAILURES
-            || self
-                .last_failed_probe
-                .is_some_and(|last| last.elapsed() < FAILED_PROOF_COOLDOWN)
+        if self
+            .last_failed_probe
+            .is_some_and(|last| last.elapsed() < FAILED_PROOF_COOLDOWN)
         {
             return Ok(false);
         }
@@ -206,14 +202,13 @@ impl ObservationWorker {
                     established_at: Instant::now(),
                     provider,
                 });
-                self.proof_failures = 0;
                 self.last_failed_probe = None;
                 Ok(true)
             }
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(false),
             Err(error) if error.kind() == io::ErrorKind::PermissionDenied => Err(error),
-            Err(_) => {
-                self.proof_failures += 1;
+            Err(error) => {
+                warn!(%error, "Background vision proof failed");
                 self.last_failed_probe = Some(Instant::now());
                 Ok(false)
             }
@@ -1222,7 +1217,7 @@ mod tests {
         let proof = thread::spawn(move || {
             let mut worker = ObservationWorker::new();
             let result = worker.ensure_proof(&running, &mut || Ok(())).unwrap();
-            (result, worker.proof_failures)
+            (result, worker.last_failed_probe.is_some())
         });
         seen_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         let reasoning = Arc::clone(&config.reasoning);
@@ -1235,7 +1230,7 @@ mod tests {
             thread::yield_now();
         }
         release_tx.send(()).unwrap();
-        assert_eq!(proof.join().unwrap(), (false, 0));
+        assert_eq!(proof.join().unwrap(), (false, false));
         interactive.join().unwrap();
         server.join().unwrap();
         assert_eq!(config.reasoning.status().unwrap().lane, LaneState::Idle);
@@ -1514,15 +1509,22 @@ mod tests {
                 .ensure_proof(&changed_config, &mut || Ok(()))
                 .unwrap()
         );
-        assert_eq!(worker.proof_failures, 1);
+        let first_failure = worker.last_failed_probe.unwrap();
         assert!(
             !worker
                 .ensure_proof(&changed_config, &mut || Ok(()))
                 .unwrap()
         );
-        assert_eq!(
-            worker.proof_failures, 1,
-            "event load must not repeatedly probe"
+        assert_eq!(worker.last_failed_probe, Some(first_failure));
+        worker.last_failed_probe = Some(Instant::now() - FAILED_PROOF_COOLDOWN);
+        assert!(
+            !worker
+                .ensure_proof(&changed_config, &mut || Ok(()))
+                .unwrap()
+        );
+        assert!(
+            worker.last_failed_probe.unwrap().elapsed() < FAILED_PROOF_COOLDOWN,
+            "a later changed sample may retry after cooldown"
         );
         {
             let mut policy = changed_config.observation.lock().unwrap();
