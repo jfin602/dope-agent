@@ -1,4 +1,4 @@
-//! Conservative spoken subset of classified answer text; the canonical text stays separate.
+//! Speak classified answer text while keeping the canonical written answer separate.
 
 #[derive(Default)]
 pub(crate) struct Phrases {
@@ -13,7 +13,7 @@ const MAX_GROUP_BYTES: usize = 1_200;
 fn speakable(text: &str) -> bool {
     let text = text.trim();
     !text.is_empty()
-        && text.len() <= 2_000
+        && text.len() <= 500
         && !text.starts_with("Verified actions:")
         && !text.starts_with("Action outcomes:")
         && !text.starts_with("Agent request failed:")
@@ -37,16 +37,78 @@ fn speakable(text: &str) -> bool {
             .any(|ch| matches!(ch, '{' | '}' | '[' | ']' | '`'))
 }
 
-impl Phrases {
-    pub(crate) fn push(&mut self, delta: &str) -> Vec<String> {
-        if self.disabled {
+/// Render common prose formatting for speech, then split within Pocket's short phrase budget.
+fn final_chunks(answer: &str) -> Vec<String> {
+    if answer.trim().is_empty()
+        || answer.trim_start().starts_with('[')
+        || answer.starts_with("Verified actions:")
+        || answer.starts_with("Action outcomes:")
+        || answer.starts_with("Agent request failed:")
+        || answer.contains("<|")
+        || answer.contains("```")
+        || answer.chars().any(|ch| matches!(ch, '{' | '}' | '`'))
+    {
+        return Vec::new();
+    }
+    let mut prose = String::new();
+    for raw_line in answer.lines() {
+        let line = raw_line.trim();
+        let line = line
+            .strip_prefix("# ")
+            .or_else(|| line.strip_prefix("## "))
+            .or_else(|| line.strip_prefix("### "))
+            .unwrap_or(line);
+        let line = line
+            .strip_prefix("- ")
+            .or_else(|| line.strip_prefix("* "))
+            .unwrap_or(line);
+        let line = line
+            .split_once(". ")
+            .filter(|(number, _)| {
+                !number.is_empty()
+                    && number.len() <= 2
+                    && number.bytes().all(|byte| byte.is_ascii_digit())
+            })
+            .map_or(line, |(_, text)| text);
+        let line = line.replace("**", "").replace("__", "");
+        let line = line.trim();
+        if !line.is_empty() {
+            if !prose.is_empty() {
+                prose.push(' ');
+            }
+            prose.push_str(line);
+        }
+    }
+    let mut chunks = Vec::new();
+    let mut chunk = String::new();
+    for word in prose.split_whitespace() {
+        if word.len() > 500 {
             return Vec::new();
         }
-        if self.seen.len() + delta.len() > 6_000 {
+        if !chunk.is_empty() && chunk.len() + word.len() + 1 > 500 {
+            chunks.push(std::mem::take(&mut chunk));
+        }
+        if !chunk.is_empty() {
+            chunk.push(' ');
+        }
+        chunk.push_str(word);
+    }
+    if !chunk.is_empty() {
+        chunks.push(chunk);
+    }
+    chunks
+}
+
+impl Phrases {
+    pub(crate) fn push(&mut self, delta: &str) -> Vec<String> {
+        if self.seen.len() + delta.len() > 32_768 {
             self.disabled = true;
             return Vec::new();
         }
         self.seen.push_str(delta);
+        if self.disabled {
+            return Vec::new();
+        }
         self.pending.push_str(delta);
         let mut ready = Vec::new();
         loop {
@@ -99,18 +161,17 @@ impl Phrases {
         ready
     }
 
-    pub(crate) fn finish(&self, answer: &str) -> Option<String> {
-        if self.disabled {
-            return None;
-        }
-        let tail = if self.seen == answer {
-            self.pending.trim()
+    pub(crate) fn finish(&self, answer: &str) -> Vec<String> {
+        // Resume after verified early speech; otherwise use the complete final
+        // answer only when no provisional phrase has been spoken.
+        let remaining = if self.seen == answer {
+            &answer[self.emitted..]
         } else if self.emitted == 0 {
-            answer.trim()
+            answer
         } else {
-            return None;
+            return Vec::new();
         };
-        speakable(tail).then(|| tail.to_owned())
+        final_chunks(remaining)
     }
 }
 
@@ -128,8 +189,8 @@ mod tests {
         assert_eq!(phrases.finish("The cat is here. It purrs. It naps."), None);
         assert!(phrases.push(" It wakes.").is_empty());
         assert_eq!(
-            phrases.finish("The cat is here. It purrs. It naps. It wakes."),
-            Some("It wakes.".into())
+            phrases.finish("The cat is here. It purrs."),
+            vec!["It purrs."]
         );
     }
 
@@ -179,17 +240,48 @@ mod tests {
     fn structured_or_diagnostic_text_is_not_spoken() {
         let mut phrases = Phrases::default();
         assert!(phrases.push("```rust\nlet x = 1;\n```").is_empty());
-        assert_eq!(phrases.finish("```rust\nlet x = 1;\n```"), None);
+        assert!(phrases.finish("```rust\nlet x = 1;\n```").is_empty());
         assert_eq!(
             Phrases::default().finish("Verified actions: opened website"),
-            None
+            Vec::<String>::new()
         );
+        assert!(Phrases::default().finish("[1, 2, 3]").is_empty());
         let mut list = Phrases::default();
         assert!(list.push("Here are facts:\n\n1. Cats purr. ").is_empty());
-        assert_eq!(list.finish("Here are facts:\n\n1. Cats purr. "), None);
-        assert_eq!(Phrases::default().finish("**Bold:** Cats purr."), None);
+        assert_eq!(
+            list.finish("Here are facts:\n\n1. Cats purr. "),
+            vec!["Here are facts: Cats purr."]
+        );
+        assert_eq!(
+            Phrases::default().finish("**Bold:** Cats purr."),
+            vec!["Bold: Cats purr."]
+        );
         let mut long = Phrases::default();
         assert!(long.push(&"x".repeat(6_001)).is_empty());
-        assert_eq!(long.finish("x"), None);
+        assert_eq!(long.finish("x"), vec!["x"]);
+    }
+
+    #[test]
+    fn formatted_final_answer_is_read_back_in_bounded_order() {
+        let answer = format!(
+            "## Summary\n- **First:** {}\n- Second: done.",
+            "word ".repeat(150)
+        );
+        let chunks = Phrases::default().finish(&answer);
+        assert!(chunks.len() > 1);
+        assert!(chunks.iter().all(|chunk| chunk.len() <= 500));
+        assert!(chunks.join(" ").starts_with("Summary First: word"));
+        assert!(chunks.join(" ").ends_with("Second: done."));
+    }
+
+    #[test]
+    fn final_formatting_after_an_early_phrase_does_not_repeat_it() {
+        let mut phrases = Phrases::default();
+        assert_eq!(phrases.push("First. "), vec!["First."]);
+        assert!(phrases.push("**Second:** done.").is_empty());
+        assert_eq!(
+            phrases.finish("First. **Second:** done."),
+            vec!["Second: done."]
+        );
     }
 }

@@ -1441,6 +1441,9 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
                 let (speech_sender, speech_worker) = if let (Some(config), Some(speech_cancelled)) =
                     (result_voice_config, speech_cancelled.clone())
                 {
+                    // The final answer is capped by IPC; keep every classified phrase
+                    // without making model event handling wait for audio playback.
+                    let (sender, receiver) = mpsc::channel::<String>();
                     let speech_window = worker_window.clone();
                     let speech_active = result_active_voice.clone();
                     let worker = std::thread::Builder::new()
@@ -1529,7 +1532,7 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
                         for phrase in phrases.push(delta) {
                             acknowledgement.stop();
                             if let Some(sender) = &speech_sender {
-                                let sent = sender.try_send(SpeechWork::Answer(phrase)).is_ok();
+                                let sent = sender.send(phrase).is_ok();
                                 queued_any |= sent;
                                 speech_skipped |= !sent;
                             }
@@ -1567,12 +1570,13 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
                     && !cancelled
                         .as_ref()
                         .is_some_and(|flag| flag.load(Ordering::Acquire))
-                    && let Some(tail) = phrases.finish(&text)
                     && let Some(sender) = &speech_sender
                 {
-                    let sent = sender.try_send(SpeechWork::Answer(tail)).is_ok();
-                    queued_any |= sent;
-                    speech_skipped |= !sent;
+                    for phrase in phrases.finish(&text) {
+                        let sent = sender.send(phrase).is_ok();
+                        queued_any |= sent;
+                        speech_skipped |= !sent;
+                    }
                 }
                 drop(speech_sender);
                 let final_generation = result_generation.clone();
