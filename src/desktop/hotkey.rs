@@ -186,19 +186,8 @@ pub(super) fn start(
                         if event.detail == u32::from(binding.keycode) =>
                     {
                         tracing::debug!(key_time = event.time, "Voice hotkey key release received");
-                        let held = conn
-                            .query_keymap()
-                            .ok()
-                            .and_then(|cookie| cookie.reply().ok())
-                            .map(|reply| {
-                                reply.keys[usize::from(binding.keycode / 8)]
-                                    & (1 << (binding.keycode % 8))
-                                    != 0
-                            })
-                            .unwrap_or(false);
-                        if held {
-                            continue;
-                        }
+                        // XI2 reports physical release separately from repeated key-downs.
+                        // A live keymap query could see the next rapid tap and lose this release.
                         let Some((voice_started, hide_on_tap)) = hold.release() else {
                             continue;
                         };
