@@ -1,6 +1,6 @@
 # Task 02 — Slint Projects page, create workflow and project header
 
-Read root AGENTS.md, docs/PROJECTS.md and task 01 receipt. Inspect \`ui/assistant.slint\` header's literal "Dope Agent" and hard-coded drag/control widths (Ctrl+F \`WindowMoveArea\`); inspect \`src/desktop/mod.rs\` callbacks, IPC and existing settings/memory page lifecycle.
+Read root AGENTS.md, docs/PROJECTS.md and task 01 receipt. Inspect `ui/assistant.slint` header's literal "Dope Agent" and hard-coded drag/control widths (Ctrl+F `WindowMoveArea`); inspect `src/desktop/mod.rs` callbacks, IPC and existing settings/memory page lifecycle.
 
 Add a **Projects** button to the top header. Clicking it opens an in-window Projects page without replacing settings/memory or spawning a second application. The page lists registered projects, shows current selection and folder, and supports Create Project (display name; choose existing folder or create a folder at an explicitly selected parent; validate; review canonical path and per-project DB disclosure), Select and Return to General Assistant. Creating is not selecting. Add Back and error/loading feedback. All UI controls must be backed by real typed daemon IPC rather than decorative buttons.
 
