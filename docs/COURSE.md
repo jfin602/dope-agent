@@ -2,6 +2,10 @@
 
 The learner writes the application. The instructor explains concepts, supplies one small exercise and hints, reviews the attempt and verifies outcomes before proceeding. Do not copy a finished implementation. [ROADMAP.md](ROADMAP.md) defines the product; [ARCHITECTURE.md](ARCHITECTURE.md) and [MEMORY.md](MEMORY.md) define design constraints.
 
+## Project Mentor Mode course extension (owner-selected 2026-12-27)
+
+[PROJECTS.md](PROJECTS.md) and [MENTOR.md](MENTOR.md) define automatic instructor behavior upon selecting a named project, its dedicated SQLite brain, top-row Slint Projects page and separately sandboxed terminal diagnostics. The [five implementation tasks](tasks/mentor-mode/README.md) are **not yet implemented or accepted**. Keep the existing Rust learner checkpoint and historical lesson gates unchanged; do not treat an unrun task stack as progress. The project memory work must use the shared MVP 5 context-engine implementation with strict per-brain isolation, not a competing memory subsystem.
+
 ## Current checkpoint and next task
 
 The repository contains implementations for historical lessons 3.4–3.7: `src/context/agent_context.rs` owns a five-exchange working history and selects a budgeted prompt without truncating the latest request. Request construction and provider HTTP live in `src/inference/request.rs` and `src/inference/provider.rs`; the mock HTTP provider test passes in the current suite. These are source observations, not retroactive lesson passes. Historical 3.3 and earlier progress remains recorded below.
