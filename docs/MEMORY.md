@@ -4,7 +4,7 @@
 
 **MVP 3:** basic local transcript persistence follows the desktop and safe-action slices. Successful user/assistant pairs are saved atomically in SQLite at `~/.config/dope-agent/memory.db`; a recent, bounded window is restored at startup; simple inspect and delete controls are present. Failed or cancelled turns are not recorded as successful exchanges. The existing prompt budget still applies. The first retention limit is 500 complete pairs and storage failures surface clearly.
 
-**MVP 5 — unified context engine (owner-approved 2026-12-26, not implemented):** one authoritative SQLite hybrid document-relational system for every memory and context category, including permissioned desktop observations. Retire the independent authoritative conversation buffer. The [context contract](CONTEXT.md) defines ingestion, retrieval, prompt assembly, scheduling and screen grounding; this document governs storage and memory lifecycle. MVP 4 voice and text continue to share the existing daemon. Embeddings remain optional pending measured benefit; no separate memory database.
+**MVP 5 — unified context engine (owner-approved 2026-12-26, refined 2026-12-27, not implemented):** one shared SQLite hybrid document-relational engine/schema for every memory and context category, including permissioned desktop observations, with *separate physical database files and working contexts* for general assistant and every registered project. Retire the independent authoritative conversation buffer. The [context contract](CONTEXT.md) defines ingestion, retrieval, prompt assembly, scheduling and screen grounding; this document governs storage and memory lifecycle. MVP 4 voice and text continue to share the existing daemon. Embeddings remain optional pending measured benefit; no separate memory database.
 
 ## User experience and invariants
 
@@ -12,7 +12,7 @@ The assistant is one continuous experience, not a list of chats. Summoning or di
 
 Persistent data is not the model's context window. Rust builds a new bounded request for each turn. Recall is best-effort and should acknowledge uncertainty instead of inventing history.
 
-## Logical memory layers (one engine, not independent stores)
+## Logical memory layers (same engine/schema per brain, not parallel stores)
 
 | Layer | Contents | Lifetime / policy |
 | --- | --- | --- |
@@ -39,6 +39,12 @@ Deletion prevents a record from returning through live context or normal restart
 
 MVP 3 persistence uses SQLite through `rusqlite`, transactions and the smallest schema needed for successful exchanges and deletion. MVP 5 replaces this dual authority with the unified document engine and adds indexed lookup and SQLite FTS5 because relevance-based recall beyond the five recent exchanges is a core requirement; local embeddings are optional only after benchmark evidence. Derived indexes are rebuildable and not authoritative memory. No remote vector DB is needed.
 
+## Selected project-brain isolation contract (2026-12-27; not implemented)
+
+Per [PROJECTS.md](PROJECTS.md), the general brain retains `~/.config/dope-agent/memory.db` (or `:memory:` when general persistence disabled); creating a named project deliberately allocates `~/.config/dope-agent/projects/<stable-id>/memory.db` with the **same schema and lifecycle**. Each project has its own durable exchanges, FTS, lessons, episodes, summaries, sources, revisions and retention. No project record is automatically copied to global, another project, or a common transcript. The same configured model, speech and daemon serve every brain; selected brain ID is part of trusted Rust state, not a model tool argument. Memory inspect/delete/correct/forget commands must identify the active brain in the UI and bind both brain ID and record ID.
+
+The existing global five-exchange `AgentContext` is **not isolation-safe** if reused while switching databases. Replace it with correctly partitioned state before enabling selection; no shared mutable history across brain boundaries. Bind queued events, tool approvals, voice streams and maintenance to brain ID + epoch to reject late contamination. Project registration metadata files are not an alternate memory store. Creation of a project is a visible persistence opt-in regardless of the general `DOPE_MEMORY_ENABLED` flag; private turns are still temporary and project raw source is not automatically persisted. Separate files reduce accidental cross-contamination but do not provide encryption, cryptographic erasure or corruption-proof storage.
+
 ## Selected MVP 5 document model (not implemented)
 
 Use bundled SQLite through existing rusqlite. One primary document collection is the initial design, with typed Rust payloads serialized as JSON (SQLite JSONB only if measured or needed and verified against the bundled version). Keep required metadata relational and indexed; use additional relational tables for evidence edges, revisions, and bounded maintenance as needed. FTS5 is a rebuildable derived index, not authoritative data. No external database or mandatory embeddings.
@@ -60,7 +66,7 @@ Completed eligible exchanges remain atomic; tool-backed markers, full original u
 
 Migrate known v1 transactionally to the next version with explicit schema validation, count/content/ID checks and failure rollback; do not reset, silently truncate or destroy unknown/corrupt data. Retain existing path, restrictive ownership and file modes; start with rollback journal, not WAL, until measured concurrency needs and sidecar/privacy safety are demonstrated. Rebuild FTS transactionally or fail closed. Verify restart and legacy inspect/delete compatibility, including writes disabled; never touch the user's live database during fixtures. Provide a documented safe backup/recovery choice before real migration, with private permissions and deletion caveats.
 
-Use the same engine and schema on disk when explicitly enabled, or SQLite :memory: when disabled; never hydrate old durable data in disabled mode. Private turns use isolated transient context and must not contribute to later normal turns, jobs, durable logs or indexes. No separate voice, transcript, desktop, knowledge or vector database. Runtime buffers and read-only snapshots are bounded and do not own memory.
+Use the same engine and schema in the general brain on disk when explicitly enabled, or SQLite :memory: when general persistence is disabled; never hydrate old general durable data in disabled mode. Independently opted-in project brains use their own private on-disk store when selected. Private turns use isolated transient context and must not contribute to later normal turns, jobs, durable logs or indexes. No separate voice, transcript, desktop, knowledge or vector database **within any brain**; project-brain databases are intentional independent instances of the same engine. Runtime buffers and read-only snapshots are bounded and do not own memory.
 
 ### Retention and provenance
 
