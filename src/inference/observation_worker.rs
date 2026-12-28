@@ -590,6 +590,7 @@ mod tests {
     const RICH_WRITING: &str = r#"{"application":"Codex","focus":"Dope Agent memory work","action":"Writing Rust tests for screen observations","evidence":"Rust source and test output are visible","continuity":"continuing"}"#;
 
     fn config(listener: &TcpListener, path: &Path) -> AgentConfig {
+        let engine = Arc::new(Mutex::new(ContextEngine::open_at(path).unwrap()));
         AgentConfig {
             model: "fixture-vision".into(),
             endpoint: format!(
@@ -604,7 +605,8 @@ mod tests {
             context_compaction_interval_secs: 300,
             memory_path: path.to_path_buf(),
             emission_fence: Arc::new(Mutex::new(())),
-            engine: Arc::new(Mutex::new(ContextEngine::open_at(path).unwrap())),
+            brains: crate::projects::selection::BrainRouter::new(Arc::clone(&engine)).unwrap(),
+            engine,
             reasoning: Arc::new(ReasoningCoordinator::new()),
             observation: Arc::new(Mutex::new(ObservationPolicy::new().unwrap())),
             screen_source: Arc::new(FixtureSource),

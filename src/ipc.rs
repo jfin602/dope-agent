@@ -1,6 +1,7 @@
 use crate::projects::{self, Registry};
 use crate::protocol::{
-    Decision, MemoryTarget, ObservationAction, ProjectEntry, Request, Response, StreamEvent,
+    BrainId, Decision, MemoryTarget, ObservationAction, ProjectEntry, Request, Response,
+    StreamEvent,
 };
 use crate::speech_ipc::SpeechShared;
 
@@ -314,6 +315,35 @@ fn project_confirmation(stream: &mut UnixStream, summary: &str) -> io::Result<()
     }
 }
 
+/// Brain identity adds wire bytes to the ordinary bounded memory page. Keep
+/// the complete scoped response within one IPC frame and preserve a cursor.
+fn scoped_memory_page(
+    brain: BrainId,
+    epoch: u64,
+    mut entries: Vec<crate::protocol::MemoryEntry>,
+    mut next_before_id: Option<i64>,
+) -> io::Result<Response> {
+    loop {
+        let page = Response::ScopedMemoryPage {
+            brain: brain.clone(),
+            epoch,
+            entries: entries.clone(),
+            next_before_id,
+        };
+        if serde_json::to_vec(&page).map_err(io::Error::other)?.len() < MAX_FRAME_BYTES {
+            return Ok(page);
+        }
+        if entries.len() <= 1 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Scoped memory row exceeds IPC frame",
+            ));
+        }
+        entries.pop();
+        next_before_id = entries.last().map(|entry| entry.id);
+    }
+}
+
 /// Management requests never select a project. Confirmation is completed
 /// before taking the registry lock, then paths and metadata are revalidated.
 fn handle_project_request(
@@ -399,6 +429,7 @@ fn handle_project_request(
                 .lock()
                 .map_err(|_| io::Error::other("Project registry lock poisoned"))?;
             let project = registry.rename(&id, &name)?;
+            config.brains.rename_active(&id, &project.name)?;
             Ok(Response::ProjectChanged {
                 entry: project_entry(&registry, project)?,
             })
@@ -421,6 +452,12 @@ fn handle_project_request(
                 .map_err(|_| io::Error::other("Project registry lock poisoned"))?;
             if registry.read(&id)? != project {
                 return Err(io::Error::other("Project changed during confirmation"));
+            }
+            if config.brains.active_project_is(&id)? {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "Leave the active project before re-linking",
+                ));
             }
             let after = fs::metadata(&root)?;
             if (before.dev(), before.ino()) != (after.dev(), after.ino()) {
@@ -445,6 +482,12 @@ fn handle_project_request(
                 .map_err(|_| io::Error::other("Project registry lock poisoned"))?;
             if registry.read(&id)? != project {
                 return Err(io::Error::other("Project changed during confirmation"));
+            }
+            if config.brains.active_project_is(&id)? {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "Leave the active project before unregistering",
+                ));
             }
             let project = registry.set_active(&id, false)?;
             Ok(Response::ProjectChanged {
@@ -478,6 +521,7 @@ fn handle_project_request(
             if registry.read(&id)? != project {
                 return Err(io::Error::other("Project changed during confirmation"));
             }
+            config.brains.release_inactive(&id)?;
             registry.delete_brain(&id)?;
             Ok(Response::ProjectDeleted { id })
         }
@@ -509,13 +553,165 @@ fn handle_client(
         }
         Err(error) => return Err(error),
     };
+    // Freeze the daemon's selected engine at request admission. The lease is
+    // held through approval waits and final reply writing. Selection can only
+    // advance after all such leases have settled.
+    let decoded = serde_json::from_slice::<Request>(&line);
+    let management = matches!(
+        decoded.as_ref(),
+        Ok(Request::ProjectList { .. }
+            | Request::ProjectCreate { .. }
+            | Request::ProjectCreateNew { .. }
+            | Request::ProjectRename { .. }
+            | Request::ProjectRelink { .. }
+            | Request::ProjectUnregister { .. }
+            | Request::ProjectRestore { .. }
+            | Request::ProjectDeleteBrain { .. }
+            | Request::ProjectSelect { .. }
+            | Request::ProjectGeneral
+            | Request::BrainStatus)
+    );
+    let brain_lease = if line.ends_with(b"\n") && !management && decoded.is_ok() {
+        match config.brains.admit() {
+            Ok(lease) => Some(lease),
+            Err(error) => {
+                return write_response(
+                    &mut stream,
+                    &Response::Error {
+                        message: error.to_string(),
+                    },
+                );
+            }
+        }
+    } else {
+        None
+    };
+    if brain_lease
+        .as_ref()
+        .is_some_and(|lease| matches!(lease.id, BrainId::Project(_)) && lease.root_grant.is_none())
+    {
+        return write_response(
+            &mut stream,
+            &Response::Error {
+                message: "Selected project has no confirmed root".into(),
+            },
+        );
+    }
+    if brain_lease
+        .as_ref()
+        .is_some_and(|lease| matches!(lease.id, BrainId::Project(_)))
+        && matches!(
+            decoded.as_ref(),
+            Ok(Request::MemoryList { .. }
+                | Request::MemoryDormantList { .. }
+                | Request::MemorySearch { .. }
+                | Request::MemoryDormantSearch { .. }
+                | Request::MemoryInspect { .. }
+                | Request::MemoryCorrect { .. }
+                | Request::MemoryDelete { .. }
+                | Request::MemoryDormantDelete { .. }
+                | Request::MemoryClear
+                | Request::MemoryDeleteAll { .. }
+                | Request::MemoryReuse { .. })
+        )
+    {
+        return write_response(
+            &mut stream,
+            &Response::Error {
+                message: "Project memory requires a brain-qualified request".into(),
+            },
+        );
+    }
+    if brain_lease
+        .as_ref()
+        .is_some_and(|lease| matches!(lease.id, BrainId::Project(_)))
+        && matches!(
+            decoded.as_ref(),
+            Ok(Request::ObservationChange { .. } | Request::GroundedAskStream { .. })
+        )
+    {
+        return write_response(
+            &mut stream,
+            &Response::Error {
+                message: "Screen observation is unavailable in a selected project".into(),
+            },
+        );
+    }
+    if brain_lease
+        .as_ref()
+        .is_some_and(|lease| matches!(lease.id, BrainId::Project(_)))
+        && matches!(
+            decoded.as_ref(),
+            Ok(Request::AskWithFile { .. }
+                | Request::AskWithSelection {
+                    read_path: Some(_),
+                    ..
+                }
+                | Request::AskWithSelection {
+                    write_path: Some(_),
+                    ..
+                }
+                | Request::AskWithSelection {
+                    image_path: Some(_),
+                    ..
+                }
+                | Request::PrivateAsk {
+                    read_path: Some(_),
+                    ..
+                }
+                | Request::PrivateAsk {
+                    write_path: Some(_),
+                    ..
+                }
+                | Request::AskStream {
+                    read_path: Some(_),
+                    ..
+                }
+                | Request::AskStream {
+                    write_path: Some(_),
+                    ..
+                }
+                | Request::AskStream {
+                    image_path: Some(_),
+                    ..
+                }
+                | Request::PrivateAskStream {
+                    read_path: Some(_),
+                    ..
+                }
+                | Request::PrivateAskStream {
+                    write_path: Some(_),
+                    ..
+                })
+        )
+    {
+        return write_response(
+            &mut stream,
+            &Response::Error {
+                message:
+                    "Project file tools are unavailable until scoped workspace reads are installed"
+                        .into(),
+            },
+        );
+    }
+    let mut selected_config = config.as_ref().clone();
+    if let Some(lease) = &brain_lease {
+        selected_config.engine = Arc::clone(&lease.engine);
+        if matches!(lease.id, BrainId::Project(_)) {
+            // A registered project explicitly owns durable memory even when
+            // General was configured as transient.
+            selected_config.memory_enabled = true;
+            selected_config.screen_monitor_enabled = false;
+        }
+    }
+    let config = Arc::new(selected_config);
     let mut ask_delivery_epoch = None;
     let response = if !line.ends_with(b"\n") || line.len() > MAX_FRAME_BYTES {
         Response::Error {
             message: String::from("Invalid or oversized request"),
         }
     } else {
-        match serde_json::from_slice::<Request>(&line) {
+        match decoded {
             Ok(Request::Ping) => Response::Pong,
 
             Ok(Request::Uptime) => {
@@ -542,6 +738,25 @@ fn handle_client(
             Ok(Request::Models) => Response::Models {
                 configured: config.model.clone(),
                 available: crate::inference::models(&config),
+            },
+
+            Ok(Request::BrainStatus) => match config.brains.status() {
+                Ok((brain, name, epoch, root)) => Response::BrainStatus {
+                    read_granted: false,
+                    brain,
+                    name,
+                    root: root.and_then(|path| path.to_str().map(str::to_owned)),
+                    epoch,
+                },
+                Err(error) => Response::Error {
+                    message: error.to_string(),
+                },
+            },
+
+            Ok(Request::ProjectSelect { .. } | Request::ProjectGeneral) => Response::Error {
+                message:
+                    "Project selection is unavailable until secure workspace reads are installed"
+                        .into(),
             },
 
             Ok(
@@ -909,6 +1124,39 @@ fn handle_client(
                 }
             }
 
+            Ok(Request::MemoryListScoped {
+                brain,
+                epoch,
+                before_id,
+            }) => {
+                if !brain_lease
+                    .as_ref()
+                    .is_some_and(|lease| lease.id == brain && lease.epoch == epoch)
+                {
+                    Response::Error {
+                        message: "Memory scope changed; refresh the selected brain".into(),
+                    }
+                } else {
+                    match crate::inference::memory_list(&config, before_id) {
+                        Ok(Response::MemoryPage {
+                            entries,
+                            next_before_id,
+                        }) => match scoped_memory_page(brain, epoch, entries, next_before_id) {
+                            Ok(page) => page,
+                            Err(error) => Response::Error {
+                                message: error.to_string(),
+                            },
+                        },
+                        Ok(_) => Response::Error {
+                            message: "Unexpected memory page".into(),
+                        },
+                        Err(error) => Response::Error {
+                            message: format!("Memory list failed: {error}"),
+                        },
+                    }
+                }
+            }
+
             Ok(Request::MemoryDormantList { before_id }) => {
                 match crate::inference::memory_list_at(&config, before_id, true) {
                     Ok(response) => response,
@@ -973,6 +1221,44 @@ fn handle_client(
                     match approval(&mut stream, &format!("Forget context document #{id}")) {
                         Ok(true) => match crate::inference::memory_delete(&config, id) {
                             Ok(response) => response,
+                            Err(error) => Response::Error {
+                                message: format!("Memory delete failed: {error}"),
+                            },
+                        },
+                        Ok(false) => Response::Error {
+                            message: "Context forget cancelled".into(),
+                        },
+                        Err(error) => Response::Error {
+                            message: format!("Context forget not approved: {error}"),
+                        },
+                    }
+                }
+            }
+
+            Ok(Request::MemoryDeleteScoped { brain, epoch, id }) => {
+                if id <= 0 {
+                    Response::Error {
+                        message: "Memory ID must be positive".into(),
+                    }
+                } else if !brain_lease
+                    .as_ref()
+                    .is_some_and(|lease| lease.id == brain && lease.epoch == epoch)
+                {
+                    Response::Error {
+                        message: "Memory scope changed; refresh the selected brain".into(),
+                    }
+                } else {
+                    let summary = format!(
+                        "Forget context document #{id} in {brain:?} at scope epoch {epoch}"
+                    );
+                    match approval(&mut stream, &summary) {
+                        Ok(true) => match crate::inference::memory_delete(&config, id) {
+                            Ok(Response::MemoryDeleted { id }) => {
+                                Response::ScopedMemoryDeleted { brain, epoch, id }
+                            }
+                            Ok(_) => Response::Error {
+                                message: "Unexpected memory delete result".into(),
+                            },
                             Err(error) => Response::Error {
                                 message: format!("Memory delete failed: {error}"),
                             },
@@ -1619,6 +1905,7 @@ fn request_at_with_approval(
         | Request::PrivateAsk { .. }
         | Request::MemoryCorrect { .. }
         | Request::MemoryDelete { .. }
+        | Request::MemoryDeleteScoped { .. }
         | Request::MemoryDormantDelete { .. }
         | Request::MemoryClear
         | Request::MemoryDeleteAll { .. }
@@ -1770,10 +2057,13 @@ mod tests {
     use crate::config::AgentConfig;
     use crate::context::context_budget::ContextBudget;
     use crate::context::engine::ContextEngine;
-    use crate::protocol::{Decision, ObservationPhase, Request, Response, SpeechKind, StreamEvent};
+    use crate::projects::Registry;
+    use crate::protocol::{
+        BrainId, Decision, ObservationPhase, Request, Response, SpeechKind, StreamEvent,
+    };
     use std::cell::Cell;
     use std::fs;
-    use std::io::{BufRead, BufReader, Read, Write};
+    use std::io::{self, BufRead, BufReader, Read, Write};
     use std::net::TcpListener;
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::{UnixListener, UnixStream};
@@ -2022,6 +2312,12 @@ mod tests {
         }
 
         fn with_config(config: Arc<AgentConfig>) -> Self {
+            // Fixtures sometimes replace the transient engine after building
+            // AgentConfig; keep the test router on that exact store.
+            config
+                .brains
+                .set_general(Arc::clone(&config.engine))
+                .unwrap();
             let socket = TestSocket::new();
             let mut server = IpcServer::bind_at(socket.path.clone(), config).unwrap();
             let stop = Arc::new(AtomicBool::new(false));
@@ -2063,6 +2359,8 @@ mod tests {
     }
 
     fn test_config() -> Arc<AgentConfig> {
+        let engine =
+            std::sync::Arc::new(std::sync::Mutex::new(ContextEngine::transient().unwrap()));
         Arc::new(AgentConfig {
             voice: crate::voice::VoiceConfig::default(),
             model: "test-model".into(),
@@ -2075,7 +2373,8 @@ mod tests {
             context_compaction_interval_secs: 300,
             memory_path: std::path::PathBuf::from("/nonexistent/unused-memory.db"),
             emission_fence: std::sync::Arc::new(std::sync::Mutex::new(())),
-            engine: std::sync::Arc::new(std::sync::Mutex::new(ContextEngine::transient().unwrap())),
+            brains: crate::projects::selection::BrainRouter::new(engine.clone()).unwrap(),
+            engine,
             reasoning: std::sync::Arc::new(
                 crate::inference::coordinator::ReasoningCoordinator::new(),
             ),
@@ -2156,6 +2455,275 @@ mod tests {
             "owner source"
         );
         assert_eq!(fs::read(home.join("memory.db")).unwrap(), general_before);
+    }
+
+    #[test]
+    fn scoped_memory_ids_cannot_cross_project_or_general_brains() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let parent = temp.path().join(".config");
+        fs::create_dir(&parent).unwrap();
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+        let home = parent.join("dope-agent");
+        let registry = Registry::new(home.clone());
+        let root_a = temp.path().join("a");
+        let root_b = temp.path().join("b");
+        for root in [&root_a, &root_b] {
+            fs::create_dir(root).unwrap();
+            fs::set_permissions(root, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let a = registry.create_existing("A", &root_a).unwrap();
+        let b = registry.create_existing("B", &root_b).unwrap();
+        let a_id = ContextEngine::open_existing_at(&registry.database_path(&a.id).unwrap())
+            .unwrap()
+            .commit_exchange("A secret", "A answer", false)
+            .unwrap();
+        let b_id = ContextEngine::open_existing_at(&registry.database_path(&b.id).unwrap())
+            .unwrap()
+            .commit_exchange("B secret", "B answer", false)
+            .unwrap();
+        assert_eq!(a_id, b_id);
+
+        let mut config = Arc::try_unwrap(test_config()).ok().unwrap();
+        config.memory_path = home.join("memory.db");
+        config
+            .engine
+            .lock()
+            .unwrap()
+            .commit_exchange("general secret", "general answer", false)
+            .unwrap();
+        let router = config.brains.clone();
+        let server = RunningServer::with_config(Arc::new(config));
+        assert!(matches!(
+            server.request(&Request::ProjectSelect { id: a.id.clone() }),
+            Response::Error { .. }
+        ));
+        router.select_project(&registry, &a.id).unwrap();
+        let epoch_a = router.status().unwrap().2;
+        assert!(matches!(
+            server.request(&Request::MemoryList { before_id: None }),
+            Response::Error { .. }
+        ));
+        let page = server.request(&Request::MemoryListScoped {
+            brain: BrainId::Project(a.id.clone()),
+            epoch: epoch_a,
+            before_id: None,
+        });
+        assert!(
+            matches!(page, Response::ScopedMemoryPage { entries, .. } if entries.len() == 1 && entries[0].user_preview == "A secret")
+        );
+        assert!(matches!(
+            server.request(&Request::MemoryDeleteScoped {
+                brain: BrainId::Project(b.id.clone()),
+                epoch: epoch_a,
+                id: a_id,
+            }),
+            Response::Error { .. }
+        ));
+        assert!(matches!(
+            server.request(&Request::ProjectUnregister { id: a.id.clone() }),
+            Response::Error { .. }
+        ));
+        router.select_general().unwrap();
+        let epoch_general = router.status().unwrap().2;
+        let stale = request_at_with_approval(
+            &Request::MemoryDeleteScoped {
+                brain: BrainId::Project(a.id.clone()),
+                epoch: epoch_a,
+                id: a_id,
+            },
+            &server.socket.path,
+            &mut |_, _| panic!("Stale scope must not request approval"),
+        )
+        .unwrap();
+        assert!(matches!(stale, Response::Error { .. }));
+        assert!(matches!(server.request(&Request::MemoryListScoped {
+            brain: BrainId::General, epoch: epoch_general, before_id: None,
+        }), Response::ScopedMemoryPage { entries, .. } if entries.len() == 1 && entries[0].user_preview == "general secret"));
+        router.select_project(&registry, &b.id).unwrap();
+        let epoch_b = router.status().unwrap().2;
+        assert!(matches!(server.request(&Request::MemoryListScoped {
+            brain: BrainId::Project(b.id.clone()), epoch: epoch_b, before_id: None,
+        }), Response::ScopedMemoryPage { entries, .. } if entries.len() == 1 && entries[0].user_preview == "B secret"));
+    }
+
+    #[test]
+    fn text_ask_uses_only_the_admitted_brain_and_project_persists_with_general_off() {
+        let temp = tempfile::tempdir().unwrap();
+        let parent = temp.path().join(".config");
+        fs::create_dir(&parent).unwrap();
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+        let home = parent.join("dope-agent");
+        let registry = Registry::new(home.clone());
+        let mut projects = Vec::new();
+        for (name, marker) in [("A", "ALPHA_CYPRESS_TOKEN"), ("B", "BETA_COBALT_TOKEN")] {
+            let root = temp.path().join(name);
+            fs::create_dir(&root).unwrap();
+            fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+            let project = registry.create_existing(name, &root).unwrap();
+            ContextEngine::open_existing_at(&registry.database_path(&project.id).unwrap())
+                .unwrap()
+                .commit_exchange(&format!("landmark {marker}"), "stored", false)
+                .unwrap();
+            projects.push(project);
+        }
+        let model = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}/v1/chat/completions", model.local_addr().unwrap());
+        let provider = thread::spawn(move || {
+            let mut bodies = Vec::new();
+            for _ in 0..3 {
+                let (mut wire, _) = model.accept().unwrap();
+                wire.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let mut reader = BufReader::new(wire.try_clone().unwrap());
+                let mut line = String::new();
+                let mut length = 0;
+                loop {
+                    line.clear();
+                    reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some((key, value)) = line.split_once(':')
+                        && key.eq_ignore_ascii_case("content-length")
+                    {
+                        length = value.trim().parse().unwrap();
+                    }
+                }
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).unwrap();
+                bodies.push(String::from_utf8(body).unwrap());
+                let response = r#"{"choices":[{"message":{"content":"fixture answer"}}]}"#;
+                write!(wire, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len()).unwrap();
+            }
+            bodies
+        });
+        let mut config = Arc::try_unwrap(test_config()).ok().unwrap();
+        config.endpoint = endpoint;
+        config.memory_enabled = false;
+        config.memory_path = home.join("memory.db");
+        config
+            .engine
+            .lock()
+            .unwrap()
+            .commit_exchange("landmark GAMMA_SILVER_TOKEN", "stored", false)
+            .unwrap();
+        let router = config.brains.clone();
+        let server = RunningServer::with_config(Arc::new(config));
+        for project in &projects {
+            router.select_project(&registry, &project.id).unwrap();
+            assert!(
+                matches!(server.request(&Request::Ask { prompt: "What is the landmark?".into() }), Response::Message { text } if text == "fixture answer")
+            );
+        }
+        router.select_general().unwrap();
+        assert!(
+            matches!(server.request(&Request::Ask { prompt: "What is the landmark?".into() }), Response::Message { text } if text == "fixture answer")
+        );
+        let bodies = provider.join().unwrap();
+        for (index, expected) in [
+            "ALPHA_CYPRESS_TOKEN",
+            "BETA_COBALT_TOKEN",
+            "GAMMA_SILVER_TOKEN",
+        ]
+        .iter()
+        .enumerate()
+        {
+            assert!(
+                bodies[index].contains(expected),
+                "request {index}: {}",
+                bodies[index]
+            );
+            for other in [
+                "ALPHA_CYPRESS_TOKEN",
+                "BETA_COBALT_TOKEN",
+                "GAMMA_SILVER_TOKEN",
+            ]
+            .into_iter()
+            .filter(|item| *item != *expected)
+            {
+                assert!(!bodies[index].contains(other));
+            }
+        }
+        assert!(!home.join("memory.db").exists());
+        for project in &projects {
+            let saved =
+                ContextEngine::open_existing_at(&registry.database_path(&project.id).unwrap())
+                    .unwrap()
+                    .recent_exchanges()
+                    .unwrap();
+            assert_eq!(saved.len(), 2);
+            assert_eq!(saved[1].request, "What is the landmark?");
+        }
+    }
+
+    #[test]
+    fn provider_wait_keeps_project_switch_busy_until_the_reply_is_delivered() {
+        let temp = tempfile::tempdir().unwrap();
+        let parent = temp.path().join(".config");
+        fs::create_dir(&parent).unwrap();
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+        let registry = Registry::new(parent.join("dope-agent"));
+        let root = temp.path().join("source");
+        fs::create_dir(&root).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        let project = registry.create_existing("A", &root).unwrap();
+        let model = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}/v1/chat/completions", model.local_addr().unwrap());
+        let (received_tx, received_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let provider = thread::spawn(move || {
+            let (mut wire, _) = model.accept().unwrap();
+            wire.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut reader = BufReader::new(wire.try_clone().unwrap());
+            let mut line = String::new();
+            let mut length = 0;
+            loop {
+                line.clear();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some((key, value)) = line.split_once(':')
+                    && key.eq_ignore_ascii_case("content-length")
+                {
+                    length = value.trim().parse().unwrap();
+                }
+            }
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body).unwrap();
+            received_tx.send(()).unwrap();
+            release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let response = r#"{"choices":[{"message":{"content":"settled answer"}}]}"#;
+            write!(wire, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len()).unwrap();
+        });
+        let mut config = Arc::try_unwrap(test_config()).ok().unwrap();
+        config.endpoint = endpoint;
+        config.memory_path = parent.join("dope-agent/memory.db");
+        let router = config.brains.clone();
+        let server = RunningServer::with_config(Arc::new(config));
+        router.select_project(&registry, &project.id).unwrap();
+        let socket = server.socket.path.clone();
+        let client = thread::spawn(move || {
+            request_at(
+                &Request::Ask {
+                    prompt: "Hello".into(),
+                },
+                &socket,
+            )
+            .unwrap()
+        });
+        received_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(
+            router.select_general().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        release_tx.send(()).unwrap();
+        assert!(
+            matches!(client.join().unwrap(), Response::Message { text } if text == "settled answer")
+        );
+        provider.join().unwrap();
+        router.select_general().unwrap();
+        assert_eq!(router.status().unwrap().0, BrainId::General);
     }
 
     fn wav_fixture() -> Vec<u8> {

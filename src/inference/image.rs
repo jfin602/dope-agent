@@ -420,6 +420,7 @@ mod tests {
     use std::time::Instant;
 
     fn config(listener: &TcpListener) -> AgentConfig {
+        let engine = Arc::new(Mutex::new(ContextEngine::transient().unwrap()));
         AgentConfig {
             model: "fixture-vision".into(),
             endpoint: format!(
@@ -434,7 +435,8 @@ mod tests {
             context_compaction_interval_secs: 300,
             memory_path: std::path::PathBuf::from("/nonexistent/unused-memory.db"),
             emission_fence: std::sync::Arc::new(std::sync::Mutex::new(())),
-            engine: Arc::new(Mutex::new(ContextEngine::transient().unwrap())),
+            brains: crate::projects::selection::BrainRouter::new(Arc::clone(&engine)).unwrap(),
+            engine,
             reasoning: Arc::new(crate::inference::coordinator::ReasoningCoordinator::new()),
             observation: Arc::new(Mutex::new(ObservationPolicy::new().unwrap())),
             screen_source: Arc::new(FixtureSource),

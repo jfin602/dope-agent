@@ -1,0 +1,425 @@
+//! Daemon-owned brain identity and admission fence. A request holds a lease
+//! for its full lifetime, so a project switch cannot reuse an old engine or
+//! approval while that request is still capable of sending a result.
+
+use std::collections::HashMap;
+use std::fs::{File, OpenOptions};
+use std::io::{self, Read};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use crate::context::engine::ContextEngine;
+use crate::protocol::BrainId;
+
+use super::{Project, Registry, canonical_source};
+
+/// The root descriptor pins the confirmed directory identity. Task 05 adds
+/// bounded descriptor-relative file reads; no path-based read grant is exposed
+/// while that capability is absent.
+pub(crate) struct RootGrant {
+    pub(crate) root: PathBuf,
+    directory: File,
+}
+
+impl RootGrant {
+    fn open(project: &Project) -> io::Result<Self> {
+        let canonical = canonical_source(&project.root)?;
+        if canonical != project.root {
+            return Err(io::Error::other("Project root changed since registration"));
+        }
+        let directory = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&canonical)?;
+        let path_meta = std::fs::metadata(&canonical)?;
+        let pinned = directory.metadata()?;
+        if (path_meta.dev(), path_meta.ino()) != (pinned.dev(), pinned.ino()) {
+            return Err(io::Error::other("Project root changed during selection"));
+        }
+        Ok(Self {
+            root: canonical,
+            directory,
+        })
+    }
+
+    pub(crate) fn identity(&self) -> io::Result<(u64, u64)> {
+        let metadata = self.directory.metadata()?;
+        Ok((metadata.dev(), metadata.ino()))
+    }
+
+    fn check_current(&self) -> io::Result<()> {
+        if canonical_source(&self.root)? != self.root {
+            return Err(io::Error::other("Project root changed since selection"));
+        }
+        let metadata = std::fs::metadata(&self.root)?;
+        if (metadata.dev(), metadata.ino()) != self.identity()? {
+            return Err(io::Error::other("Project root changed since selection"));
+        }
+        Ok(())
+    }
+}
+
+struct SelectionState {
+    active: BrainId,
+    name: String,
+    epoch: u64,
+    in_flight: usize,
+    general: Arc<Mutex<ContextEngine>>,
+    project_engines: HashMap<String, Arc<Mutex<ContextEngine>>>,
+    root_grant: Option<Arc<RootGrant>>,
+}
+
+/// A lease is acquired at request admission and released only when all reply
+/// writing, approval handling and turn cleanup has returned.
+pub(crate) struct BrainLease {
+    router: Arc<BrainRouter>,
+    pub(crate) id: BrainId,
+    pub(crate) epoch: u64,
+    pub(crate) engine: Arc<Mutex<ContextEngine>>,
+    pub(crate) root_grant: Option<Arc<RootGrant>>,
+}
+
+impl Drop for BrainLease {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.router.state.lock() {
+            state.in_flight = state.in_flight.saturating_sub(1);
+        }
+    }
+}
+
+pub(crate) struct BrainRouter {
+    state: Mutex<SelectionState>,
+}
+
+impl BrainRouter {
+    pub(crate) fn new(general: Arc<Mutex<ContextEngine>>) -> io::Result<Arc<Self>> {
+        // Start each daemon at an unpredictable epoch so a stale client from
+        // an earlier process cannot accidentally match a later selection.
+        let mut bytes = [0_u8; 8];
+        File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+        let initial_epoch = (u64::from_le_bytes(bytes) & i64::MAX as u64).max(1);
+        Ok(Arc::new(Self {
+            state: Mutex::new(SelectionState {
+                active: BrainId::General,
+                name: "Dope Agent".into(),
+                epoch: initial_epoch,
+                in_flight: 0,
+                general,
+                project_engines: HashMap::new(),
+                root_grant: None,
+            }),
+        }))
+    }
+
+    /// Startup can replace the transient general engine once, before IPC
+    /// admission begins. No project grant or context is restored on restart.
+    pub(crate) fn set_general(&self, engine: Arc<Mutex<ContextEngine>>) -> io::Result<()> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| io::Error::other("Brain router poisoned"))?;
+        if state.in_flight != 0 || state.active != BrainId::General {
+            return Err(io::Error::other("General engine already in use"));
+        }
+        state.general = engine;
+        Ok(())
+    }
+
+    pub(crate) fn admit(self: &Arc<Self>) -> io::Result<BrainLease> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| io::Error::other("Brain router poisoned"))?;
+        let engine = match &state.active {
+            BrainId::General => Arc::clone(&state.general),
+            BrainId::Project(id) => Arc::clone(
+                state
+                    .project_engines
+                    .get(id)
+                    .ok_or_else(|| io::Error::other("Selected brain unavailable"))?,
+            ),
+        };
+        if let Some(grant) = &state.root_grant {
+            grant.check_current()?;
+        }
+        state.in_flight = state
+            .in_flight
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("Too many requests"))?;
+        Ok(BrainLease {
+            router: Arc::clone(self),
+            id: state.active.clone(),
+            epoch: state.epoch,
+            engine,
+            root_grant: state.root_grant.clone(),
+        })
+    }
+
+    pub(crate) fn status(&self) -> io::Result<(BrainId, String, u64, Option<PathBuf>)> {
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| io::Error::other("Brain router poisoned"))?;
+        Ok((
+            state.active.clone(),
+            state.name.clone(),
+            state.epoch,
+            state.root_grant.as_ref().map(|grant| grant.root.clone()),
+        ))
+    }
+
+    /// This internal transition is not exposed through IPC until Task 05
+    /// installs secure subtree reads. Callers hold the registry mutation lock
+    /// and complete the visible confirmation before invoking this method.
+    #[allow(dead_code)] // Public selection is intentionally closed until Task 05.
+    pub(crate) fn select_project(&self, registry: &Registry, id: &str) -> io::Result<u64> {
+        if self
+            .state
+            .lock()
+            .map_err(|_| io::Error::other("Brain router poisoned"))?
+            .in_flight
+            != 0
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "Current work is still settling",
+            ));
+        }
+        let project = registry.read(id)?;
+        if !project.active {
+            return Err(io::Error::other("Project is inactive"));
+        }
+        let root_grant = Arc::new(RootGrant::open(&project)?);
+        let database = registry.database_path(id)?;
+        ContextEngine::check_current_at(&database)?;
+        let engine = Arc::new(Mutex::new(ContextEngine::open_existing_at(&database)?));
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| io::Error::other("Brain router poisoned"))?;
+        if state.in_flight != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "Current work is still settling",
+            ));
+        }
+        state.epoch = state
+            .epoch
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("Brain epoch exhausted"))?;
+        state.project_engines.insert(id.into(), engine);
+        state.active = BrainId::Project(id.into());
+        state.name = project.name;
+        state.root_grant = Some(root_grant);
+        Ok(state.epoch)
+    }
+
+    #[allow(dead_code)] // Public selection is intentionally closed until Task 05.
+    pub(crate) fn select_general(&self) -> io::Result<u64> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| io::Error::other("Brain router poisoned"))?;
+        if state.in_flight != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "Current work is still settling",
+            ));
+        }
+        state.epoch = state
+            .epoch
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("Brain epoch exhausted"))?;
+        state.active = BrainId::General;
+        state.name = "Dope Agent".into();
+        state.root_grant = None;
+        Ok(state.epoch)
+    }
+
+    pub(crate) fn active_project_is(&self, id: &str) -> io::Result<bool> {
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| io::Error::other("Brain router poisoned"))?;
+        Ok(state.active == BrainId::Project(id.into()))
+    }
+
+    pub(crate) fn rename_active(&self, id: &str, name: &str) -> io::Result<()> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| io::Error::other("Brain router poisoned"))?;
+        if state.active == BrainId::Project(id.into()) {
+            state.name = name.into();
+        }
+        Ok(())
+    }
+
+    /// A deleted inactive brain may have a cached engine from an earlier
+    /// selection. Drop that handle before the registry removes its DB file.
+    pub(crate) fn release_inactive(&self, id: &str) -> io::Result<()> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| io::Error::other("Brain router poisoned"))?;
+        if state.active == BrainId::Project(id.into()) || state.in_flight != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "Current work is still settling",
+            ));
+        }
+        state.project_engines.remove(id);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+    fn fixture() -> (
+        tempfile::TempDir,
+        Registry,
+        Project,
+        Project,
+        Arc<BrainRouter>,
+    ) {
+        let temp = tempfile::tempdir().unwrap();
+        let config = temp.path().join(".config");
+        fs::DirBuilder::new().mode(0o700).create(&config).unwrap();
+        let registry = Registry::new(config.join("dope-agent"));
+        let root_a = temp.path().join("a");
+        let root_b = temp.path().join("b");
+        fs::create_dir(&root_a).unwrap();
+        fs::create_dir(&root_b).unwrap();
+        fs::set_permissions(&root_a, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&root_b, fs::Permissions::from_mode(0o700)).unwrap();
+        let a = registry.create_existing("A", &root_a).unwrap();
+        let b = registry.create_existing("B", &root_b).unwrap();
+        for (project, phrase) in [(&a, "violet garden"), (&b, "amber clock")] {
+            ContextEngine::open_existing_at(&registry.database_path(&project.id).unwrap())
+                .unwrap()
+                .commit_exchange(phrase, "recorded", false)
+                .unwrap();
+        }
+        let general = Arc::new(Mutex::new(ContextEngine::transient().unwrap()));
+        general
+            .lock()
+            .unwrap()
+            .commit_exchange("silver river", "general", false)
+            .unwrap();
+        let router = BrainRouter::new(general).unwrap();
+        (temp, registry, a, b, router)
+    }
+
+    #[test]
+    fn switches_between_three_isolated_engines_and_resets_to_general_on_restart() {
+        let (_temp, registry, a, b, router) = fixture();
+        assert_eq!(
+            router
+                .admit()
+                .unwrap()
+                .engine
+                .lock()
+                .unwrap()
+                .recent_exchanges()
+                .unwrap()[0]
+                .request,
+            "silver river"
+        );
+        let first_epoch = router.status().unwrap().2;
+        router.select_project(&registry, &a.id).unwrap();
+        {
+            let lease = router.admit().unwrap();
+            assert_eq!(lease.id, BrainId::Project(a.id.clone()));
+            assert!(lease.epoch > first_epoch);
+            assert_eq!(
+                lease.engine.lock().unwrap().recent_exchanges().unwrap()[0].request,
+                "violet garden"
+            );
+            assert_eq!(lease.root_grant.as_ref().unwrap().identity().unwrap(), {
+                let metadata = fs::metadata(&a.root).unwrap();
+                (metadata.dev(), metadata.ino())
+            });
+            assert_eq!(
+                router.select_general().unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+            assert_eq!(
+                router.select_project(&registry, &b.id).unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+        }
+        router.select_project(&registry, &b.id).unwrap();
+        assert_eq!(
+            router
+                .admit()
+                .unwrap()
+                .engine
+                .lock()
+                .unwrap()
+                .recent_exchanges()
+                .unwrap()[0]
+                .request,
+            "amber clock"
+        );
+        router.select_general().unwrap();
+        assert_eq!(
+            router
+                .admit()
+                .unwrap()
+                .engine
+                .lock()
+                .unwrap()
+                .recent_exchanges()
+                .unwrap()[0]
+                .request,
+            "silver river"
+        );
+        router.select_project(&registry, &a.id).unwrap();
+        assert_eq!(
+            router
+                .admit()
+                .unwrap()
+                .engine
+                .lock()
+                .unwrap()
+                .recent_exchanges()
+                .unwrap()[0]
+                .request,
+            "violet garden"
+        );
+
+        let restarted =
+            BrainRouter::new(Arc::new(Mutex::new(ContextEngine::transient().unwrap()))).unwrap();
+        assert_eq!(restarted.status().unwrap().0, BrainId::General);
+        assert!(restarted.status().unwrap().3.is_none());
+        assert!(
+            restarted
+                .admit()
+                .unwrap()
+                .engine
+                .lock()
+                .unwrap()
+                .recent_exchanges()
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn corrupt_brain_and_changed_root_fail_without_changing_active_scope() {
+        let (_temp, registry, a, b, router) = fixture();
+        fs::write(registry.database_path(&a.id).unwrap(), b"not SQLite").unwrap();
+        assert!(router.select_project(&registry, &a.id).is_err());
+        assert_eq!(router.status().unwrap().0, BrainId::General);
+
+        let moved = b.root.with_file_name("moved-b");
+        fs::rename(&b.root, &moved).unwrap();
+        assert!(router.select_project(&registry, &b.id).is_err());
+        assert_eq!(router.status().unwrap().0, BrainId::General);
+    }
+}

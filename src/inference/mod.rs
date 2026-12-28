@@ -148,6 +148,12 @@ fn storage_consent(config: &AgentConfig, dormant: bool) -> io::Result<String> {
     if dormant {
         return Ok("dormant; inspection only".into());
     }
+    if matches!(
+        config.brains.status()?.0,
+        crate::protocol::BrainId::Project(_)
+    ) {
+        return Ok("project brain; screen observation unavailable".into());
+    }
     let status = config
         .observation
         .lock()
@@ -1854,6 +1860,9 @@ mod tests {
     }
 
     fn test_config(listener: &TcpListener) -> AgentConfig {
+        let engine = std::sync::Arc::new(Mutex::new(
+            crate::context::engine::ContextEngine::transient().unwrap(),
+        ));
         AgentConfig {
             voice: crate::voice::VoiceConfig::default(),
             model: "test-model".into(),
@@ -1869,9 +1878,8 @@ mod tests {
             context_compaction_interval_secs: 300,
             memory_path: std::path::PathBuf::from("/nonexistent/unused-memory.db"),
             emission_fence: Arc::new(Mutex::new(())),
-            engine: std::sync::Arc::new(Mutex::new(
-                crate::context::engine::ContextEngine::transient().unwrap(),
-            )),
+            brains: crate::projects::selection::BrainRouter::new(engine.clone()).unwrap(),
+            engine,
             reasoning: Arc::new(coordinator::ReasoningCoordinator::new()),
             context_started: true,
             screen_source: std::sync::Arc::new(crate::screen_capture::FixtureSource),
@@ -1888,6 +1896,7 @@ mod tests {
         config.engine = std::sync::Arc::new(Mutex::new(
             crate::context::engine::ContextEngine::open_at(path).unwrap(),
         ));
+        config.brains.set_general(config.engine.clone()).unwrap();
         config
     }
 
@@ -3255,6 +3264,9 @@ mod tests {
         });
 
         // Point the real inference code at our mock server.
+        let engine = std::sync::Arc::new(Mutex::new(
+            crate::context::engine::ContextEngine::transient().unwrap(),
+        ));
         let config = AgentConfig {
             voice: crate::voice::VoiceConfig::default(),
             model: "test-model".into(),
@@ -3267,9 +3279,8 @@ mod tests {
             context_compaction_interval_secs: 300,
             memory_path: std::path::PathBuf::from("/nonexistent/unused-memory.db"),
             emission_fence: Arc::new(Mutex::new(())),
-            engine: std::sync::Arc::new(Mutex::new(
-                crate::context::engine::ContextEngine::transient().unwrap(),
-            )),
+            brains: crate::projects::selection::BrainRouter::new(engine.clone()).unwrap(),
+            engine,
             reasoning: Arc::new(coordinator::ReasoningCoordinator::new()),
             context_started: true,
             screen_source: std::sync::Arc::new(crate::screen_capture::FixtureSource),
@@ -3453,6 +3464,9 @@ mod tests {
 
     #[test]
     fn ask_propagates_context_budget_error_before_request() {
+        let engine = std::sync::Arc::new(Mutex::new(
+            crate::context::engine::ContextEngine::transient().unwrap(),
+        ));
         let config = AgentConfig {
             voice: crate::voice::VoiceConfig::default(),
             model: "test-model".into(),
@@ -3465,9 +3479,8 @@ mod tests {
             context_compaction_interval_secs: 300,
             memory_path: std::path::PathBuf::from("/nonexistent/unused-memory.db"),
             emission_fence: Arc::new(Mutex::new(())),
-            engine: std::sync::Arc::new(Mutex::new(
-                crate::context::engine::ContextEngine::transient().unwrap(),
-            )),
+            brains: crate::projects::selection::BrainRouter::new(engine.clone()).unwrap(),
+            engine,
             reasoning: Arc::new(coordinator::ReasoningCoordinator::new()),
             context_started: true,
             screen_source: std::sync::Arc::new(crate::screen_capture::FixtureSource),

@@ -1,6 +1,8 @@
 //! Private project registration. Manifests contain management metadata only;
 //! every project's conversation and learning records live in ContextEngine.
 
+pub(crate) mod selection;
+
 use std::ffi::CString;
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, Read, Write};

@@ -11,6 +11,7 @@ use crate::context::context_budget::ContextBudget;
 use crate::context::engine::ContextEngine;
 use crate::inference::coordinator::ReasoningCoordinator;
 use crate::observation::ObservationPolicy;
+use crate::projects::selection::BrainRouter;
 use crate::screen_capture::{ScreenSource, X11Source};
 use crate::voice::{VoiceConfig, VoiceSettings};
 
@@ -29,6 +30,7 @@ pub(crate) struct AgentConfig {
     /// Exact configured store path for explicit dormant inspection/deletion.
     pub(crate) memory_path: PathBuf,
     pub(crate) engine: Arc<Mutex<ContextEngine>>,
+    pub(crate) brains: Arc<BrainRouter>,
     /// Serializes streamed answer delivery with active-store delete-all.
     pub(crate) emission_fence: Arc<Mutex<()>>,
     pub(crate) reasoning: Arc<ReasoningCoordinator>,
@@ -202,6 +204,8 @@ impl AgentConfig {
             ));
         }
 
+        let engine = Arc::new(Mutex::new(ContextEngine::transient()?));
+        let brains = BrainRouter::new(Arc::clone(&engine))?;
         Ok(Self {
             model,
             endpoint,
@@ -213,7 +217,8 @@ impl AgentConfig {
             context_compaction_interval_secs,
             memory_path: paths.memory_db().to_path_buf(),
             emission_fence: Arc::new(Mutex::new(())),
-            engine: Arc::new(Mutex::new(ContextEngine::transient()?)),
+            engine,
+            brains,
             reasoning: Arc::new(ReasoningCoordinator::new()),
             observation: Arc::new(Mutex::new(ObservationPolicy::new()?)),
             screen_source: Arc::new(X11Source),
@@ -232,6 +237,7 @@ impl AgentConfig {
         }
         if self.memory_enabled {
             self.engine = Arc::new(Mutex::new(ContextEngine::open_for_paths(paths)?));
+            self.brains.set_general(Arc::clone(&self.engine))?;
         }
         self.context_started = true;
         Ok(())

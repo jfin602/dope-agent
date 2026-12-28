@@ -347,6 +347,7 @@ fn main() -> ExitCode {
         Some("project") => {
             let args = env::args().skip(2).collect::<Vec<_>>();
             match args.as_slice() {
+                [action] if action == "status" => commands::ipc_action(Request::BrainStatus),
                 [action] if action == "list" => {
                     commands::ipc_action(Request::ProjectList { after_id: None })
                 }

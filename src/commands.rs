@@ -52,6 +52,7 @@ pub fn ipc_action(request: Request) -> ExitCode {
             | Request::ProjectRelink { .. }
             | Request::ProjectUnregister { .. }
             | Request::ProjectDeleteBrain { .. }
+            | Request::MemoryDeleteScoped { .. }
     );
     match crate::ipc::request_with_approval(&request, &mut |_, summary| {
         if project_confirmation {
@@ -275,6 +276,44 @@ pub fn ipc_action(request: Request) -> ExitCode {
             println!(
                 "Deleted private brain for project {id}. Its source folder remains. Backups may retain old records."
             );
+            ExitCode::SUCCESS
+        }
+
+        Ok(Response::BrainStatus {
+            brain,
+            name,
+            root,
+            epoch,
+            read_granted,
+        }) => {
+            println!(
+                "{name} ({brain:?}), epoch {epoch}, folder read: {}",
+                if read_granted { "granted" } else { "off" }
+            );
+            if let Some(root) = root {
+                println!("Root: {root}");
+            }
+            ExitCode::SUCCESS
+        }
+
+        Ok(Response::ScopedMemoryPage {
+            brain,
+            epoch,
+            entries,
+            next_before_id,
+        }) => {
+            println!("Memory for {brain:?} at epoch {epoch}:");
+            for entry in entries {
+                println!("#{}  {}", entry.id, entry.user_preview);
+            }
+            if let Some(id) = next_before_id {
+                println!("More before #{id}");
+            }
+            ExitCode::SUCCESS
+        }
+
+        Ok(Response::ScopedMemoryDeleted { brain, epoch, id }) => {
+            println!("Forgot document #{id} in {brain:?} at epoch {epoch}.");
             ExitCode::SUCCESS
         }
 

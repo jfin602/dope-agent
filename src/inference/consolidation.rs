@@ -431,6 +431,7 @@ mod tests {
     use std::thread;
 
     fn test_config(listener: &TcpListener, path: &Path) -> AgentConfig {
+        let engine = Arc::new(Mutex::new(ContextEngine::open_at(path).unwrap()));
         AgentConfig {
             model: "fixture-text".into(),
             endpoint: format!(
@@ -445,7 +446,8 @@ mod tests {
             context_compaction_interval_secs: 300,
             memory_path: path.to_path_buf(),
             emission_fence: Arc::new(Mutex::new(())),
-            engine: Arc::new(Mutex::new(ContextEngine::open_at(path).unwrap())),
+            brains: crate::projects::selection::BrainRouter::new(Arc::clone(&engine)).unwrap(),
+            engine,
             reasoning: Arc::new(ReasoningCoordinator::new()),
             observation: Arc::new(Mutex::new(ObservationPolicy::new().unwrap())),
             screen_source: Arc::new(FixtureSource),

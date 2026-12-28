@@ -15,6 +15,7 @@ use crate::inference::observation_worker::{ObservationResult, ObservationWorker}
 use crate::ipc::IpcServer;
 use crate::observation::ObservationPolicy;
 use crate::observation_events::ObservationEvent;
+use crate::protocol::BrainId;
 use crate::protocol::ObservationScope;
 
 /// The screen checkbox owns one bounded full-display sample at a time. Only
@@ -91,6 +92,17 @@ fn run_screen_monitor(
             continue;
         }
         next_sample = Instant::now() + cadence;
+        // Background observation always belongs to General. Holding the
+        // admission lease through capture and interpretation prevents a
+        // project switch from racing a late General result into its interval.
+        let _brain_lease = match config.brains.admit() {
+            Ok(lease) if lease.id == BrainId::General => lease,
+            Ok(_) => continue,
+            Err(error) => {
+                warn!(%error, "Screen monitor cannot check active brain");
+                continue;
+            }
+        };
         match sample_screen_once(&config) {
             Ok(Some(duplicate)) => {
                 last_error = None;
@@ -299,6 +311,22 @@ fn run_maintenance(
             continue;
         }
         next_scan = Instant::now() + cadence;
+
+        // Maintenance uses the General engine in this worker. An admitted
+        // project suspends it; an in-flight General unit holds the switch
+        // fence until its provider and short commit have actually settled.
+        let _brain_lease = match config.brains.admit() {
+            Ok(lease) if lease.id == BrainId::General => lease,
+            Ok(_) => {
+                worker.discard_pending();
+                continue;
+            }
+            Err(error) => {
+                warn!(%error, "Maintenance cannot check active brain");
+                worker.discard_pending();
+                continue;
+            }
+        };
 
         // Every owner mutation, consent change and foreground arrival drops a
         // queued snapshot. The worker independently revalidates just before a
@@ -578,6 +606,7 @@ mod tests {
         } else {
             ContextEngine::transient().unwrap()
         };
+        let engine = Arc::new(Mutex::new(engine));
         let config = AgentConfig {
             model: "fixture-text".into(),
             endpoint: format!(
@@ -591,7 +620,8 @@ mod tests {
             screen_capture_interval_secs: 15,
             context_compaction_interval_secs: 1,
             memory_path: path,
-            engine: Arc::new(Mutex::new(engine)),
+            brains: crate::projects::selection::BrainRouter::new(Arc::clone(&engine)).unwrap(),
+            engine,
             emission_fence: Arc::new(Mutex::new(())),
             reasoning: Arc::new(ReasoningCoordinator::new()),
             observation: Arc::new(Mutex::new(ObservationPolicy::new().unwrap())),

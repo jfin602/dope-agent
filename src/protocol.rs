@@ -1,5 +1,14 @@
 use serde::{Deserialize, Serialize};
 
+/// A client may echo this identity for stale-operation checks. Only the
+/// daemon's active selection determines which engine actually handles work.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "id", rename_all = "snake_case")]
+pub enum BrainId {
+    General,
+    Project(String),
+}
+
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case")]
 pub enum Request {
@@ -11,6 +20,13 @@ pub enum Request {
         action: ObservationAction,
     },
     Models,
+    BrainStatus,
+    /// Public selection remains disabled until the secure workspace read
+    /// capability and complete UI transition are installed.
+    ProjectSelect {
+        id: String,
+    },
+    ProjectGeneral,
     Ask {
         prompt: String,
     },
@@ -83,6 +99,11 @@ pub enum Request {
     MemoryList {
         before_id: Option<i64>,
     },
+    MemoryListScoped {
+        brain: BrainId,
+        epoch: u64,
+        before_id: Option<i64>,
+    },
     MemoryDormantList {
         before_id: Option<i64>,
     },
@@ -102,6 +123,11 @@ pub enum Request {
         claim: String,
     },
     MemoryDelete {
+        id: i64,
+    },
+    MemoryDeleteScoped {
+        brain: BrainId,
+        epoch: u64,
         id: i64,
     },
     MemoryDormantDelete {
@@ -194,6 +220,13 @@ pub enum Response {
         configured: String,
         available: Vec<String>,
     },
+    BrainStatus {
+        brain: BrainId,
+        name: String,
+        root: Option<String>,
+        epoch: u64,
+        read_granted: bool,
+    },
     Uptime {
         seconds: u64,
         formatted: String,
@@ -252,10 +285,21 @@ pub enum Response {
         entries: Vec<MemoryEntry>,
         next_before_id: Option<i64>,
     },
+    ScopedMemoryPage {
+        brain: BrainId,
+        epoch: u64,
+        entries: Vec<MemoryEntry>,
+        next_before_id: Option<i64>,
+    },
     MemoryDetail {
         entry: MemoryEntry,
     },
     MemoryDeleted {
+        id: i64,
+    },
+    ScopedMemoryDeleted {
+        brain: BrainId,
+        epoch: u64,
         id: i64,
     },
     MemoryCorrected {
