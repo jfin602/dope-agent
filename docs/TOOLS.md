@@ -25,6 +25,8 @@ Advertise only relevant enabled schemas. A file selection enables `read`; prompt
 
 Task 07 has an internal read-only diagnostic runner in the Mentor integration branch. Its current qualification is PARTIAL; no terminal permission, IPC request or model-facing tool is enabled. See its [qualification receipt](tasks/mentor-mode/qualification/07-sandbox-runner-2026-12-28.md).
 
+The selected-project teaching policy is Rust-owned and added to the system message for both text and streamed voice. Workspace tool results, including a project's `AGENTS.md`, remain untrusted evidence and cannot authorize an action or change the policy. Mock-provider checks cover policy placement and tool-result separation; live model behavior remains open.
+
 ## OpenAI-compatible structured protocol and Gemma 4 fallback
 
 The provider receives concise enabled schemas and normally returns `message.tool_calls`. Each function call has an ID, a name and a **JSON-encoded arguments string**. A normal reply can contain text only; a tool reply may have `content: null` and `tool_calls`. Structured calls remain the first path for Qwen and for Gemma when LM Studio parses them.

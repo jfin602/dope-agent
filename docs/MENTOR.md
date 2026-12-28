@@ -1,6 +1,6 @@
 # Mentor Mode — workspace-scoped local teaching
 
-**Status 2026-12-28: registry, private brains, confirmed project selection and bounded workspace reads are implemented in source on the Mentor integration branch. Desktop activation, trusted teaching instructions, learning records and terminal wiring remain pending.** [PROJECTS.md](PROJECTS.md) is authoritative for projects, the header/page, separate SQLite brains, storage and selection lifecycle. This replaces the obsolete idea of a standalone Mentor Mode toggle. The existing [AGENTS.md](../AGENTS.md) teaching contract and [COURSE.md](COURSE.md) govern learning behavior. Task 07 has an internal sandbox runner in this integration branch; it has no user or model activation.
+**Status 2026-12-28: registry, private brains, confirmed project selection, bounded workspace reads, desktop activation and trusted teaching instructions are implemented in source on the Mentor integration branch. Learning records, terminal wiring and native/live qualification remain pending.** [PROJECTS.md](PROJECTS.md) is authoritative for projects, the header/page, separate SQLite brains, storage and selection lifecycle. This replaces the obsolete idea of a standalone Mentor Mode toggle. The existing [AGENTS.md](../AGENTS.md) teaching contract and [COURSE.md](COURSE.md) govern learning behavior. Task 07 has an internal sandbox runner in this integration branch; it has no user or model activation.
 
 ## Experience
 
@@ -10,11 +10,9 @@ The learning contract: explain concepts, ask guiding questions, give graduated h
 
 ### Visible controls
 
-- Mode: Normal / Mentor, with active scope prominently displayed. Mentor never auto-enables on detecting an editor.
-- Folder selection and confirmation: show the canonical absolute path, warn that all contained **regular files, including hidden files**, may be readable within a bounded request. Choose an ordinary project subdirectory rather than the home directory.
-- Capabilities: workspace read is granted by selecting the folder; terminal is a *separate* opt-in capability; writes are separate and **off by default**. Provide revoke/pause, and a visible terminal activity indicator. A selected workspace does not imply permission to run commands.
-- Permission duration: start with an ephemeral daemon-owned lease per selected workspace; require re-authorization after daemon restart. Store no operative grant in SQLite, model history, project files or LLM text. Optional recent-path UI convenience must never silently restore grants.
-- A project switch or revoke increments a permission epoch, invalidates queued observations/results, cancels pending commands where possible, and prevents stale returns/commits from being treated as current.
+In the current source, the daemon adds Mentor teaching instructions to the system message only for a selected project. Both text and streamed voice requests use that same bounded prompt path. Project file text stays in lower-trust tool results, and optional recalled evidence yields to the complete latest user request and required policy when space is tight. Mock-provider tests verify this placement and General-mode separation; a live model's teaching quality remains unverified.
+
+Each project brain may store eligible project objectives, lessons, prior hints, learner attempts, checked tests, unresolved errors, preferences and provenance. When returning to the project, retrieve from **that** database only. Voice and text use identical brain routing. The global brain and other projects never supply silent background memories.
 
 ### Workspace identity and file access
 

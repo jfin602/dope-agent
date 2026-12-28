@@ -4,7 +4,7 @@ The learner writes the application. The instructor explains concepts, supplies o
 
 ## Project Mentor Mode course extension (owner-selected 2026-12-27)
 
-[PROJECTS.md](PROJECTS.md) and [MENTOR.md](MENTOR.md) define automatic instructor behavior upon selecting a named project, its dedicated SQLite brain, top-row Slint Projects page and separately sandboxed terminal diagnostics. The [implementation prompt stack](tasks/mentor-mode/README.md) is in progress on an isolated branch; source-qualified registry, management UI and internal routing do not pass learner exercises or native acceptance. Keep the existing Rust learner checkpoint and historical lesson gates unchanged; do not treat an unrun task stack as progress. The project memory work must use the shared MVP 5 context-engine implementation with strict per-brain isolation, not a competing memory subsystem.
+[PROJECTS.md](PROJECTS.md) and [MENTOR.md](MENTOR.md) define automatic instructor behavior upon selecting a named project, its dedicated SQLite brain, top-row Slint Projects page and separately sandboxed terminal diagnostics. The [implementation prompt stack](tasks/mentor-mode/README.md) is in progress on an isolated branch; source-qualified registry, management UI, routing and trusted teaching prompt do not pass learner exercises or native acceptance. Both project text and streamed voice use the same selected-project teaching policy in source. Keep the existing Rust learner checkpoint and historical lesson gates unchanged; do not treat an unrun task stack as progress. The project memory work must use the shared MVP 5 context-engine implementation with strict per-brain isolation, not a competing memory subsystem.
 
 ## Current checkpoint and next task
 

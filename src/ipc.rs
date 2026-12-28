@@ -2920,6 +2920,13 @@ mod tests {
         .iter()
         .enumerate()
         {
+            let request: serde_json::Value = serde_json::from_str(&bodies[index]).unwrap();
+            let system = request["messages"][0]["content"].as_str().unwrap();
+            if index < 2 {
+                assert!(system.contains("learner-first mentor"));
+            } else {
+                assert!(!system.contains("learner-first mentor"));
+            }
             assert!(
                 bodies[index].contains(expected),
                 "request {index}: {}",
