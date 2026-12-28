@@ -1,13 +1,14 @@
-# Project selection and Mentor Mode — ordered implementation plan
+# Mentor Mode — implementation stack
 
-**Owner-updated 2026-12-27. Documentation on main only; no feature code implemented.** Read [PROJECTS.md](../../PROJECTS.md), [MENTOR.md](../../MENTOR.md), [CONTEXT.md](../../CONTEXT.md), [MEMORY.md](../../MEMORY.md), [CONFIG.md](../../CONFIG.md) and root [AGENTS.md](../../../AGENTS.md). Project selection **implies** Mentor; there is no independent Mentor Mode toggle. Every project has its own SQLite DB. The current MVP 5 context engine is still planned: inspect implementation reality at each boundary.
+Status: prepared specification and implementation prompts (2026-12-27). **No code has been implemented or tested by this documentation change.** See [Mentor Mode](../../MENTOR.md), [AGENTS.md](../../../AGENTS.md) and the active MVP 5 context plan.
 
-| Task | Deliverable |
+Run one step at a time; commit independently and report actual tests. This feature is optional and must not expand normal-assistant permissions.
+
+| Step | Deliverable |
 | --- | --- |
-| [01 — Project registration and brains](01-project-registry-and-databases.md) | Stable project IDs, safe directory selection/creation, manifests, distinct private SQLite DBs, migration strategy |
-| [02 — Project page and dynamic header](02-project-selector-ui.md) | Slint top-row Projects button, list/create/select/general navigation, active project title |
-| [03 — Isolation and teaching](03-mentor-routing-and-memory.md) | Daemon-owned project routing, project-only history/context/FTS, bounded folder reads and teaching prompt |
-| [04 — Workspace terminal](04-workspace-terminal.md) | Separate explicit terminal grant, OS-enforced workspace sandbox, diagnostic commands and approvals |
-| [05 — Qualification and docs](05-integration-qualification.md) | A→B→general→A isolation, restart, screen/voice and native UI tests, performance and privacy receipts |
+| [01 — Workspace grants](01-workspace-grants.md) | User-selected root, typed scope/epoch, bounded scoped file reads and explicit revoke |
+| [02 — Mentor experience](02-mentor-experience.md) | Teacher behavior, status in Slint/CLI, project-aware interactive voice/text |
+| [03 — Terminal sandbox](03-terminal-sandbox.md) | Opt-in command execution actually confined by Linux sandbox, exact approvals, cancellation and failure-closed behavior |
+| [04 — Learning memory and qualification](04-learning-memory-qualification.md) | Project-scoped learning records in sole SQLite engine when available, integrated permission and live acceptance gates |
 
-Do not insert Mentor functionality into normal assistant tools before security/selection gates. Each task must compile and preserve usable legacy behavior; where a task requires the MVP 5 context engine, either implement the required shared-engine substrate safely or declare the dependency, rather than building a second memory system. Never use `cwd` alone as a terminal sandbox. Run focused tests/format/Clippy, commit each boundary and report actual qualification separately. Do not retroactively advance the learner-authored Rust course checkpoint.
+**Order of safety:** no workspace-wide read without an explicit root grant; no command tool merely because `cwd` is set; no general terminal access without sandbox and explicit opt-in; no silent writes; no raw project file persistence just because the file is visible. Keep one local reasoning model and reuse the current agent loop and permissions. Keep the learner's hand-written course work independent from maintenance authorization. Do not treat an unexecuted prompt as an implemented feature.
