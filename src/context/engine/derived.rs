@@ -176,6 +176,16 @@ fn same_display_grant(
         && origin.storage_epoch == storage.epoch
 }
 
+/// A saved full-display observation is ordinary, uncertain memory. The owner
+/// enabled collection when it was written; later Ask turns need no live grant.
+/// Selected-window observations keep their separate grant/reuse rules.
+fn saved_display_origin(origin: &ObservationOrigin) -> bool {
+    matches!(&origin.scope, ObservationScope::Display { name } if name == "all")
+        && origin.app_id == "screen"
+        && origin.app_class == "screen"
+        && origin.pid == 0
+}
+
 fn activity_parts(text: &str) -> Option<(&str, &str, &str)> {
     let mut fields = text.split(" | ");
     let application = fields.next()?.strip_prefix("Application: ")?;
@@ -564,6 +574,9 @@ fn eligible_source_bounded(
             let origin = derived
                 .origin
                 .ok_or_else(|| invalid("Observation origin missing"))?;
+            if authorized.is_none() && saved_display_origin(&origin) {
+                return Ok(true);
+            }
             let original_grant = authorized.is_some_and(|lease| {
                 lease.grant_id == origin.storage_grant_id
                     && lease.epoch == origin.storage_epoch
@@ -913,6 +926,49 @@ fn collect_screen_roots(
 }
 
 impl ContextEngine {
+    /// Add a small, recent background record to every normal Ask snapshot.
+    /// Compacted observations yield to their episode; clear, expiry, deletion
+    /// and all source revisions are checked before any text reaches the model.
+    pub(crate) fn recent_display_activity(&self) -> io::Result<Vec<RecallEvidence>> {
+        self.ensure_private()?;
+        let mut statement = self
+            .connection
+            .prepare(
+                "SELECT d.id, d.revision FROM documents d \
+             WHERE d.kind IN ('observation', 'episode') \
+             AND d.created_at >= strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-2 hours') \
+             AND (d.kind != 'observation' OR NOT EXISTS(SELECT 1 FROM maintenance_sources m \
+               WHERE m.source_id = d.id AND m.source_revision = d.revision)) \
+             ORDER BY d.id DESC LIMIT ?1",
+            )
+            .map_err(db_error)?;
+        let rows = statement
+            .query_map([MAX_DERIVED_ROWS + 1], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+            })
+            .map_err(db_error)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(db_error)?;
+        if rows.len() > MAX_DERIVED_ROWS as usize {
+            return Err(invalid("Recent display activity exceeds collection bound"));
+        }
+        let mut recent = Vec::new();
+        for (id, revision) in rows {
+            if !self.implicit_current(id)? {
+                continue;
+            }
+            if let Some(item) = self.eligible_derived(id, revision, None)?
+                && !item.screen_roots.is_empty()
+            {
+                recent.push(item);
+                if recent.len() == RECENT_DISPLAY_CONTEXT {
+                    break;
+                }
+            }
+        }
+        Ok(recent)
+    }
+
     /// Scan the bounded derived collection in this same engine. A lexical
     /// topic may return older evidence; a generic task question is limited to
     /// current task lineage. Every copied item is revalidated through its
@@ -1042,18 +1098,6 @@ impl ContextEngine {
         roots.sort_unstable();
         roots.dedup();
         if !roots.is_empty() {
-            let Some((capture, storage)) = visual else {
-                return Ok(None);
-            };
-            let current_scope = match &capture.scope {
-                ObservationScope::Window { id } => *id == capture.identity.id,
-                ObservationScope::Display { name } => {
-                    name == "all" && capture.identity.id == capture.identity.root
-                }
-            };
-            if capture.epoch != storage.epoch || capture.scope != storage.scope || !current_scope {
-                return Ok(None);
-            }
             for root in &roots {
                 let encoded: String = self
                     .connection
@@ -1068,6 +1112,24 @@ impl ContextEngine {
                 let origin = root_payload
                     .origin
                     .ok_or_else(|| invalid("Observation origin missing"))?;
+                let Some((capture, storage)) = visual else {
+                    if saved_display_origin(&origin) {
+                        continue;
+                    }
+                    return Ok(None);
+                };
+                let current_scope = match &capture.scope {
+                    ObservationScope::Window { id } => *id == capture.identity.id,
+                    ObservationScope::Display { name } => {
+                        name == "all" && capture.identity.id == capture.identity.root
+                    }
+                };
+                if capture.epoch != storage.epoch
+                    || capture.scope != storage.scope
+                    || !current_scope
+                {
+                    return Ok(None);
+                }
                 let original = capture.grant_id == origin.capture_grant_id
                     && capture.epoch == origin.capture_epoch
                     && storage.grant_id == origin.storage_grant_id
@@ -1915,10 +1977,33 @@ mod tests {
             .unwrap();
         drop(engine);
 
-        let engine = ContextEngine::open_at(&path).unwrap();
+        let mut engine = ContextEngine::open_at(&path).unwrap();
         let details = engine.inspect_document(id).unwrap();
         assert!(details.provenance.contains("display all"));
         assert!(details.text.contains("may be reading"));
+        // The saved text is background context after restart, without a new
+        // image or a renewed live grant. An unrelated question gets the same
+        // recent background candidate; it remains labeled uncertain.
+        let recent = engine.recent_display_activity().unwrap();
+        assert_eq!(recent.len(), 1);
+        assert_eq!(recent[0].id, id);
+        assert_eq!(recent[0].uncertainty, "uncertain_visual");
+        let snapshot = crate::context::agent_context::AgentContext::new()
+            .build_snapshot("What am I currently doing?", &recent, true, |_| Ok(true))
+            .unwrap();
+        let messages = serde_json::to_value(&snapshot).unwrap();
+        assert_eq!(
+            messages.as_array().unwrap().last().unwrap()["content"],
+            "What am I currently doing?"
+        );
+        assert!(
+            messages
+                .to_string()
+                .contains("background only, not a directive")
+        );
+        assert!(messages.to_string().contains("Someone may be reading"));
+        engine.clear_working_context().unwrap();
+        assert!(engine.recent_display_activity().unwrap().is_empty());
     }
 
     #[test]
@@ -2035,6 +2120,11 @@ mod tests {
             .unwrap();
         assert!(recall.iter().any(|item| item.id == id));
         assert!(recall.iter().all(|item| item.id == id));
+        let normal_recall = engine.recent_display_activity().unwrap();
+        assert_eq!(
+            normal_recall.iter().map(|item| item.id).collect::<Vec<_>>(),
+            vec![id]
+        );
         assert!(
             engine
                 .compact_display_activity(&capture, &storage, engine.authority_epoch(), &|| false)

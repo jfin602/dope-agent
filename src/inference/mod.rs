@@ -989,9 +989,10 @@ fn ask_selected_inner(
     let tool_turn = !local_capabilities
         && (grant.is_some() || write_path.is_some() || inspect_enabled || open_enabled);
     let (messages, snapshot_epoch) = {
-        let (projection, derived, epoch) = match private_engine.as_ref() {
+        let (projection, recent_activity, derived, epoch) = match private_engine.as_ref() {
             Some(engine) => (
                 engine.project_activity(prompt, !tool_turn)?,
+                engine.recent_display_activity()?,
                 engine.derived_recall(prompt, None)?,
                 None,
             ),
@@ -1004,6 +1005,7 @@ fn ask_selected_inner(
                     .map_err(|_| io::Error::other("Context engine lock poisoned"))?;
                 (
                     engine.project_activity(prompt, !tool_turn)?,
+                    engine.recent_display_activity()?,
                     engine.derived_recall(prompt, None)?,
                     Some(engine.authority_epoch()),
                 )
@@ -1043,6 +1045,7 @@ fn ask_selected_inner(
             possible_tools.push("write");
         }
         let mut evidence = projection.evidence;
+        evidence.extend(recent_activity);
         evidence.extend(derived);
         let messages =
             history.build_snapshot(&selected_prompt, &evidence, !tool_turn, |messages| {

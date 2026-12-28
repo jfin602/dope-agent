@@ -689,43 +689,6 @@ fn wait_for_turn_settlement(turn_id: u64) -> bool {
     false
 }
 
-/// Use the monitor for requests that actually refer to visible content.
-/// Other questions keep the normal saved-memory path while the switch is on.
-fn asks_about_screen(prompt: &str) -> bool {
-    let prompt = prompt.to_ascii_lowercase();
-    // Present-tense activity questions refer to what is visible now even when
-    // the owner does not say "screen". Past/future questions belong to memory.
-    let current_activity = [
-        "what am i doing",
-        "what am i currently doing",
-        "what am i working on",
-        "what am i currently working on",
-    ]
-    .iter()
-    .any(|start| prompt.trim_start().starts_with(start));
-    let other_time = ["yesterday", "last night", "tomorrow", "next week", "later"]
-        .iter()
-        .any(|word| prompt.contains(word));
-    if current_activity && !other_time {
-        return true;
-    }
-    [
-        "screen",
-        "screenshot",
-        "this window",
-        "this page",
-        "on the page",
-        "look at",
-        "what do you see",
-        "visible",
-        "shown here",
-        "this error",
-        "fix this",
-    ]
-    .iter()
-    .any(|phrase| prompt.contains(phrase))
-}
-
 pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
     let window = AssistantWindow::new()?;
     let pending = Arc::new(Mutex::new(None::<mpsc::Sender<bool>>));
@@ -736,7 +699,6 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
     let pending_voice = Arc::new(AtomicU64::new(0));
     let queued_voice = Arc::new(Mutex::new(None::<(u64, String)>));
     let active_voice = Arc::new(Mutex::new(None::<VoiceTurn>));
-    let active_screen = Arc::new(Mutex::new(None::<u64>));
     let voice_config = crate::config::AgentPaths::new()
         .map_err(io::Error::other)
         .and_then(|paths| crate::config::AgentConfig::load(&paths))
@@ -780,13 +742,7 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
     let close_hotkey_release = hotkey_release.clone();
     let close_queued_voice = queued_voice.clone();
     let close_active_voice = active_voice.clone();
-    let close_active_screen = active_screen.clone();
     window.on_close_window(move || {
-        if let Some(turn_id) = close_active_screen.lock().unwrap().take() {
-            let _ = std::thread::Builder::new()
-                .name("screen-close-cancel".into())
-                .spawn(move || request_turn_cancel(turn_id));
-        }
         let transcribing = {
             let mut state = close_voice_state.lock().unwrap();
             let id = state.current_transcription();
@@ -1356,7 +1312,6 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
     let submit_pending_voice = pending_voice.clone();
     let submit_queued_voice = queued_voice.clone();
     let submit_active_voice = active_voice.clone();
-    let submit_active_screen = active_screen.clone();
     let submit_voice_state = voice_state.clone();
     let submit_voice_config = voice_config.clone();
     let submit_ack = active_ack.clone();
@@ -1371,30 +1326,6 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
         if matches!(ui.get_inference_state().as_str(), "processing" | "approval" | "settling") {
             return;
         }
-        // A checked Screen monitor uses a fresh full-display frame for normal
-        // text and voice turns. Private turns and explicit file/model choices
-        // keep their existing isolated paths.
-        let screen = ui.get_observation_display_enabled()
-            && asks_about_screen(&prompt)
-            && !ui.get_private_next()
-            && ui.get_read_path().is_empty()
-            && ui.get_write_path().is_empty()
-            && ui.get_image_path().is_empty()
-            && (ui.get_selected_model().is_empty()
-                || ui.get_selected_model() == ui.get_configured_model());
-        let screen_scope = screen.then(|| crate::protocol::ObservationScope::Display {
-            name: "all".to_owned(),
-        });
-        let screen_epoch = ui.get_observation_epoch().parse::<u64>().unwrap_or(0);
-        let foreground_window = if screen {
-            match x11_sticky::window_id(ui.window()) {
-                Ok(id) if id != 0 => id,
-                _ => {
-                    ui.set_status("Screen request needs a visible X11 desktop window.".into());
-                    return;
-                }
-            }
-        } else { 0 };
         let voice_id = submit_pending_voice.swap(0, Ordering::AcqRel);
         let voice_id = if ui.get_voice_muted() { 0 } else { voice_id };
         submit_queued_voice.lock().unwrap().take();
@@ -1419,12 +1350,8 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
         let configured_model = ui.get_configured_model().to_string();
         let private = ui.get_private_next();
         let model_override = !selected_model.trim().is_empty() && selected_model != configured_model;
-        if (private || screen) && (!image_path.is_empty() || model_override) {
+        if private && (!image_path.is_empty() || model_override) {
             ui.set_status("Image and model selections are available for normal turns only.".into());
-            return;
-        }
-        if screen && (!read_path.is_empty() || !write_path.is_empty()) {
-            ui.set_status("A screen turn cannot also use a file selection.".into());
             return;
         }
         ui.set_private_next(false);
@@ -1433,9 +1360,6 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
         ui.set_image_path("".into());
         ui.set_attachment_name("".into());
         let request_id = generation.fetch_add(2, Ordering::Relaxed).wrapping_add(2);
-        if screen {
-            *submit_active_screen.lock().unwrap() = Some(request_id);
-        }
         if voice_id != 0 {
             *submit_active_voice.lock().unwrap() = Some(VoiceTurn {
                 request_id,
@@ -1461,7 +1385,6 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
         let result_generation = generation.clone();
         let worker_pending = pending.clone();
         let result_active_voice = submit_active_voice.clone();
-        let result_active_screen = submit_active_screen.clone();
         let result_queued_voice = submit_queued_voice.clone();
         let result_pending_voice = submit_pending_voice.clone();
         let result_voice_state = submit_voice_state.clone();
@@ -1474,9 +1397,7 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
                 let write_path = (!write_path.trim().is_empty()).then_some(write_path);
                 let image_path = (!image_path.trim().is_empty()).then_some(image_path);
                 let model = model_override.then_some(selected_model);
-                let request = if screen {
-                    Request::GroundedAskStream { turn_id: request_id, prompt, scope: screen_scope, expected_epoch: screen_epoch, foreground_window }
-                } else if is_voice && private {
+                let request = if is_voice && private {
                     Request::PrivateAskStream {
                         turn_id: request_id,
                         prompt,
@@ -1563,7 +1484,6 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
                     let summary = summary.to_owned();
                     approval_window
                         .upgrade_in_event_loop(move |ui| {
-                            if screen && !ui.window().is_visible() { return; }
                             if !should_apply_progress(approval_generation.load(Ordering::Relaxed), request_id,
                                 &ui.get_inference_state(), approval_cancelled.as_ref().is_some_and(|flag| flag.load(Ordering::Acquire))) { return; }
                             ui.set_request_progress("Waiting for your approval.".into());
@@ -1596,31 +1516,7 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
                 let mut speech_skipped = false;
                 let progress_window = worker_window.clone();
                 let progress_generation = result_generation.clone();
-                let stage_window = worker_window.clone();
-                let stage_generation = result_generation.clone();
-                let mut on_stage = move |phase: crate::protocol::ObservationPhase| {
-                    let (sender, receiver) = mpsc::channel();
-                    let generation = stage_generation.clone();
-                    stage_window.upgrade_in_event_loop(move |ui| {
-                        let visible = ui.window().is_visible() &&
-                            generation.load(Ordering::Relaxed) == request_id;
-                        if visible {
-                            ui.set_observation_phase(crate::desktop::settings::observation_phase_label(phase).into());
-                            ui.set_request_progress(match phase {
-                                crate::protocol::ObservationPhase::Capturing => "Capturing approved window...",
-                                crate::protocol::ObservationPhase::SendingImage => "Sending one image to the local model...",
-                                _ => "Finishing screen request...",
-                            }.into());
-                        }
-                        let _ = sender.send(visible);
-                    }).map_err(io::Error::other)?;
-                    if receiver.recv_timeout(std::time::Duration::from_secs(2)).unwrap_or(false) {
-                        Ok(())
-                    } else {
-                        Err(io::Error::new(io::ErrorKind::PermissionDenied, "Foreground screen status is unavailable"))
-                    }
-                };
-                let result = if is_voice || screen {
+                let result = if is_voice {
                     crate::ipc::request_stream_with_status(&request, &mut approve, &mut |delta| {
                         if cancelled
                             .as_ref()
@@ -1653,17 +1549,13 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
                             }
                         });
                         Ok(())
-                    }, &mut on_stage)
+                    }, &mut |_| Ok(()))
                 } else {
                     crate::ipc::request_with_approval(&request, &mut approve)
                 };
                 if let Some(ack) = &acknowledgement { ack.stop(); }
                 let uncertain = is_voice && result.is_err() && !wait_for_turn_settlement(request_id);
                 let (state, text) = answer(result);
-                if screen {
-                    let mut active = result_active_screen.lock().unwrap();
-                    if *active == Some(request_id) { active.take(); }
-                }
                 if is_voice
                     && state != "success"
                     && let Some(flag) = &cancelled
@@ -1780,7 +1672,6 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
             });
         if let Err(error) = spawn {
-            if screen { submit_active_screen.lock().unwrap().take(); }
             if voice_id != 0 {
                 submit_active_voice.lock().unwrap().take();
                 ui.set_voice_state("error".into());
@@ -1981,24 +1872,9 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{answer, asks_about_screen, should_apply_progress, should_apply_result, spawn_ask};
+    use super::{answer, should_apply_progress, should_apply_result, spawn_ask};
     use crate::protocol::Response;
     use std::io;
-
-    #[test]
-    fn screen_monitor_routes_visual_questions_without_hijacking_memory_questions() {
-        assert!(asks_about_screen("What is on my screen?"));
-        assert!(asks_about_screen("How do I fix this error?"));
-        assert!(asks_about_screen("What am I working on right now?"));
-        assert!(asks_about_screen("What am I currently working on?"));
-        assert!(asks_about_screen("What am I doing right now?"));
-        assert!(asks_about_screen("what am i doing currently"));
-        assert!(asks_about_screen("What am I currently doing?"));
-        assert!(!asks_about_screen("What was I working on yesterday?"));
-        assert!(!asks_about_screen("What am I doing tomorrow?"));
-        assert!(!asks_about_screen("Remember that my dog's name is Max."));
-        assert!(!asks_about_screen("What did I tell you about Max?"));
-    }
 
     #[test]
     fn late_results_cannot_replace_a_new_request() {
