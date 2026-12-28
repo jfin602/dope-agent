@@ -1,5 +1,7 @@
 # Learn Rust by building Dope Agent
 
+**Future optional Mentor Mode:** [workspace-scoped teaching design](MENTOR.md) and [implementation stack](tasks/mentor-mode/README.md) formalize user-selected project roots, guided hints, and separately permissioned sandboxed terminal diagnostics. This design is not implemented and does not advance the current lesson checkpoint.
+
 The learner writes the application. The instructor explains concepts, supplies one small exercise and hints, reviews the attempt and verifies outcomes before proceeding. Do not copy a finished implementation. [ROADMAP.md](ROADMAP.md) defines the product; [ARCHITECTURE.md](ARCHITECTURE.md) and [MEMORY.md](MEMORY.md) define design constraints.
 
 ## Project Mentor Mode course extension (owner-selected 2026-12-27)
