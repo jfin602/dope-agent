@@ -1,0 +1,71 @@
+# Projects — selected experience and storage contract
+
+**Decision: 2026-12-27. Status: approved design, not implemented.** This document supersedes any earlier Mentor Mode design requiring a separate mode toggle or mixing all project memories in one physical database. The existing \`AGENTS.md\` teaching contract remains in force. See [MENTOR.md](MENTOR.md), [MEMORY.md](MEMORY.md), [CONTEXT.md](CONTEXT.md), [CONFIG.md](CONFIG.md) and [TOOLS.md](TOOLS.md).
+
+## Product behavior
+
+A **Project** is a named, user-created association with a single, explicit working directory and a distinct local memory database. **Selecting a project activates Mentor Mode automatically** for text, voice and the companion. There is no additional Mentor Mode switch. With no project selected, Dope Agent is the normal general-purpose assistant, using the original general memory/context. Projects are **not chats**, and changing or hiding the window does not delete or merge memory.
+
+The existing Slint window's **top header row** gains a **Projects** button. It opens a Projects page **inside the existing window**, not a second dialog or web UI. The page lists registered projects and offers **Create Project**, **Select**, **Back**, and **Return to General Assistant**. A creation flow asks for:
+1. User-visible display name (validated, unique enough to disambiguate; renameable without changing identity).
+2. One working directory: choose an existing folder, or optionally create a new folder at an explicitly chosen parent and name. No implicit filesystem creation from an inferred path.
+3. Confirmation of the actual canonical folder and the resulting workspace-file read scope. State that the selected directory and its nested regular files may contain secrets, and that only bounded on-demand reads are permitted.
+4. Notice that project creation produces a **separate persistent local SQLite brain**, even if general-assistant persistence is disabled. Provide explicit Create/Cancel, and show errors without registering a partial project.
+
+On selecting a project, the header's prominent title changes from **Dope Agent** to the **project's display name** (e.g. "Rust Rig"); the subtitle can read "Mentor • Rust project" or the canonical short root. Include a visible projects-navigation affordance so the user can return to Projects. Settings, Memory, Pin and Sticky retain their own behaviors; memory inspection now targets **the selected brain**. On Return to General Assistant the title reverts to "Dope Agent". Header width/drag-area geometry needs adjustment: the existing hard-coded drag zone and controls occupy the 460px popup. No overlap, clipped title over buttons, lost drag area or click-through; test long project names and small window layouts. If a project is renamed, update header/list immediately.
+
+The selection is daemon-owned, shared by CLI/desktop/voice clients. Dismissing the popup does not reset the active project. After daemon restart, registered projects remain available; start in general mode until the user explicitly reselects a project and renews workspace-file authorization (the prior filesystem grant is not silently restored). Changing project while a turn or approval is active must wait for verified settlement or cancel and fully settle before the new context becomes active. The UI must not display a newly selected project while old context is still answering.
+
+## Storage: one context engine implementation, distinct physical brains
+
+Use the **same versioned SQLite context-engine schema, migrations, indexing, retrieval, provenance, retention, inspection/correction/forget and privacy contract** for the general assistant and all projects. **Each brain is its own SQLite database file and own transient context**. Do not build an independent second transcript, vector or teaching-memory system.
+
+Planned application-owned layout (not present in current source):
+
+\`\`\`text
+~/.config/dope-agent/
+├── config.env
+├── memory.db                         # GENERAL brain; legacy location retained
+├── projects/
+│   ├── <stable-project-id>/
+│   │   ├── project.json              # NON-memory registry metadata: ID, name, canonical root
+│   │   └── memory.db                 # ONLY this project's context and learning records
+│   └── <another-stable-project-id>/
+│       ├── project.json
+│       └── memory.db
+└── logs/                             # optional, no raw conversations by default
+\`\`\`
+
+Each stable, random project ID is independent of the display name or folder basename. Never derive database paths from user-supplied names; never place the brain inside the working directory or inside Git; never rename a database when the display name changes. A project manifest/registry holds **only management metadata, not conversation records, summaries or a second memory authority**. Listing projects reads validated manifests; do not use the general assistant's \`memory.db\` as a cross-project index. Root relocation requires explicit user re-link with directory reauthorization; stale paths fail closed.
+
+**Creating a project explicitly opts into that project's persistent brain.** It does not turn on global \`DOPE_MEMORY_ENABLED\`. If general persistence is disabled, the general assistant continues using in-memory-only context per [CONTEXT.md](CONTEXT.md). Project private turns must still use isolated transient context and never write the project's DB. Deleting/unregistering a project must distinguish **remove from list** from **delete private project brain**, with exact confirmation, path display and backup/security-deletion caveats. Never delete the source working directory during project removal.
+
+Private ownership/permissions: application directories 0700, each project database and manifest 0600, validated ownership, directory/file identity and symlink safety. Create project manifest and DB with safe recovery/rollback so failures do not produce falsely selectable entries. Do not touch an existing general store or another project's DB during creation, migration or deletion. Unknown/corrupt project schemas fail individually, never silently reset or cascade damage. Use local backups before migrations; independent files reduce accidental mixing but are not encryption or immunity to disk corruption.
+
+### Isolation invariants
+
+- Selecting A routes **all** completed user/assistant exchanges, working context, observation-derived eligible records, lesson progress and retrieval/index/inspection to **A only**. Selection B routes all of those to **B only**. General mode targets general only. No global→project or A→B automatic retrieval, summarization, tool-result reuse, prompt contamination or lesson mastery transfer.
+- The same speech/model services and agent daemon are reused; only context/storage identity changes. Do not spawn a local LLM or independent agent daemon per project.
+- Project identity is a trusted Rust-side request/scope value, not an LLM-selected DB path. Bind each turn, command proposal, pending background job and database transaction to immutable **brain ID + scope epoch**. Reject late results from prior selections, including streaming voice replies, capture interpretations, tool approvals and writes.
+- Never keep one independently mutable global five-exchange \`AgentContext\` that spans several brains. Until MVP 5 replaces it, either isolate an in-memory context per selected store with full tests or defer functional project activation; do not label separate DBs isolated while recent messages still leak.
+- Each project's FTS index, durable metadata, evidence links and consolidation jobs remain inside its DB. Cross-project import/transfer (if offered later) is a separate, explicit user-approved export/import operation, never background recall.
+- Memory inspection, forget, backups, retention and deletion apply to the **selected** store and visibly name that project. Stable IDs are unique *within a brain*, so pass project/brain identity with any ID-based IPC operation; never assume an integer record ID is globally unique.
+
+## Workspace access and terminal
+
+Selection is itself the explicit action to enter Mentor Mode and confirm bounded reading under the selected working directory; no extra Mentor toggle. It **does not** authorize terminal commands, screen capture, writes outside the existing exact-destination approval policy or arbitrary native actions. The read scope is a securely validated, descriptor-relative subtree, not a prompt hint. Limit read size, per-turn counts, hidden/private content exposure, and watcher/indexing. Show visible grant state and let the user revoke, pause or leave the project.
+
+Terminal is a **separate per-project opt-in**. It starts with validated diagnostic commands (e.g. cargo check/test, git status/diff) with explicit action approval as required. \`current_dir(root)\` only chooses cwd and cannot guarantee confinement. A working terminal needs a verified Linux OS sandbox that exposes the authorized root and a minimal toolchain, hides host home/credentials, restricts network by default, and fails closed if unavailable. Read-only workspace and isolated build output are the initial profile; worktree mutations need separate approval. See [MENTOR.md](MENTOR.md) for detail.
+
+## End-to-end acceptance
+
+1. Create Rust Rig with an existing working folder; assert a new private \`projects/<id>/memory.db\` exists and a correct manifest is registered; no DB is created in the Git repository.
+2. Select Rust Rig; header shows "Rust Rig", teacher behavior is active automatically, and memory inspector shows Rust Rig records only.
+3. Create/select another project with identical lesson phrases; model/context/FTS/inspection under project B do **not** reveal A's phrase, even while general assistant memory contains a third phrase.
+4. Switch A → General → B → A; context resumes exactly each store with no old in-flight results, approvals or tool grants following the switch.
+5. Restart daemon; project records survive but workspace grants do not silently resume. Re-select to resume. Unknown/corrupt project DB blocks only that project.
+6. Test long project titles, navigation to Settings/Memory, Pin/Sticky, voice and text, create cancel/error, rename, duplicate root, missing folder, path traversal and symlink swaps.
+7. Terminal cannot execute without separate opt-in; sandbox escape, network and host-secret tests fail closed. No project selection alone enables screen capture.
+8. Deleting one project's brain leaves its source folder, other project brains and general \`memory.db\` unchanged.
+
+Treat isolated source tests, live model, native desktop and installed/service qualification as distinct receipts. **No item above is currently claimed passed.**
