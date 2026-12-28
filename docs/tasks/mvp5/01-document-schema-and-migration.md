@@ -6,7 +6,7 @@ Read [root AGENTS.md](../../../AGENTS.md), [context contract](../../CONTEXT.md),
 
 ## Scope
 
-Define typed document envelope, kinds, provenance metadata, bounded payload validation and schema version. Reuse bundled rusqlite, Serde and current private path checks. Migrate v1 exchanges transactionally preserving IDs, timestamps, full text and tool_backed markers; preserve retention and legacy list/delete identity. Keep rollback journal, check JSON and FTS5 availability, reject unknown/corrupt schemas, document private backup/recovery. No live DB migration in tests.
+Define typed document envelope, kinds, provenance metadata, bounded payload validation and schema version. Design the schema and open/migrate API so the **same context-engine implementation** can operate on the general assistant's file or any independently created project DB under the agent's private `projects/<stable-id>/memory.db` path. Do not create project files or implement the UI in this task; see [PROJECTS.md](../../PROJECTS.md). Reuse bundled rusqlite, Serde and current private path checks. Migrate v1 exchanges transactionally preserving IDs, timestamps, full text and tool_backed markers; preserve retention and legacy list/delete identity. Keep rollback journal, check JSON and FTS5 availability, reject unknown/corrupt schemas, document private backup/recovery. No live DB migration in tests.
 
 ## Acceptance
 
