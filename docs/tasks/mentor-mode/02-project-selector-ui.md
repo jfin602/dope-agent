@@ -1,0 +1,9 @@
+# Task 02 — Slint Projects page, create workflow and project header
+
+Read root AGENTS.md, docs/PROJECTS.md and task 01 receipt. Inspect \`ui/assistant.slint\` header's literal "Dope Agent" and hard-coded drag/control widths (Ctrl+F \`WindowMoveArea\`); inspect \`src/desktop/mod.rs\` callbacks, IPC and existing settings/memory page lifecycle.
+
+Add a **Projects** button to the top header. Clicking it opens an in-window Projects page without replacing settings/memory or spawning a second application. The page lists registered projects, shows current selection and folder, and supports Create Project (display name; choose existing folder or create a folder at an explicitly selected parent; validate; review canonical path and per-project DB disclosure), Select and Return to General Assistant. Creating is not selecting. Add Back and error/loading feedback. All UI controls must be backed by real typed daemon IPC rather than decorative buttons.
+
+Selecting a project changes the top header title to the exact project display name, with a compact Mentor subtitle/path. General mode shows "Dope Agent". The title is daemon state, not an unsynchronized client assumption. Switching stays blocked through in-flight turn/approval settlement; error retains previous visible title. Settings/Memory/Projects pages are mutually exclusive, and Memory targets the selected brain. Retain Pin/Sticky and reliable drag area; redesign spacing around existing 460px header. Long names must truncate clearly, with the full project name available in Projects page or tooltip.
+
+Tests: page navigation, create/cancel/error, project selection and general, rename UI, long title, no overlap and no stale header on failure, duplicate client synchronization. Run Slint compilation and real Mint/X11 GUI checks where available; report unrun native gates. No automatic screen capture or terminal grant on selection. Commit at task boundary.
