@@ -23,6 +23,8 @@ Advertise only relevant enabled schemas. A file selection enables `read`; prompt
 
 [MENTOR.md](MENTOR.md) defines a future explicit project-root read grant and separately opted-in, sandbox-confined terminal diagnostics. The current single-file read grant and four model-facing tools remain the implemented behavior. A workspace root is not conferred by prompt text or daemon working directory. Ordinary `current_dir` or an allowlist cannot confine arbitrary subprocess access to the host; any Mentor terminal must have a qualified OS sandbox, fail closed without it, and obtain separate user authorization. Mentor Mode does not make Dope Agent a default coding agent or permit silent edits.
 
+Task 07 has a staged, internal read-only diagnostic runner in an isolated worktree. Its current qualification is PARTIAL; no terminal permission, IPC request or model-facing tool is enabled. See its [qualification receipt](tasks/mentor-mode/qualification/07-sandbox-runner-2026-12-28.md).
+
 ## OpenAI-compatible structured protocol and Gemma 4 fallback
 
 The provider receives concise enabled schemas and normally returns `message.tool_calls`. Each function call has an ID, a name and a **JSON-encoded arguments string**. A normal reply can contain text only; a tool reply may have `content: null` and `tool_calls`. Structured calls remain the first path for Qwen and for Gemma when LM Studio parses them.

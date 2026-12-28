@@ -1,6 +1,6 @@
 # Mentor Mode — workspace-scoped local teaching
 
-Status: owner-selected feature contract (2026-12-27). **Design only; not implemented or qualified.** This is an optional mode of the existing general-purpose Dope Agent, not a separate coding agent. See [AGENTS.md](../AGENTS.md) for the learner-first contract, [TOOLS.md](TOOLS.md) for current tool grants, and [CONTEXT.md](CONTEXT.md) for the selected unified-memory architecture.
+**Owner-updated 2026-12-27. Status: planned, not implemented.** [PROJECTS.md](PROJECTS.md) is authoritative for projects, the header/page, separate SQLite brains, storage and selection lifecycle. This replaces the obsolete idea of a standalone Mentor Mode toggle. The existing [AGENTS.md](../AGENTS.md) teaching contract and [COURSE.md](COURSE.md) govern learning behavior. A Task 07 internal sandbox runner is staged in an isolated worktree with a PARTIAL qualification receipt; it has no user or model activation.
 
 ## Experience
 
