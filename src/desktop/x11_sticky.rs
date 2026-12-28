@@ -87,6 +87,19 @@ pub(super) fn activate(window: u32) -> Result<()> {
     activate_at(window, 0)
 }
 
+/// Check the window manager's current focus before a hotkey changes it.
+pub(super) fn is_active(window: u32) -> Result<bool> {
+    let (conn, screen) = x11rb::connect(None)?;
+    let root = conn.setup().roots[screen].root;
+    let active = atom(&conn, b"_NET_ACTIVE_WINDOW")?;
+    let focused = conn
+        .get_property(false, root, active, AtomEnum::WINDOW, 0, 1)?
+        .reply()?
+        .value32()
+        .and_then(|mut windows| windows.next());
+    Ok(focused == Some(window))
+}
+
 /// A hotkey supplies its key-down time so the window manager recognizes the
 /// raise request as a direct user action, even when another app has focus.
 pub(super) fn activate_at(window: u32, key_time: u32) -> Result<()> {

@@ -1,4 +1,4 @@
-//! One optional X11 passive grab, with physical key release and owner-scoped cleanup.
+//! One optional X11 hotkey, with a passive grab and direct XI2 key timing.
 
 use std::error::Error;
 use std::sync::{
@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use slint::ComponentHandle;
 use x11rb::connection::Connection;
 use x11rb::protocol::Event;
+use x11rb::protocol::xinput::{ConnectionExt as _, EventMask as XiEventMask, XIEventMask};
 use x11rb::protocol::xproto::{ConnectionExt as _, GrabMode, ModMask};
 
 use crate::voice::HotkeyBinding;
@@ -20,22 +21,24 @@ use crate::voice_capture::ReleaseLatch;
 
 const MICROPHONE_HOLD: Duration = Duration::from_millis(300);
 
-/// Keep a short summon tap separate from a deliberate push-to-talk hold.
+/// Keep a short show/hide tap separate from a deliberate push-to-talk hold.
 #[derive(Default)]
 struct HoldState {
     pressed_at: Option<Instant>,
     voice_started: bool,
     window_ready: Arc<AtomicBool>,
+    hide_on_tap: Arc<AtomicBool>,
 }
 
 impl HoldState {
-    fn press(&mut self, now: Instant) -> Option<Arc<AtomicBool>> {
+    fn press(&mut self, now: Instant) -> Option<(Arc<AtomicBool>, Arc<AtomicBool>)> {
         if self.pressed_at.is_some() {
             return None;
         }
         self.pressed_at = Some(now);
         self.window_ready = Arc::new(AtomicBool::new(false));
-        Some(self.window_ready.clone())
+        self.hide_on_tap = Arc::new(AtomicBool::new(false));
+        Some((self.window_ready.clone(), self.hide_on_tap.clone()))
     }
 
     fn begin_voice(&mut self, now: Instant) -> bool {
@@ -51,11 +54,12 @@ impl HoldState {
         true
     }
 
-    fn release(&mut self) -> bool {
+    fn release(&mut self) -> Option<(bool, Arc<AtomicBool>)> {
+        self.pressed_at?;
         let voice_started = self.voice_started;
         self.pressed_at = None;
         self.voice_started = false;
-        voice_started
+        Some((voice_started, self.hide_on_tap.clone()))
     }
 }
 
@@ -101,6 +105,17 @@ pub(super) fn start(
         )?
         .check()?;
     }
+    // XI2 delivers the original key-down to the root even when a passive core
+    // grab only delivers later auto-repeat presses for some physical keys.
+    conn.xinput_xi_query_version(2, 0)?.reply()?;
+    conn.xinput_xi_select_events(
+        root,
+        &[XiEventMask {
+            deviceid: 0, // XIAllDevices includes physical keyboards.
+            mask: vec![XIEventMask::KEY_PRESS | XIEventMask::KEY_RELEASE],
+        }],
+    )?
+    .check()?;
     conn.flush()?;
     let stop = Arc::new(AtomicBool::new(false));
     let thread_stop = stop.clone();
@@ -110,14 +125,25 @@ pub(super) fn start(
             let mut hold = HoldState::default();
             while !thread_stop.load(Ordering::Acquire) {
                 match conn.poll_for_event() {
-                    Ok(Some(Event::KeyPress(event))) if event.detail == binding.keycode => {
-                        let Some(window_ready) = hold.press(Instant::now()) else {
+                    Ok(Some(Event::XinputKeyPress(event)))
+                        if event.detail == u32::from(binding.keycode)
+                            && masks
+                                .iter()
+                                .any(|mask| u32::from(*mask) == event.mods.effective) =>
+                    {
+                        let Some((window_ready, hide_on_tap)) = hold.press(Instant::now()) else {
                             continue;
                         };
+                        tracing::debug!(key_time = event.time, "Voice hotkey key press received");
                         let started = Instant::now();
                         let key_time = event.time;
                         let _ = window.upgrade_in_event_loop(move |ui| {
                             let was_visible = ui.window().is_visible();
+                            let was_focused = was_visible
+                                && super::x11_sticky::window_id(ui.window())
+                                    .and_then(super::x11_sticky::is_active)
+                                    .unwrap_or(false);
+                            hide_on_tap.store(was_focused, Ordering::Release);
                             if !was_visible {
                                 if let Err(error) = ui.window().show() {
                                     eprintln!("Could not show voice window: {error}");
@@ -132,7 +158,9 @@ pub(super) fn start(
                                         let _ = super::x11_sticky::activate_at(id, key_time);
                                     }
                                 });
-                            } else if let Ok(id) = super::x11_sticky::window_id(ui.window()) {
+                            } else if !was_focused
+                                && let Ok(id) = super::x11_sticky::window_id(ui.window())
+                            {
                                 let _ = super::x11_sticky::activate_at(id, key_time);
                             }
                             ui.invoke_focus_input();
@@ -154,7 +182,10 @@ pub(super) fn start(
                             );
                         });
                     }
-                    Ok(Some(Event::KeyRelease(event))) if event.detail == binding.keycode => {
+                    Ok(Some(Event::XinputKeyRelease(event)))
+                        if event.detail == u32::from(binding.keycode) =>
+                    {
+                        tracing::debug!(key_time = event.time, "Voice hotkey key release received");
                         let held = conn
                             .query_keymap()
                             .ok()
@@ -165,11 +196,22 @@ pub(super) fn start(
                                     != 0
                             })
                             .unwrap_or(false);
-                        if held || hold.pressed_at.is_none() {
+                        if held {
                             continue;
                         }
-                        if hold.release() {
+                        let Some((voice_started, hide_on_tap)) = hold.release() else {
+                            continue;
+                        };
+                        if voice_started {
                             let _ = window.upgrade_in_event_loop(|ui| ui.invoke_voice_release());
+                        } else {
+                            let _ = window.upgrade_in_event_loop(move |ui| {
+                                if hide_on_tap.load(Ordering::Acquire)
+                                    && let Err(error) = ui.window().hide()
+                                {
+                                    eprintln!("Could not hide desktop window: {error}");
+                                }
+                            });
                         }
                     }
                     Ok(Some(_)) => {}
@@ -203,24 +245,38 @@ mod tests {
     fn quick_tap_summons_without_starting_microphone() {
         let start = Instant::now();
         let mut hold = HoldState::default();
-        let ready = hold.press(start).unwrap();
+        let (ready, hide_on_tap) = hold.press(start).unwrap();
         ready.store(true, super::Ordering::Release);
         assert!(hold.press(start + Duration::from_millis(10)).is_none());
         assert!(!hold.begin_voice(start + MICROPHONE_HOLD - Duration::from_millis(1)));
-        assert!(!hold.release());
+        let (voice_started, hide) = hold.release().unwrap();
+        assert!(!voice_started);
+        assert!(!hide.load(super::Ordering::Acquire));
+        assert!(!hide_on_tap.load(super::Ordering::Acquire));
         assert!(!hold.begin_voice(start + MICROPHONE_HOLD));
+    }
+
+    #[test]
+    fn focused_quick_tap_requests_hide() {
+        let mut hold = HoldState::default();
+        let (_, hide_on_tap) = hold.press(Instant::now()).unwrap();
+        hide_on_tap.store(true, super::Ordering::Release);
+        let (voice_started, hide) = hold.release().unwrap();
+        assert!(!voice_started);
+        assert!(hide.load(super::Ordering::Acquire));
     }
 
     #[test]
     fn long_press_starts_and_releases_one_voice_capture() {
         let start = Instant::now();
         let mut hold = HoldState::default();
-        let ready = hold.press(start).unwrap();
+        let (ready, hide_on_tap) = hold.press(start).unwrap();
+        hide_on_tap.store(true, super::Ordering::Release);
         assert!(!hold.begin_voice(start + MICROPHONE_HOLD));
         ready.store(true, super::Ordering::Release);
         assert!(hold.begin_voice(start + MICROPHONE_HOLD));
         assert!(!hold.begin_voice(start + MICROPHONE_HOLD + Duration::from_secs(1)));
-        assert!(hold.release());
-        assert!(!hold.release());
+        assert!(hold.release().unwrap().0);
+        assert!(hold.release().is_none());
     }
 }

@@ -1706,6 +1706,7 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
         match hotkey::start(binding, window.as_weak(), hotkey_origin, hotkey_release) {
             Ok(guard) => Some(guard),
             Err(error) => {
+                eprintln!("Voice hotkey unavailable: {error}");
                 window.set_voice_status(format!("Voice hotkey unavailable: {error}").into());
                 None
             }
