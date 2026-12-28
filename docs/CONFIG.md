@@ -9,13 +9,21 @@ Dope Agent uses **one default persistent home directory** on the supported Linux
 ```text
 ~/.config/dope-agent/
 ├── config.env       # Optional human- or desktop-edited settings
-├── memory.db        # Created only when DOPE_MEMORY_ENABLED=true
+├── memory.db        # General assistant; created only when DOPE_MEMORY_ENABLED=true
+├── projects/        # Planned: only created by explicit project creation
+│   └── <stable-id>/
+│       ├── project.json  # Project registry metadata, NOT memory
+│       └── memory.db     # This project's private SQLite brain
 └── logs/            # Reserved for optional privacy-safe file logs
 ```
 
 This deliberate product choice keeps settings, database and optional logs together rather than splitting them between `~/.config` and `~/.local/share`. It is a **per-user application home**, independent of the process's current working directory, shell launch location, project directory, or whichever task the assistant is performing. Do not infer this path from `std::env::current_dir()`. A future explicit override/profile feature may change the root, but no override mechanism is established yet.
 
-`config.env` and `memory.db` are **separate files** with different lifecycles, housed under the same parent. Do not move configuration into SQLite just to eliminate a file, or write transcript records into the env file.
+`config.env` and the general `memory.db` are **separate files** with different lifecycles, housed under the same parent. Project brains have additional, separate physical `memory.db` files under `projects/<stable-id>/`, never in source working directories. Project creation explicitly consents to project persistence even if the general memory setting is disabled. See [PROJECTS.md](PROJECTS.md). Do not move configuration into SQLite just to eliminate a file, or write transcript records into the env file.
+
+## Planned project-brain path policy (2026-12-27; not implemented)
+
+User-created projects are registered by stable opaque ID with metadata and their own SQLite store inside the same private agent home, under `projects/<id>/`. The project *working path* is different: it points to an explicitly selected external source directory, which must never contain the project's memory database. Never derive a DB filename from the project name, shell cwd, or editable working path. Project rename leaves ID and DB unchanged. Preserve 0700 directories / 0600 files; reject unsafe paths. Project deletion has separately confirmed registration removal and destructive brain removal, neither of which deletes project source files. General opt-in `DOPE_MEMORY_ENABLED` applies only to the general brain; project creation visibly opts into durable project memory. Private turns remain ephemeral. The current source implements none of this yet.
 
 ## Runtime files remain separate
 
