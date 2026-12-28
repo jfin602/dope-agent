@@ -10,7 +10,9 @@ Dope Agent will use one SQLite-backed document-relational context engine as its 
 
 ## Mentor Mode — project-scoped teaching (planned)
 
-An optional [Mentor Mode](docs/MENTOR.md) will let the learner select a project directory as an explicit read scope. It will teach by explaining concepts, offering hints, reviewing attempts and using actual project evidence rather than automatically writing code. A separately opted-in terminal tool may run bounded diagnostic commands within a **verified OS sandbox** rooted at the selected workspace; setting the working directory alone is not confinement. This design is **not implemented**; there is no general shell tool in the current source. See the [staged implementation tasks](docs/tasks/mentor-mode/README.md).
+A **Projects** button in the top header will open an in-window project selection page where you can register an existing working directory or create a new project. Selecting a project automatically activates a learner-first **Mentor Mode** and replaces the header's "Dope Agent" title with the selected project name. Returning to General Assistant restores normal behavior. Each project gets a **separate physical SQLite `memory.db`** under `~/.config/dope-agent/projects/<stable-id>/`, isolated from all other projects and the existing general `~/.config/dope-agent/memory.db`. All brains use the same unified context-engine implementation; there will be no automatic cross-project recall.
+
+A selected project's root is the authorized scope for bounded file reads. Diagnostic terminal commands require **separate explicit permission and a Linux OS sandbox**; a process working directory alone does not restrict file access. Source edits remain learner-led, and project selection does not grant screen capture or always-on audio. This feature is documented but **not implemented**: see [project architecture](docs/PROJECTS.md), [Mentor teaching contract](docs/MENTOR.md) and [implementation prompt stack](docs/tasks/mentor-mode/README.md).
 
 ## Long-term experience: animated desktop companions (planned)
 

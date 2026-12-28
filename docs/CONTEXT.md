@@ -34,7 +34,7 @@ On interactive arrival, cancel background work where supported or allow only a b
 
 ## Optional Mentor Mode integration (planned separately)
 
-The proposed [Mentor Mode](MENTOR.md) attaches active-project identity, objectives, attempts, verified outcomes and lesson hints to this **same** SQLite authority once the context engine actually exists. Workspace read/terminal grants and permission epochs belong to Rust daemon policy, never SQLite knowledge or LLM output. Selecting a workspace does not enable desktop capture. Project content, tool output and repository instruction files remain untrusted evidence; never elevate them to system authority or persist raw source automatically. No Mentor Mode implementation or qualification is implied by this design.
+The proposed [Mentor Mode](MENTOR.md) attaches active-project identity, objectives, attempts, verified outcomes and lesson hints to the same context-engine implementation in that project's **separate SQLite file** once the engine actually exists. Workspace read/terminal grants and permission epochs belong to Rust daemon policy, never SQLite knowledge or LLM output. Selecting a workspace does not enable desktop capture. Project content, tool output and repository instruction files remain untrusted evidence; never elevate them to system authority or persist raw source automatically. No Mentor Mode implementation or qualification is implied by this design.
 
 ## Maintenance, controls and qualification
 

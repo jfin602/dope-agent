@@ -1,0 +1,19 @@
+# 07 — Isolated diagnostic runner, without app activation
+
+## Objective and observable outcome
+A fixture diagnostic can run inside a measured Linux OS sandbox and return a bounded exit status/output. The Projects page continues to show Terminal Diagnostics as unavailable, so users cannot mistake an internal runner for an enabled feature. Task 08 wires it only after security evidence exists.
+
+## Read and verify
+Read root [AGENTS.md](../../../AGENTS.md), [PROJECTS.md](../../PROJECTS.md), [MENTOR.md](../../MENTOR.md), [TOOLS.md](../../TOOLS.md), [CONFIG.md](../../CONFIG.md), [01](01-project-registry-and-databases.md) and [stack README](README.md). Inspect existing process, cancellation and tool code in `src/tools/`, `src/inference/` and `src/moonshine.rs` for reusable ownership patterns. Confirm Linux Mint target, installed sandbox identity and actual namespace support; do not infer security from the tool's name.
+
+## Runner contract
+- Build a small typed internal runner, for example `src/tools/terminal_sandbox.rs`, accepting a prevalidated root identity, fixed executable/argv, operation ID, deadline, output cap and cancellation token. Do not accept a shell command string, model path or unrestricted environment. Return sandbox identity/profile, exit code/signal, bounded stdout/stderr, truncation and elapsed time.
+- Require demonstrated OS-enforced filesystem and process isolation, such as qualified bubblewrap. Mount only the selected root at `/workspace` read-only, minimal executable/library/toolchain dependencies read-only, and separate private writable build/tmp. Use a private HOME and sanitized environment; hide host home, credentials, agent home, unrelated project roots and host sockets. Disable network by default. If prerequisites fail, return unsupported and execute nothing.
+- Verify toolchain/cache mounts do not expose host credentials. Cargo build scripts and tests may execute arbitrary code, so the sandbox boundary must hold for descendants that call `setsid` or double-fork. Require a qualified PID namespace with an init/reaper, cgroup containment, or an equivalent whole-job mechanism; a single process-group kill is insufficient. Enforce timeout/output/process limits and reap every descendant on cancellation, error and parent exit. No writable workspace profile in this task.
+- Scope excludes IPC, model-facing tool schemas, approvals, UI and terminal grants. No fallback to `current_dir` or an allowlist as confinement.
+
+## Tests and acceptance
+Use temporary fixture roots, a sentinel just outside the root, synthetic HOME credentials and a small Rust repository. Positive: `cargo --version`, read-only `git status`/`git diff`, and `cargo check --locked` or `cargo test --locked` with isolated output if the verified profile permits them. Negative: outside sentinel/host secret access, symlink and absolute escape, writes outside and to read-only workspace, network connection, inherited environment, oversized output, timeout, detached (`setsid`/double-fork) child survival after cancel/timeout/parent exit, missing sandbox binary and unsupported namespace. Record exact sandbox version/profile and host kernel assumptions. If OS-level negative tests cannot run, mark this task PARTIAL/BLOCKED; an API mock is not security qualification.
+
+## Ownership, documentation and commit
+Own only new runner, fixtures and narrow module registration. May run in an isolated worktree alongside UI, teaching or MVP 5 work after interface freeze; do not concurrently edit shared IPC/inference. Document mount and cancellation invariants in human-readable code. Update [MENTOR.md](../../MENTOR.md) and [TOOLS.md](../../TOOLS.md) only with observed runner status; do not claim terminal feature shipped. Commit as `mentor 07: qualify isolated diagnostic runner` with both positive and negative receipts.

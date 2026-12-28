@@ -1,12 +1,10 @@
 # Learn Rust by building Dope Agent
 
-**Future optional Mentor Mode:** [workspace-scoped teaching design](MENTOR.md) and [implementation stack](tasks/mentor-mode/README.md) formalize user-selected project roots, guided hints, and separately permissioned sandboxed terminal diagnostics. This design is not implemented and does not advance the current lesson checkpoint.
-
 The learner writes the application. The instructor explains concepts, supplies one small exercise and hints, reviews the attempt and verifies outcomes before proceeding. Do not copy a finished implementation. [ROADMAP.md](ROADMAP.md) defines the product; [ARCHITECTURE.md](ARCHITECTURE.md) and [MEMORY.md](MEMORY.md) define design constraints.
 
 ## Project Mentor Mode course extension (owner-selected 2026-12-27)
 
-[PROJECTS.md](PROJECTS.md) and [MENTOR.md](MENTOR.md) define automatic instructor behavior upon selecting a named project, its dedicated SQLite brain, top-row Slint Projects page and separately sandboxed terminal diagnostics. The [five implementation tasks](tasks/mentor-mode/README.md) are **not yet implemented or accepted**. Keep the existing Rust learner checkpoint and historical lesson gates unchanged; do not treat an unrun task stack as progress. The project memory work must use the shared MVP 5 context-engine implementation with strict per-brain isolation, not a competing memory subsystem.
+[PROJECTS.md](PROJECTS.md) and [MENTOR.md](MENTOR.md) define automatic instructor behavior upon selecting a named project, its dedicated SQLite brain, top-row Slint Projects page and separately sandboxed terminal diagnostics. The [implementation prompt stack](tasks/mentor-mode/README.md) is **not yet implemented or accepted**. Keep the existing Rust learner checkpoint and historical lesson gates unchanged; do not treat an unrun task stack as progress. The project memory work must use the shared MVP 5 context-engine implementation with strict per-brain isolation, not a competing memory subsystem.
 
 ## Current checkpoint and next task
 
