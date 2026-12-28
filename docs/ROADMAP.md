@@ -24,6 +24,10 @@ Build one local-first, general-purpose personal assistant for Linux Mint/Cinnamo
 
 Use [PROJECTS.md](PROJECTS.md) as the authority for a **top-row Projects button**, in-window project list/create page, selected project name in the header, and automatic Mentor behavior when a project is selected. General mode is unchanged when no project is selected. A project has a private on-disk SQLite memory brain under the same user agent home, separate from the existing general `memory.db` and all other projects, while reusing the same context-engine implementation. Do not share the legacy five-exchange context across brains. Project folder reads require explicit user confirmation; terminal diagnostics require separate opt-in **and OS-enforced sandbox**. Implement using the [five staged tasks](tasks/mentor-mode/README.md) and the real MVP 5 context substrate, not a second memory engine. This is design documentation, **not feature code**.
 
+## Post–Mentor Mode backlog: idle-aware resource suspension (proposed)
+
+After project-selected Mentor Mode is complete, add [automatic idle-aware suspension](IDLE.md) so an unattended machine does not continue spending compute on screen monitoring and background AI work. Proposed default is **5 minutes of user inactivity**, adjustable in Slint Settings. Suspend new screen capture, vision inference and deferrable background maintenance until activity returns; retain daemon/IPC readiness, permissions, memory integrity and explicitly requested long-running work. **Future work only:** no idle timer, configuration key, UI control or source implementation is claimed.
+
 ## MVP milestones
 
 | Milestone | Build | Acceptance |
