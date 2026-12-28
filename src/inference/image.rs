@@ -11,7 +11,7 @@ use crate::config::AgentConfig;
 use crate::screen_capture::Frame;
 use crate::tools::read::ReadGrant;
 
-const MAX_IMAGE_SIDE: usize = 512;
+const MAX_IMAGE_SIDE: usize = 1_024;
 const MAX_PNG_BYTES: usize = 1_048_576;
 const MAX_RESPONSE_BYTES: u64 = 16_384;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(8);
@@ -47,10 +47,13 @@ pub(super) struct ImageContent {
 }
 
 /// Construct a bounded PNG from canonical X11 32-bpp little-endian BGR pixels.
-pub(super) fn encode_frame(frame: &Frame) -> io::Result<ImageContent> {
+/// Reduce a full-display frame when the current request budget cannot hold
+/// the first encoding. Every attempt still shows the whole display.
+pub(super) fn encode_frame_with_limit(frame: &Frame, max_side: usize) -> io::Result<ImageContent> {
     let width = usize::from(frame.identity.width);
     let height = usize::from(frame.identity.height);
-    if frame.identity.depth != 24
+    if max_side == 0
+        || frame.identity.depth != 24
         || width == 0
         || height == 0
         || frame.bytes.len() != width * height * 4
@@ -60,22 +63,30 @@ pub(super) fn encode_frame(frame: &Frame) -> io::Result<ImageContent> {
             "Invalid raw image dimensions",
         ));
     }
-    let scale = width
-        .div_ceil(MAX_IMAGE_SIDE)
-        .max(height.div_ceil(MAX_IMAGE_SIDE));
-    let output_width = width.div_ceil(scale);
-    let output_height = height.div_ceil(scale);
-    let mut rgb = vec![0_u8; output_width * output_height * 3];
-    for y in 0..output_height {
-        for x in 0..output_width {
-            let src = ((y * scale).min(height - 1) * width + (x * scale).min(width - 1)) * 4;
-            let dst = (y * output_width + x) * 3;
-            rgb[dst] = frame.bytes[src + 2];
-            rgb[dst + 1] = frame.bytes[src + 1];
-            rgb[dst + 2] = frame.bytes[src];
+    let mut scale = width.div_ceil(max_side).max(height.div_ceil(max_side));
+    loop {
+        let output_width = width.div_ceil(scale);
+        let output_height = height.div_ceil(scale);
+        let mut rgb = vec![0_u8; output_width * output_height * 3];
+        for y in 0..output_height {
+            for x in 0..output_width {
+                let src = ((y * scale).min(height - 1) * width + (x * scale).min(width - 1)) * 4;
+                let dst = (y * output_width + x) * 3;
+                rgb[dst] = frame.bytes[src + 2];
+                rgb[dst + 1] = frame.bytes[src + 1];
+                rgb[dst + 2] = frame.bytes[src];
+            }
+        }
+        match encode_rgb(output_width as u16, output_height as u16, &rgb) {
+            Ok(image) => return Ok(image),
+            Err(error) if error.kind() == io::ErrorKind::InvalidInput && output_width > 1 => {
+                // Busy image content may compress poorly. Keep the full display
+                // in view at a lower resolution instead of dropping the sample.
+                scale += 1;
+            }
+            Err(error) => return Err(error),
         }
     }
-    encode_rgb(output_width as u16, output_height as u16, &rgb)
 }
 
 fn encode_rgb(width: u16, height: u16, rgb: &[u8]) -> io::Result<ImageContent> {
@@ -299,6 +310,33 @@ pub(super) fn complete_verified<'a>(
     transport: &'a mut provider::TransportState,
     on_answer: &mut dyn FnMut(&str) -> io::Result<()>,
 ) -> super::AgentResult<String> {
+    complete_verified_with_timeout(
+        config,
+        capability,
+        body,
+        streaming,
+        PROBE_TIMEOUT,
+        cancelled,
+        before_send,
+        transport,
+        on_answer,
+    )
+}
+
+/// Background visual descriptions may need longer than the foreground image
+/// deadline, but retain a strict upper bound and the same validation path.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn complete_verified_with_timeout<'a>(
+    config: &AgentConfig,
+    capability: &VerifiedImageProvider,
+    body: &Value,
+    streaming: bool,
+    timeout: Duration,
+    cancelled: Option<&std::sync::atomic::AtomicBool>,
+    before_send: Option<&'a mut dyn FnMut() -> io::Result<()>>,
+    transport: &'a mut provider::TransportState,
+    on_answer: &mut dyn FnMut(&str) -> io::Result<()>,
+) -> super::AgentResult<String> {
     if capability.endpoint != config.endpoint
         || capability.model != config.model
         || models_endpoint(&config.endpoint).is_err()
@@ -342,7 +380,7 @@ pub(super) fn complete_verified<'a>(
             0,
             config.stream_reasoning_effort.as_deref(),
             provider::StreamControls {
-                timeout: PROBE_TIMEOUT,
+                timeout,
                 cancelled,
                 before_send,
                 transport,
@@ -353,7 +391,7 @@ pub(super) fn complete_verified<'a>(
         if let Some(before_send) = before_send {
             before_send()?;
         }
-        provider::complete(&config.endpoint, body, 0, PROBE_TIMEOUT, transport)?
+        provider::complete(&config.endpoint, body, 0, timeout, transport)?
     };
     if cancelled.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire)) {
         return Err(io::Error::new(io::ErrorKind::Interrupted, "Image turn cancelled").into());
@@ -468,7 +506,7 @@ mod tests {
             captured_at: Instant::now(),
             epoch: 3,
         };
-        let image = encode_frame(&frame).unwrap();
+        let image = encode_frame_with_limit(&frame, MAX_IMAGE_SIDE).unwrap();
         assert_eq!((image.width, image.height), (2, 2));
         assert!(image.png.starts_with(b"\x89PNG"));
         let mut reader = png::Decoder::new(std::io::Cursor::new(&image.png))
@@ -487,7 +525,7 @@ mod tests {
             epoch: 3,
         };
         transparent.identity.depth = 32;
-        assert!(encode_frame(&transparent).is_err());
+        assert!(encode_frame_with_limit(&transparent, MAX_IMAGE_SIDE).is_err());
         let mut body = json!({"model":"fixture-vision","max_tokens":512,"stream":false,
             "messages":[{"role":"system","content":"trusted"},{"role":"user","content":"What is visible?"},
                 {"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"read","arguments":"{}"}}]},
@@ -519,6 +557,34 @@ mod tests {
         assert!(attach(&mut tiny, &image, &ContextBudget::new(600, 512, 80), false).is_err());
         assert!(models_endpoint("https://example.com/v1/chat/completions").is_err());
         assert!(models_endpoint("http://127.0.0.1:1234/v1/other").is_err());
+    }
+
+    #[test]
+    fn full_display_encoding_can_preserve_whole_screen_within_eight_k_budget() {
+        let mut identity = FixtureSource::identity(42);
+        identity.width = 1_920;
+        identity.height = 1_200;
+        let frame = Frame {
+            identity,
+            bytes: [0_u8, 0, 255, 0].repeat(1_920 * 1_200),
+            captured_at: Instant::now(),
+            epoch: 3,
+        };
+        let body = json!({
+            "model":"fixture-vision",
+            "max_tokens":192,
+            "messages":[
+                {"role":"system","content":"Describe the visible application and activity."},
+                {"role":"user","content":"Previous observations are uncertain. ".repeat(30)}
+            ]
+        });
+        let budget = ContextBudget::new(8192, 512, 512);
+        let wide = encode_frame_with_limit(&frame, 1_024).unwrap();
+        assert_eq!((wide.width, wide.height), (960, 600));
+        assert!(attach(&mut body.clone(), &wide, &budget, false).is_err());
+        let medium = encode_frame_with_limit(&frame, 768).unwrap();
+        assert_eq!((medium.width, medium.height), (640, 400));
+        assert!(attach(&mut body.clone(), &medium, &budget, false).is_ok());
     }
 
     #[test]

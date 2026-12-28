@@ -755,7 +755,9 @@ pub(crate) fn grounded_ask_with_provenance(
         active: false,
     };
     ensure_active(cancelled)?;
-    let image = image::encode_frame(&frame)?;
+    // The standard 8K context budget cannot hold a full 960px-wide frame
+    // alongside a question. Keep the whole display at a readable 640px width.
+    let image = image::encode_frame_with_limit(&frame, 768)?;
     let captured_at = frame.captured_at;
     drop(frame);
     // Build one bounded snapshot. Optional history is removed as complete

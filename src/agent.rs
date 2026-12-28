@@ -18,7 +18,7 @@ use crate::observation_events::ObservationEvent;
 use crate::protocol::ObservationScope;
 
 /// The screen checkbox owns one bounded full-display sample at a time. Only
-/// changed pixels become one coarse, uncertain activity proposal after model
+/// changed pixels become one bounded, uncertain activity record after model
 /// proof; an arriving question invalidates the pending proposal before write.
 struct ScreenMonitor {
     stop: Arc<AtomicBool>,
@@ -181,7 +181,7 @@ fn process_screen_change(
         ) {
             Ok(ObservationResult::Stored(id)) => debug!(id, "Screen activity stored"),
             Ok(_) => {}
-            Err(_) => return Err(io::Error::other("Screen interpretation failed")),
+            Err(error) => return Err(io::Error::other(error)),
         }
     }
     Ok(())
@@ -346,13 +346,18 @@ fn run_maintenance(
                 break;
             }
         }
-        match compact_activity_once(&config, &foreground_reasoning) {
-            Ok(Some(id)) => {
-                debug!(id, "Display activity compacted");
-                continue;
+        // At a 15-second capture cadence, a five-minute interval can collect
+        // twenty records. Four short batches keep up while checking for a new
+        // question before each transaction.
+        for _ in 0..4 {
+            match compact_activity_once(&config, &foreground_reasoning) {
+                Ok(Some(id)) => debug!(id, "Display activity compacted"),
+                Ok(None) => break,
+                Err(error) => {
+                    warn!(%error, "Display compaction failed");
+                    break;
+                }
             }
-            Ok(None) => {}
-            Err(error) => warn!(%error, "Display compaction failed"),
         }
         if require_parallel && !crate::inference::background_parallel_ready(&config) {
             continue;

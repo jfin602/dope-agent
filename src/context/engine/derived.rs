@@ -12,6 +12,7 @@ const MAX_KNOWLEDGE: i64 = 256;
 const MAX_TASKS: i64 = 128;
 const MAX_SOURCES: usize = 8;
 const MAX_DERIVED_ROWS: i64 = MAX_OBSERVATIONS + MAX_EPISODES + MAX_KNOWLEDGE + MAX_TASKS;
+const RECENT_DISPLAY_CONTEXT: usize = 3;
 
 /// SQLite's signed INTEGER cannot hold every random u64 policy epoch. The
 /// separate random grant ID remains the primary identity; this positive key
@@ -161,6 +162,30 @@ fn valid_time(connection: &Connection, timestamp: &str) -> io::Result<bool> {
         )
         .map_err(db_error)?;
     Ok(canonical.as_deref() == Some(timestamp))
+}
+
+fn same_display_grant(
+    origin: &ObservationOrigin,
+    capture: &ObservationLease,
+    storage: &StorageLease,
+) -> bool {
+    origin.scope == capture.scope
+        && origin.capture_grant_id == capture.grant_id
+        && origin.capture_epoch == capture.epoch
+        && origin.storage_grant_id == storage.grant_id
+        && origin.storage_epoch == storage.epoch
+}
+
+fn activity_parts(text: &str) -> Option<(&str, &str, &str)> {
+    let mut fields = text.split(" | ");
+    let application = fields.next()?.strip_prefix("Application: ")?;
+    let focus = fields.next()?.strip_prefix("Focus: ")?;
+    let activity = fields.next()?.strip_prefix("Activity: ")?;
+    fields.next()?.strip_prefix("Evidence: ")?;
+    fields
+        .next()
+        .is_none()
+        .then_some((application, focus, activity))
 }
 
 fn validate_payload(
@@ -1181,6 +1206,57 @@ impl ContextEngine {
         Ok(None)
     }
 
+    /// Give the next visual request only a few recent descriptions from this
+    /// exact live grant. Compacted sources remain useful for continuity, but
+    /// stale or deleted observations never enter a new model request.
+    pub(crate) fn recent_display_context(
+        &self,
+        capture: &ObservationLease,
+        storage: &StorageLease,
+    ) -> io::Result<Vec<String>> {
+        self.ensure_private()?;
+        if capture.epoch != storage.epoch
+            || capture.scope != storage.scope
+            || !matches!(&capture.scope, ObservationScope::Display { name } if name == "all")
+        {
+            return Err(input(
+                "Recent display context requires current screen consent",
+            ));
+        }
+        let mut statement = self
+            .connection
+            .prepare(
+                "SELECT payload FROM documents WHERE kind = 'observation' AND lifecycle = 'active' \
+                 AND expires_at > strftime('%Y-%m-%dT%H:%M:%fZ', 'now') \
+                 AND created_at >= strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-10 minutes') \
+                 ORDER BY id DESC LIMIT 256",
+            )
+            .map_err(db_error)?;
+        let rows = statement
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(db_error)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(db_error)?;
+        let mut recent = Vec::new();
+        for encoded in rows {
+            let payload: DerivedPayload = serde_json::from_str(&encoded)
+                .map_err(|_| invalid("Invalid recent display observation"))?;
+            if payload
+                .origin
+                .as_ref()
+                .is_some_and(|origin| same_display_grant(origin, capture, storage))
+                && activity_parts(&payload.text).is_some()
+            {
+                recent.push(payload.text);
+                if recent.len() == RECENT_DISPLAY_CONTEXT {
+                    break;
+                }
+            }
+        }
+        recent.reverse();
+        Ok(recent)
+    }
+
     /// Collapse repeated, current-grant display observations into one
     /// uncertain episode. Raw frames never enter SQLite; source rows remain
     /// inspectable as provenance but leave ordinary derived recall afterward.
@@ -1225,30 +1301,35 @@ impl ContextEngine {
         drop(statement);
 
         let mut sources = Vec::new();
-        let mut kinds = [false; 5];
+        let mut applications = Vec::<String>::new();
+        let mut focuses = Vec::<String>::new();
+        let mut activities = Vec::<String>::new();
         for (id, revision, encoded) in rows {
             let payload: DerivedPayload = serde_json::from_str(&encoded)
                 .map_err(|_| invalid("Invalid display observation payload"))?;
             let Some(origin) = payload.origin.as_ref() else {
                 continue;
             };
-            if origin.scope != capture.scope
-                || origin.capture_grant_id != capture.grant_id
-                || origin.capture_epoch != capture.epoch
-                || origin.storage_grant_id != storage.grant_id
-                || origin.storage_epoch != storage.epoch
-            {
+            if !same_display_grant(origin, capture, storage) {
                 continue;
             }
-            let index = match payload.text.as_str() {
-                "Someone may be reading on the display." => 0,
-                "Someone may be writing on the display." => 1,
-                "Media may be playing on the display." => 2,
-                "Settings may be changing on the display." => 3,
-                "Files may be organized on the display." => 4,
-                _ => continue,
+            // Legacy one-word labels have no useful task detail, so they are
+            // left inspectable and never promoted into a durable episode.
+            let Some((application, focus, activity)) = activity_parts(&payload.text) else {
+                continue;
             };
-            kinds[index] = true;
+            for (items, value) in [
+                (&mut applications, application),
+                (&mut focuses, focus),
+                (&mut activities, activity),
+            ] {
+                if items.last().is_none_or(|last| last != value) {
+                    items.push(value.to_owned());
+                    if items.len() > 2 {
+                        items.remove(0);
+                    }
+                }
+            }
             sources.push((id, revision));
             if sources.len() == MAX_SOURCES {
                 break;
@@ -1257,22 +1338,12 @@ impl ContextEngine {
         if sources.len() < 2 {
             return Ok(None);
         }
-        let labels = [
-            "reading",
-            "writing",
-            "viewing media",
-            "changing settings",
-            "organizing files",
-        ];
-        let activities = kinds
-            .iter()
-            .enumerate()
-            .filter_map(|(index, seen)| seen.then_some(labels[index]))
-            .collect::<Vec<_>>();
         let summary = format!(
-            "Recent display activity may include {} ({} changed-screen observations).",
-            activities.join(", "),
+            "Likely display work across {} observations. Applications: {}. Focus: {}. Activity: {}.",
             sources.len(),
+            applications.join("; "),
+            focuses.join("; "),
+            activities.join("; "),
         );
         self.commit_consolidation_if(
             expected_epoch,
@@ -1892,8 +1963,10 @@ mod tests {
             ..storage
         };
         for (revision, text) in [
-            "Someone may be reading on the display.",
-            "Someone may be writing on the display.",
+            "Application: Codex | Focus: Dope Agent memory work | Activity: Reading Rust source (current snapshot) | Evidence: Editor and source pane are visible",
+            "Application: Codex | Focus: Dope Agent memory work | Activity: Reviewing observation code (continuing) | Evidence: Editor and test pane are visible",
+            "Application: Codex | Focus: Dope Agent memory work | Activity: Writing observation tests (continuing) | Evidence: Rust source and test output are visible",
+            "Application: Codex | Focus: Dope Agent memory work | Activity: Checking memory records (continuing) | Evidence: Memory viewer and test output are visible",
         ]
         .into_iter()
         .enumerate()
@@ -1912,6 +1985,20 @@ mod tests {
                 )
                 .unwrap();
         }
+        let recent = engine.recent_display_context(&capture, &storage).unwrap();
+        assert_eq!(recent.len(), 3);
+        assert!(recent[0].contains("Reviewing observation code"));
+        assert!(recent[2].contains("Checking memory records"));
+        let old_grant = ObservationLease {
+            grant_id: "older-display-grant".into(),
+            ..capture.clone()
+        };
+        assert!(
+            engine
+                .recent_display_context(&old_grant, &storage)
+                .unwrap()
+                .is_empty()
+        );
         let epoch = engine.authority_epoch();
         assert!(
             engine
@@ -1933,17 +2020,18 @@ mod tests {
             .unwrap();
         let episode = engine.inspect_document(id).unwrap();
         assert_eq!(episode.kind, "episode");
-        assert!(episode.text.contains("reading, writing"));
+        assert!(episode.text.contains("Focus: Dope Agent memory work"));
+        assert!(episode.text.contains("Checking memory records"));
         assert_eq!(
             engine
                 .connection
                 .query_row("SELECT count(*) FROM maintenance_sources", [], |row| row
                     .get::<_, i64>(0))
                 .unwrap(),
-            2
+            4
         );
         let recall = engine
-            .derived_recall("reading", Some((&capture, &storage)))
+            .derived_recall("memory", Some((&capture, &storage)))
             .unwrap();
         assert!(recall.iter().any(|item| item.id == id));
         assert!(recall.iter().all(|item| item.id == id));

@@ -94,7 +94,7 @@ This formats source, checks and lints all targets, and runs tests. Use `cargo fm
 - [Filesystem and configuration contract](docs/CONFIG.md): locked single agent-home layout, env-file design and implementation milestones.
 - [Memory and context](docs/MEMORY.md): current version-8 context engine, historical v1 behavior and derived-record lifecycle.
 - [Context engine](docs/CONTEXT.md): sole memory authority, retrieval, screen grounding and scheduling.
-- [MVP 5 implementation prompts](docs/tasks/mvp5/README.md): Stacks 1–4 source-qualified; [Stack 5 P10](docs/tasks/mvp5/qualification/stack-05-p10.md) records its historical partial qualification. Full-display background observation and timed consolidation now have source fixtures and a parallel-capacity gate; live activity, physical voice and installed responsiveness still need direct acceptance.
+- [MVP 5 implementation prompts](docs/tasks/mvp5/README.md): Stacks 1–4 source-qualified; [Stack 5 P10](docs/tasks/mvp5/qualification/stack-05-p10.md) records its historical partial qualification. Full-display background observation and timed consolidation have source fixtures and a parallel-capacity gate. The current source collects bounded application, focus, action and visual-cue detail with up to three recent observations as continuity hints; live detail quality, physical voice and installed responsiveness still need direct acceptance.
 - [Tool contracts and agent loop](docs/TOOLS.md): four-tool protocol, authorization and limits.
 - [Rust course](docs/COURSE.md): feature-first exercises, historical checkpoint and post-MVP backlog.
 - [Instructor contract](AGENTS.md): how AI assistance supports the learner without doing the exercises for them.

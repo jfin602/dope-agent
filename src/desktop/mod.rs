@@ -705,6 +705,9 @@ fn asks_about_screen(prompt: &str) -> bool {
         "shown here",
         "this error",
         "fix this",
+        "what am i working on right now",
+        "what am i currently working on",
+        "what am i doing right now",
     ]
     .iter()
     .any(|phrase| prompt.contains(phrase))
@@ -1973,6 +1976,10 @@ mod tests {
     fn screen_monitor_routes_visual_questions_without_hijacking_memory_questions() {
         assert!(asks_about_screen("What is on my screen?"));
         assert!(asks_about_screen("How do I fix this error?"));
+        assert!(asks_about_screen("What am I working on right now?"));
+        assert!(asks_about_screen("What am I currently working on?"));
+        assert!(asks_about_screen("What am I doing right now?"));
+        assert!(!asks_about_screen("What was I working on yesterday?"));
         assert!(!asks_about_screen("Remember that my dog's name is Max."));
         assert!(!asks_about_screen("What did I tell you about Max?"));
     }
