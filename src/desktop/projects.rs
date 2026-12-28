@@ -2,15 +2,186 @@
 //! this page only displays confirmed responses and relays one-use approvals.
 
 use std::io;
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, AtomicU64, Ordering},
+    mpsc,
+};
 use std::time::Duration;
 
-use slint::{ComponentHandle, ModelRc, VecModel};
+use slint::{ComponentHandle, ModelRc, Timer, TimerMode, VecModel};
 
-use super::{AssistantWindow, ProjectRow};
-use crate::protocol::{ProjectEntry, Request, Response};
+use super::{AssistantWindow, MemoryRow, ProjectRow};
+use crate::protocol::{BrainId, ProjectEntry, Request, Response};
 
 type PendingConfirmation = Arc<Mutex<Option<mpsc::Sender<bool>>>>;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct BrainScope {
+    pub(super) id: BrainId,
+    pub(super) epoch: u64,
+}
+
+/// UI labels are advisory; every request also echoes this daemon-issued token
+/// so a second client cannot retarget a pending Ask or Memory operation.
+pub(super) fn scope(ui: &AssistantWindow) -> Option<BrainScope> {
+    if !ui.get_brain_known() {
+        return None;
+    }
+    let epoch = ui.get_active_brain_epoch().parse().ok()?;
+    let id = ui.get_active_brain_id().to_string();
+    Some(BrainScope {
+        id: if id.is_empty() {
+            BrainId::General
+        } else {
+            BrainId::Project(id)
+        },
+        epoch,
+    })
+}
+
+pub(super) fn same_scope(ui: &AssistantWindow, expected: &BrainScope) -> bool {
+    scope(ui).as_ref() == Some(expected)
+}
+
+fn apply_status(
+    ui: &AssistantWindow,
+    response: Response,
+    turns: &AtomicU64,
+    memory: &AtomicU64,
+) -> io::Result<()> {
+    let Response::BrainStatus {
+        brain,
+        name,
+        root,
+        epoch,
+        read_granted,
+    } = response
+    else {
+        return Err(io::Error::other("Unexpected brain status"));
+    };
+    let project_id = match &brain {
+        BrainId::General if root.is_none() && !read_granted => String::new(),
+        BrainId::Project(id) if root.is_some() && read_granted => id.clone(),
+        _ => return Err(io::Error::other("Brain status has no valid read grant")),
+    };
+    let old_epoch = ui.get_active_brain_epoch().to_string();
+    let changed = !old_epoch.is_empty()
+        && (ui.get_active_brain_id().as_str() != project_id || old_epoch != epoch.to_string());
+    if changed {
+        // A second desktop or CLI can switch brains. Discard pending UI
+        // callbacks before showing a new title, and never display old rows or
+        // an old answer under the new project's name.
+        turns.fetch_add(1, Ordering::AcqRel);
+        memory.fetch_add(1, Ordering::AcqRel);
+        if !matches!(ui.get_voice_state().as_str(), "idle" | "error") {
+            ui.invoke_voice_cancel();
+        }
+        ui.set_memory_rows(ModelRc::new(VecModel::<MemoryRow>::from(Vec::new())));
+        ui.set_memory_busy(false);
+        ui.set_memory_selected_id("".into());
+        ui.set_memory_selected_revision("".into());
+        ui.set_memory_next_before("".into());
+        ui.set_memory_detail("".into());
+        ui.set_memory_confirming(false);
+        ui.set_memory_dormant(false);
+        ui.set_read_path("".into());
+        ui.set_write_path("".into());
+        ui.set_image_path("".into());
+        ui.set_attachment_name("".into());
+        ui.set_user_message("".into());
+        ui.set_reply("".into());
+        ui.set_provisional_reply("".into());
+        ui.set_request_progress("".into());
+    }
+    ui.set_active_brain_id(project_id.into());
+    ui.set_active_brain_epoch(epoch.to_string().into());
+    ui.set_active_brain_name(name.into());
+    ui.set_active_brain_root(root.unwrap_or_default().into());
+    ui.set_brain_known(true);
+    if changed && ui.get_memory_open() {
+        ui.invoke_load_memory();
+    }
+    Ok(())
+}
+
+fn mark_status_unavailable(
+    ui: &AssistantWindow,
+    turns: &AtomicU64,
+    memory: &AtomicU64,
+    message: String,
+) {
+    // A disconnected or unhealthy daemon cannot attest to the currently
+    // selected brain. Keep old text out of later callbacks until it can.
+    if ui.get_brain_known() {
+        turns.fetch_add(1, Ordering::AcqRel);
+        memory.fetch_add(1, Ordering::AcqRel);
+        if !matches!(ui.get_voice_state().as_str(), "idle" | "error") {
+            ui.invoke_voice_cancel();
+        }
+        ui.set_memory_rows(ModelRc::new(VecModel::<MemoryRow>::from(Vec::new())));
+        ui.set_memory_busy(false);
+        ui.set_memory_confirming(false);
+    }
+    ui.set_brain_known(false);
+    ui.set_status(message.into());
+}
+
+fn refresh_status(
+    window: slint::Weak<AssistantWindow>,
+    turns: Arc<AtomicU64>,
+    memory: Arc<AtomicU64>,
+    revision: Arc<AtomicU64>,
+    busy: Arc<AtomicBool>,
+) {
+    if busy.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let captured = revision.load(Ordering::Acquire);
+    let result_window = window.clone();
+    let worker_busy = busy.clone();
+    let spawn = std::thread::Builder::new()
+        .name("desktop-brain-status".into())
+        .spawn(move || {
+            let result =
+                crate::ipc::request_with_approval(&Request::BrainStatus, &mut |_, _| Ok(false));
+            let callback_busy = worker_busy.clone();
+            if result_window
+                .upgrade_in_event_loop(move |ui| {
+                    callback_busy.store(false, Ordering::Release);
+                    if revision.load(Ordering::Acquire) != captured {
+                        return;
+                    }
+                    match result {
+                        Ok(response) => {
+                            if let Err(error) = apply_status(&ui, response, &turns, &memory) {
+                                mark_status_unavailable(
+                                    &ui,
+                                    &turns,
+                                    &memory,
+                                    format!("Project status unavailable: {error}"),
+                                );
+                            }
+                        }
+                        Err(error) => {
+                            mark_status_unavailable(
+                                &ui,
+                                &turns,
+                                &memory,
+                                format!("Agent connection unavailable: {error}"),
+                            );
+                        }
+                    }
+                })
+                .is_err()
+            {
+                worker_busy.store(false, Ordering::Release);
+            }
+        });
+    if spawn.is_err() {
+        busy.store(false, Ordering::Release);
+    }
+}
 
 /// Fetch bounded pages. A malformed or unhealthy registration is reported by
 /// opaque ID and cannot become a selected row in the desktop client.
@@ -105,6 +276,8 @@ fn request_for_action(ui: &AssistantWindow, action: &str) -> io::Result<Request>
         "unregister" if !id.is_empty() => Request::ProjectUnregister { id },
         "restore" if !id.is_empty() => Request::ProjectRestore { id },
         "delete" if !id.is_empty() => Request::ProjectDeleteBrain { id },
+        "select" if !id.is_empty() => Request::ProjectSelect { id },
+        "general" => Request::ProjectGeneral,
         _ => {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -147,7 +320,38 @@ fn ask_visible_confirmation(
     Ok(confirmed)
 }
 
-pub(super) fn wire(window: &AssistantWindow) {
+pub(super) fn wire(
+    window: &AssistantWindow,
+    turns: Arc<AtomicU64>,
+    memory: Arc<AtomicU64>,
+) -> Timer {
+    let revision = Arc::new(AtomicU64::new(0));
+    let poll_busy = Arc::new(AtomicBool::new(false));
+    refresh_status(
+        window.as_weak(),
+        turns.clone(),
+        memory.clone(),
+        revision.clone(),
+        poll_busy.clone(),
+    );
+    let timer = Timer::default();
+    let poll_window = window.as_weak();
+    let poll_turns = turns.clone();
+    let poll_memory = memory.clone();
+    let poll_revision = revision.clone();
+    timer.start(
+        TimerMode::Repeated,
+        Duration::from_millis(1500),
+        move || {
+            refresh_status(
+                poll_window.clone(),
+                poll_turns.clone(),
+                poll_memory.clone(),
+                poll_revision.clone(),
+                poll_busy.clone(),
+            );
+        },
+    );
     let list_window = window.as_weak();
     window.on_load_projects(move || {
         let Some(ui) = list_window.upgrade() else {
@@ -252,6 +456,19 @@ pub(super) fn wire(window: &AssistantWindow) {
         if !ui.get_projects_open() || ui.get_projects_busy() {
             return;
         }
+        if matches!(action.as_str(), "select" | "general")
+            && ((action.as_str() == "select" && !ui.get_brain_known())
+                || ui.get_memory_busy()
+                || ui.get_settings_busy()
+                || !matches!(ui.get_voice_state().as_str(), "idle" | "error")
+                || matches!(
+                    ui.get_inference_state().as_str(),
+                    "processing" | "approval" | "settling"
+                ))
+        {
+            ui.set_projects_status("Current work is still settling; try again when idle.".into());
+            return;
+        }
         let request = match request_for_action(&ui, action.as_str()) {
             Ok(request) => request,
             Err(error) => {
@@ -261,9 +478,13 @@ pub(super) fn wire(window: &AssistantWindow) {
         };
         ui.set_projects_busy(true);
         ui.set_projects_status("".into());
+        let action_revision = revision.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
         let result_window = action_window.clone();
         let approval_window = action_window.clone();
         let approval_pending = pending.clone();
+        let result_revision = revision.clone();
+        let result_turns = turns.clone();
+        let result_memory = memory.clone();
         let result = std::thread::Builder::new()
             .name("desktop-project-change".into())
             .spawn(move || {
@@ -279,12 +500,27 @@ pub(super) fn wire(window: &AssistantWindow) {
                     None
                 };
                 let _ = result_window.upgrade_in_event_loop(move |ui| {
+                    if result_revision.load(Ordering::Acquire) != action_revision {
+                        return;
+                    }
+                    result_revision.fetch_add(1, Ordering::AcqRel);
                     ui.set_projects_busy(false);
                     ui.set_project_confirmation("".into());
                     if !ui.get_projects_open() {
                         return;
                     }
                     match response {
+                        Ok(status @ Response::BrainStatus { .. }) => {
+                            match apply_status(&ui, status, &result_turns, &result_memory) {
+                                Ok(()) => {
+                                    ui.set_projects_status("Project selection updated.".into());
+                                    ui.set_projects_open(false);
+                                }
+                                Err(error) => ui.set_projects_status(
+                                    format!("Selection status invalid: {error}").into(),
+                                ),
+                            }
+                        }
                         Ok(Response::ProjectChanged { .. } | Response::ProjectDeleted { .. }) => {
                             ui.set_project_form("list".into());
                             match refreshed {
@@ -313,4 +549,5 @@ pub(super) fn wire(window: &AssistantWindow) {
             ui.set_projects_status(format!("Could not start project change: {error}").into());
         }
     });
+    timer
 }

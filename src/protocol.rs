@@ -29,6 +29,29 @@ pub enum Request {
     Ask {
         prompt: String,
     },
+    /// Desktop turns echo the visible brain and epoch. The daemon still owns
+    /// selection and rejects a stale client before any model or memory work.
+    ScopedAsk {
+        brain: BrainId,
+        epoch: u64,
+        prompt: String,
+        read_path: Option<String>,
+        write_path: Option<String>,
+        model: Option<String>,
+        image_path: Option<String>,
+        private: bool,
+    },
+    ScopedAskStream {
+        brain: BrainId,
+        epoch: u64,
+        turn_id: u64,
+        prompt: String,
+        read_path: Option<String>,
+        write_path: Option<String>,
+        model: Option<String>,
+        image_path: Option<String>,
+        private: bool,
+    },
     AskWithFile {
         prompt: String,
         path: String,

@@ -35,7 +35,7 @@ export struct ProjectRow {
 }
 
 export component AssistantWindow inherits Window {
-    title: "Dope Agent";
+    title: root.active-brain-name;
     width: 460px;
     height: root.window-height;
     no-frame: true;
@@ -100,6 +100,14 @@ export component AssistantWindow inherits Window {
     in-out property <bool> memory-open: false;
     in-out property <bool> settings-open: false;
     in-out property <bool> projects-open: false;
+    in-out property <bool> brain-known: false;
+    in-out property <string> active-brain-id: "";
+    in-out property <string> active-brain-epoch: "";
+    in-out property <string> active-brain-name: "Dope Agent";
+    in-out property <string> active-brain-root: "";
+    private property <bool> project-switch-ready: root.brain-known && !root.projects-busy && !root.memory-busy && !root.settings-busy
+        && root.inference-state != "processing" && root.inference-state != "approval" && root.inference-state != "settling"
+        && (root.voice-state == "idle" || root.voice-state == "error");
     in-out property <bool> projects-busy: false;
     in-out property <bool> projects-picking: false;
     in-out property <string> projects-status: "";
@@ -194,13 +202,19 @@ export component AssistantWindow inherits Window {
         height: 44px;
 
         Text {
-            x: 14px;
-            y: 12px;
-            text: "Dope Agent";
+            x: 10px;
+            y: 4px;
+            width: parent.width - 15px;
+            height: 19px;
+            text: root.active-brain-name;
             color: #efefec;
-            font-size: 14px;
+            font-size: 12px;
             font-weight: 700;
+            overflow: elide;
         }
+        Text { x: 10px; y: 24px; width: parent.width - 15px; height: 14px;
+            text: root.active-brain-id == "" ? "General assistant" : "Mentor · project";
+            color: #b4b4ae; font-size: 9px; overflow: elide; }
     }
 
     // The Projects control shares the top row with Pin and Sticky. The
@@ -541,25 +555,26 @@ export component AssistantWindow inherits Window {
 
         Button {
             x: 8px; y: 42px; width: parent.width - 16px; height: 27px;
-            text: root.memory-dormant ? "Viewing saved memory file (click for current)" : "View saved memory file";
-            clicked => { root.memory-dormant = !root.memory-dormant; root.memory-confirming = false; root.memory-selected-id = ""; root.memory-detail = ""; root.load-memory(); }
+            text: root.active-brain-id != "" ? root.active-brain-name + " · private project memory" : (root.memory-dormant ? "Viewing saved memory file (click for current)" : "Dope Agent memory · view saved file");
+            enabled: root.active-brain-id == "";
+            clicked => { if (root.active-brain-id == "") { root.memory-dormant = !root.memory-dormant; root.memory-confirming = false; root.memory-selected-id = ""; root.memory-detail = ""; root.load-memory(); } }
         }
 
         HorizontalLayout {
             x: 8px; y: 147px; width: parent.width - 16px; height: 30px; spacing: 5px;
             Button {
                 text: "Clear working context";
-                enabled: !root.memory-dormant && !root.memory-busy && root.inference-state != "processing" && root.inference-state != "approval";
+                enabled: root.active-brain-id == "" && !root.memory-dormant && !root.memory-busy && root.inference-state != "processing" && root.inference-state != "approval";
                 clicked => { root.memory-confirm-action = "clear"; root.memory-confirming = true; }
             }
             Button {
                 text: root.memory-dormant ? "Delete dormant file contents" : "Delete all context";
-                enabled: !root.memory-busy && root.inference-state != "processing" && root.inference-state != "approval";
+                enabled: root.active-brain-id == "" && !root.memory-busy && root.inference-state != "processing" && root.inference-state != "approval";
                 clicked => { root.memory-confirm-action = "delete-all"; root.memory-confirming = true; }
             }
             Button {
                 text: "Select prior";
-                enabled: !root.memory-dormant && root.settings-memory-enabled && root.storage-phase == "armed" && root.observation-phase == "armed" && root.memory-selected-kind == "observation" && !root.memory-busy;
+                enabled: root.active-brain-id == "" && !root.memory-dormant && root.settings-memory-enabled && root.storage-phase == "armed" && root.observation-phase == "armed" && root.memory-selected-kind == "observation" && !root.memory-busy;
                 clicked => { root.memory-confirm-action = "reuse"; root.memory-confirming = true; }
             }
         }
@@ -593,15 +608,15 @@ export component AssistantWindow inherits Window {
 
         HorizontalLayout {
             x: 8px; y: 77px; width: parent.width - 16px; height: 30px; spacing: 5px;
-            LineEdit { text <=> root.memory-query; placeholder-text: "Search this store, including uncertain records"; }
-            Button { text: "Search"; enabled: !root.memory-busy; clicked => { root.search-memory(); } }
+            LineEdit { text <=> root.memory-query; placeholder-text: "Search this store, including uncertain records"; enabled: root.active-brain-id == ""; }
+            Button { text: "Search"; enabled: root.active-brain-id == "" && !root.memory-busy; clicked => { root.search-memory(); } }
         }
         HorizontalLayout {
             x: 8px; y: 112px; width: parent.width - 16px; height: 30px; spacing: 5px;
-            LineEdit { text <=> root.memory-claim; placeholder-text: "Replacement claim"; }
+            LineEdit { text <=> root.memory-claim; placeholder-text: "Replacement claim"; enabled: root.active-brain-id == ""; }
             Button {
                 text: "Correct #" + root.memory-selected-id;
-                enabled: !root.memory-dormant && !root.memory-busy && root.memory-selected-kind != "observation" && root.memory-selected-id != "" && root.memory-claim != "" && root.inference-state != "processing" && root.inference-state != "approval";
+                enabled: root.active-brain-id == "" && !root.memory-dormant && !root.memory-busy && root.memory-selected-kind != "observation" && root.memory-selected-id != "" && root.memory-claim != "" && root.inference-state != "processing" && root.inference-state != "approval";
                 clicked => { root.correct-memory(); }
             }
         }
@@ -654,7 +669,7 @@ export component AssistantWindow inherits Window {
                         clicked => {
                             root.memory-selected-id = row.id; root.memory-selected-revision = row.revision;
                             root.memory-selected-kind = row.kind; root.memory-selected-uncertainty = row.uncertainty;
-                            root.memory-detail = row.provenance; root.memory-confirming = false; root.inspect-memory();
+                            root.memory-detail = row.provenance; root.memory-confirming = false; if (root.active-brain-id == "") { root.inspect-memory(); }
                         }
                     }
                 }
@@ -692,8 +707,8 @@ export component AssistantWindow inherits Window {
         width: 140px;
         height: 20px;
         text: "Screen monitor";
-        checked: root.settings-screen-enabled;
-        enabled: !root.settings-open && !root.settings-busy && root.inference-state != "processing" && root.inference-state != "approval" && root.inference-state != "settling";
+        checked: root.active-brain-id == "" && root.settings-screen-enabled;
+        enabled: root.active-brain-id == "" && !root.settings-open && !root.settings-busy && root.inference-state != "processing" && root.inference-state != "approval" && root.inference-state != "settling";
         toggled => {
             if (self.checked != root.settings-screen-enabled) {
                 root.quick-screen-monitor(self.checked);
@@ -764,7 +779,7 @@ export component AssistantWindow inherits Window {
                 vertical-alignment: top;
                 key-pressed(event) => {
                     if (event.text == Key.Return && !event.modifiers.shift) {
-                        if (self.text != "" && root.inference-state != "processing" && root.inference-state != "approval" && root.inference-state != "settling") {
+                        if (self.text != "" && root.brain-known && root.inference-state != "processing" && root.inference-state != "approval" && root.inference-state != "settling") {
                             root.submit(self.text);
                             self.text = "";
                         }
@@ -784,10 +799,10 @@ export component AssistantWindow inherits Window {
             background: root.attachment-name != "" ? #ff7a1a : (attachment-touch.has-hover ? #484848 : #383838);
             accessible-role: button;
             accessible-label: root.picking-attachment ? "File picker open" : "Attach a file or image";
-            accessible-action-default => { if (!root.picking-attachment) { root.pick-attachment(); } }
+            accessible-action-default => { if (!root.picking-attachment && root.active-brain-id == "") { root.pick-attachment(); } }
             Text { text: "+"; color: root.attachment-name != "" ? #1f1f1f : #efefec; font-size: 18px; horizontal-alignment: center; vertical-alignment: center; }
             attachment-touch := TouchArea {
-                enabled: !root.picking-attachment;
+                enabled: !root.picking-attachment && root.active-brain-id == "";
                 clicked => { root.pick-attachment(); }
             }
         }
@@ -799,7 +814,7 @@ export component AssistantWindow inherits Window {
             height: 24px;
             model: root.model-options;
             current-value <=> root.selected-model;
-            enabled: root.model-options.length > 0 && root.inference-state != "processing" && root.inference-state != "approval" && root.inference-state != "settling";
+            enabled: root.active-brain-id == "" && root.model-options.length > 0 && root.inference-state != "processing" && root.inference-state != "approval" && root.inference-state != "settling";
             accessible-label: "Model for next response";
         }
 
@@ -857,7 +872,7 @@ export component AssistantWindow inherits Window {
             }
 
             voice-touch := TouchArea {
-                enabled: root.voice-available && !root.voice-muted && ((root.inference-state != "processing" && root.inference-state != "approval" && root.inference-state != "settling") || root.voice-state == "thinking" || root.voice-state == "synthesizing" || root.voice-state == "speaking" || root.voice-state == "settling");
+                enabled: root.brain-known && root.voice-available && !root.voice-muted && ((root.inference-state != "processing" && root.inference-state != "approval" && root.inference-state != "settling") || root.voice-state == "thinking" || root.voice-state == "synthesizing" || root.voice-state == "speaking" || root.voice-state == "settling");
                 pointer-event(event) => {
                     if (event.kind == PointerEventKind.down) {
                         if (root.voice-state == "transcribing" || root.voice-state == "thinking" || root.voice-state == "synthesizing" || root.voice-state == "speaking" || root.voice-state == "settling") { root.voice-cancel(); }
@@ -890,7 +905,7 @@ export component AssistantWindow inherits Window {
             }
 
             send-touch := TouchArea {
-                enabled: root.inference-state != "processing" && root.inference-state != "approval" && root.inference-state != "settling";
+                enabled: root.brain-known && root.inference-state != "processing" && root.inference-state != "approval" && root.inference-state != "settling";
                 clicked => {
                     if (input.text != "") {
                         root.submit(input.text);
@@ -936,7 +951,7 @@ export component AssistantWindow inherits Window {
                         height: 62px;
                         background: root.project-selected-id == project.id ? #382c23 : #303030;
                         border-radius: 5px;
-                        Text { x: 7px; y: 4px; width: parent.width - 14px; height: 16px; text: project.name + (project.active ? " · registered" : " · inactive"); color: #efefec; font-size: 12px; overflow: elide; }
+                        Text { x: 7px; y: 4px; width: parent.width - 14px; height: 16px; text: project.name + (root.active-brain-id == project.id ? " · selected" : (project.active ? " · registered" : " · inactive")); color: #efefec; font-size: 12px; overflow: elide; }
                         Text { x: 7px; y: 23px; width: parent.width - 14px; height: 15px; text: project.root; color: #b4b4ae; font-size: 10px; overflow: elide; }
                         Text { x: 7px; y: 42px; width: parent.width - 14px; height: 15px; text: "Brain: " + project.database-path; color: #929eaf; font-size: 9px; overflow: elide; }
                         TouchArea { clicked => {
@@ -955,16 +970,16 @@ export component AssistantWindow inherits Window {
                     width: parent.width;
                     Text {
                         width: parent.width; wrap: word-wrap; color: #b4b4ae; font-size: 10px;
-                        text: root.project-selected-id == "" ? "Select a row for its full folder path." :
-                            "Folder: " + root.project-selected-root + "\nPrivate brain: " + root.project-selected-database;
+                        text: root.project-selected-id == "" ? "Select a row for its full name and folder path." :
+                            "Name: " + root.project-selected-name + "\nFolder: " + root.project-selected-root + "\nPrivate brain: " + root.project-selected-database;
                     }
                 }
             }
             HorizontalLayout {
                 height: 28px; spacing: 4px;
                 Button { text: "Create"; enabled: !root.projects-busy; clicked => { root.project-form = "existing"; root.project-name-input = ""; root.project-root-input = ""; root.project-folder-input = ""; } }
-                Button { text: "Select (soon)"; enabled: false; }
-                Button { text: "General assistant"; enabled: false; }
+                Button { text: "Select"; enabled: root.project-switch-ready && root.project-selected-id != "" && root.project-selected-active; clicked => { root.project-action("select"); } }
+                Button { text: "General assistant"; enabled: !root.projects-busy && !root.memory-busy && root.active-brain-id != "" && (root.voice-state == "idle" || root.voice-state == "error") && root.inference-state != "processing" && root.inference-state != "approval" && root.inference-state != "settling"; clicked => { root.project-action("general"); } }
             }
             HorizontalLayout {
                 height: 28px; spacing: 4px;
@@ -973,7 +988,7 @@ export component AssistantWindow inherits Window {
                 Button { text: root.project-selected-active ? "Unregister" : "Restore"; enabled: !root.projects-busy && root.project-selected-id != ""; clicked => { root.project-action(root.project-selected-active ? "unregister" : "restore"); } }
                 Button { text: "Delete brain"; enabled: !root.projects-busy && root.project-selected-id != "" && !root.project-selected-active; clicked => { root.project-action("delete"); } }
             }
-            Text { height: 15px; text: "Terminal Diagnostics unavailable · registered projects cannot be selected yet."; color: #929eaf; font-size: 9px; }
+            Text { height: 15px; text: "Terminal Diagnostics requires separate permission."; color: #929eaf; font-size: 9px; }
         }
 
         if root.project-form != "list": VerticalLayout {

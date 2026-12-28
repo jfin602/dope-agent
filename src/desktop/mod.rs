@@ -11,8 +11,8 @@ use std::sync::{
     mpsc,
 };
 
-use crate::protocol::{MemoryEntry, MemoryTarget, Request, Response, TurnState};
-use crate::voice_capture::{Capture, Phase, VoiceState};
+use crate::protocol::{BrainId, MemoryEntry, MemoryTarget, Request, Response, TurnState};
+use crate::voice_capture::{Capture, CaptureEvent, Phase, ReleaseLatch, VoiceState};
 use crate::voice_phrases::Phrases;
 use crate::voice_playback;
 
@@ -130,8 +130,21 @@ fn load_memory_page(
     before_id: Option<i64>,
     query: Option<String>,
 ) {
+    let Some(scope) = window.upgrade().and_then(|ui| projects::scope(&ui)) else {
+        if let Some(ui) = window.upgrade() {
+            ui.set_memory_status("Agent brain status is unavailable.".into());
+        }
+        return;
+    };
+    if matches!(scope.id, BrainId::Project(_)) && query.is_some() {
+        if let Some(ui) = window.upgrade() {
+            ui.set_memory_status("Project memory search is not available yet.".into());
+        }
+        return;
+    }
     let request_id = generation.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
-    let dormant = window.upgrade().is_some_and(|ui| ui.get_memory_dormant());
+    let dormant = matches!(scope.id, BrainId::General)
+        && window.upgrade().is_some_and(|ui| ui.get_memory_dormant());
     if let Some(ui) = window.upgrade() {
         ui.set_memory_busy(true);
         ui.set_memory_status("".into());
@@ -143,18 +156,25 @@ fn load_memory_page(
     }
     let result_window = window.clone();
     let result_generation = generation.clone();
+    let was_search = query.is_some();
     let spawn = std::thread::Builder::new()
         .name("desktop-memory-list".into())
         .spawn(move || {
             let request = match (dormant, query) {
-                (false, None) => Request::MemoryList { before_id },
+                (false, None) => Request::MemoryListScoped {
+                    brain: scope.id.clone(),
+                    epoch: scope.epoch,
+                    before_id,
+                },
                 (true, None) => Request::MemoryDormantList { before_id },
                 (false, Some(query)) => Request::MemorySearch { query },
                 (true, Some(query)) => Request::MemoryDormantSearch { query },
             };
             let result = crate::ipc::request_with_approval(&request, &mut |_, _| Ok(false));
             let _ = result_window.upgrade_in_event_loop(move |ui| {
-                if result_generation.load(Ordering::Relaxed) != request_id || !ui.get_memory_open()
+                if result_generation.load(Ordering::Relaxed) != request_id
+                    || !ui.get_memory_open()
+                    || !projects::same_scope(&ui, &scope)
                 {
                     return;
                 }
@@ -163,7 +183,7 @@ fn load_memory_page(
                     Ok(Response::MemoryPage {
                         entries,
                         next_before_id,
-                    }) => {
+                    }) if dormant || was_search => {
                         let empty = entries.is_empty();
                         ui.set_memory_rows(memory_rows(entries));
                         ui.set_memory_next_before(
@@ -175,7 +195,29 @@ fn load_memory_page(
                             if empty {
                                 "No matching context documents."
                             } else {
-                                "Select a document to correct or forget it."
+                                "Select a document to forget it."
+                            }
+                            .into(),
+                        );
+                    }
+                    Ok(Response::ScopedMemoryPage {
+                        brain,
+                        epoch,
+                        entries,
+                        next_before_id,
+                    }) if brain == scope.id && epoch == scope.epoch => {
+                        let empty = entries.is_empty();
+                        ui.set_memory_rows(memory_rows(entries));
+                        ui.set_memory_next_before(
+                            next_before_id
+                                .map_or_else(String::new, |id| id.to_string())
+                                .into(),
+                        );
+                        ui.set_memory_status(
+                            if empty {
+                                "No matching context documents."
+                            } else {
+                                "Select a document to forget it."
                             }
                             .into(),
                         );
@@ -208,8 +250,15 @@ fn delete_memory_row(
     id: i64,
     revision: i64,
 ) {
+    let Some(scope) = window.upgrade().and_then(|ui| projects::scope(&ui)) else {
+        if let Some(ui) = window.upgrade() {
+            ui.set_memory_status("Agent brain status is unavailable.".into());
+        }
+        return;
+    };
     let request_id = generation.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
-    let dormant = window.upgrade().is_some_and(|ui| ui.get_memory_dormant());
+    let dormant = matches!(scope.id, BrainId::General)
+        && window.upgrade().is_some_and(|ui| ui.get_memory_dormant());
     if let Some(ui) = window.upgrade() {
         ui.set_memory_busy(true);
         ui.set_memory_status("".into());
@@ -224,12 +273,12 @@ fn delete_memory_row(
             let request = if dormant {
                 Request::MemoryDormantDelete { id }
             } else {
-                Request::MemoryDelete { id }
+                Request::MemoryDeleteScoped { brain: scope.id.clone(), epoch: scope.epoch, id }
             };
             let expected = if dormant {
                 format!("Forget dormant context document #{id}")
             } else {
-                format!("Forget context document #{id}")
+                format!("Forget context document #{id} in {:?} at scope epoch {}", scope.id, scope.epoch)
             };
             let deleted = crate::ipc::request_with_approval(&request, &mut |_, summary| {
                 if approval_generation.load(Ordering::Relaxed) != request_id {
@@ -244,25 +293,25 @@ fn delete_memory_row(
                     dormant,
                 )
             });
-            let result = match deleted {
-                Ok(Response::MemoryDeleted { .. }) => Some(crate::ipc::request_with_approval(
+            let deleted_in_scope = matches!(&deleted,
+                Ok(Response::ScopedMemoryDeleted { brain, epoch, id: deleted_id })
+                    if brain == &scope.id && *epoch == scope.epoch && *deleted_id == id)
+                || (dormant && matches!(&deleted, Ok(Response::MemoryDeleted { id: deleted_id }) if *deleted_id == id));
+            let result = if deleted_in_scope { Some(crate::ipc::request_with_approval(
                     &if dormant {
                         Request::MemoryDormantList { before_id: None }
                     } else {
-                        Request::MemoryList { before_id: None }
+                        Request::MemoryListScoped { brain: scope.id.clone(), epoch: scope.epoch, before_id: None }
                     },
                     &mut |_, _| Ok(false),
-                )),
-                _ => None,
-            };
+                )) } else { None };
             let _ = result_window.upgrade_in_event_loop(move |ui| {
-                if result_generation.load(Ordering::Relaxed) != request_id || !ui.get_memory_open()
+                if result_generation.load(Ordering::Relaxed) != request_id || !ui.get_memory_open() || !projects::same_scope(&ui, &scope)
                 {
                     return;
                 }
                 ui.set_memory_busy(false);
-                match deleted {
-                    Ok(Response::MemoryDeleted { .. }) => {
+                if deleted_in_scope {
                         ui.set_memory_selected_id("".into());
                         ui.set_memory_selected_revision("".into());
                         ui.set_memory_selected_kind("".into());
@@ -273,7 +322,12 @@ fn delete_memory_row(
                             Some(Ok(Response::MemoryPage {
                                 entries,
                                 next_before_id,
-                            })) => {
+                            })) if dormant => {
+                                ui.set_memory_rows(memory_rows(entries));
+                                ui.set_memory_next_before(next_before_id.map_or_else(String::new, |next| next.to_string()).into());
+                                ui.set_memory_status(format!("Forgot document #{id}; backups may retain old bytes.").into());
+                            }
+                            Some(Ok(Response::ScopedMemoryPage { brain, epoch, entries, next_before_id })) if brain == scope.id && epoch == scope.epoch => {
                                 ui.set_memory_rows(memory_rows(entries));
                                 ui.set_memory_next_before(
                                     next_before_id
@@ -289,11 +343,13 @@ fn delete_memory_row(
                                 format!("Deleted #{id}, but could not refresh the list.").into(),
                             ),
                         }
-                    }
+                } else {
+                    match deleted {
                     Ok(Response::Error { message }) => ui.set_memory_status(message.into()),
                     Ok(_) => ui.set_memory_status("Unexpected memory response".into()),
                     Err(error) => {
                         ui.set_memory_status(format!("Memory unavailable: {error}").into())
+                    }
                     }
                 }
             });
@@ -692,14 +748,18 @@ fn wait_for_turn_settlement(turn_id: u64) -> bool {
 
 pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
     let window = AssistantWindow::new()?;
-    projects::wire(&window);
+    let generation = Arc::new(AtomicU64::new((std::process::id() as u64) << 32));
+    let memory_generation = Arc::new(AtomicU64::new(0));
+    let _project_status_timer =
+        projects::wire(&window, generation.clone(), memory_generation.clone());
     let pending = Arc::new(Mutex::new(None::<mpsc::Sender<bool>>));
     let voice_state = Arc::new(Mutex::new(VoiceState::new()));
     let voice_capture = Rc::new(RefCell::new(None::<(u64, Capture)>));
     let hotkey_origin = Arc::new(AtomicBool::new(false));
     let hotkey_release = Arc::new(Mutex::new(None::<ReleaseLatch>));
     let pending_voice = Arc::new(AtomicU64::new(0));
-    let queued_voice = Arc::new(Mutex::new(None::<(u64, String)>));
+    let voice_scope = Arc::new(Mutex::new(None::<(u64, projects::BrainScope)>));
+    let queued_voice = Arc::new(Mutex::new(None::<(u64, String, projects::BrainScope)>));
     let active_voice = Arc::new(Mutex::new(None::<VoiceTurn>));
     let voice_config = crate::config::AgentPaths::new()
         .map_err(io::Error::other)
@@ -743,6 +803,8 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
     let close_voice_capture = voice_capture.clone();
     let close_hotkey_release = hotkey_release.clone();
     let close_queued_voice = queued_voice.clone();
+    let close_pending_voice = pending_voice.clone();
+    let close_voice_scope = voice_scope.clone();
     let close_active_voice = active_voice.clone();
     window.on_close_window(move || {
         let transcribing = {
@@ -760,6 +822,8 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
                 });
         }
         close_queued_voice.lock().unwrap().take();
+        close_pending_voice.store(0, Ordering::Release);
+        close_voice_scope.lock().unwrap().take();
         if let Some(turn) = close_active_voice.lock().unwrap().as_ref() {
             turn.cancelled.store(true, Ordering::Release);
             turn.speech_cancelled.store(true, Ordering::Release);
@@ -814,6 +878,7 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
     let press_config = voice_config.clone();
     let press_active_voice = active_voice.clone();
     let press_queued_voice = queued_voice.clone();
+    let press_voice_scope = voice_scope.clone();
     let press_hotkey_origin = hotkey_origin.clone();
     let press_hotkey_release = hotkey_release.clone();
     window.on_voice_press(move || {
@@ -844,6 +909,12 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
         let Some(id) = press_state.lock().unwrap().press() else {
             return;
         };
+        let Some(scope) = projects::scope(&ui) else {
+            press_state.lock().unwrap().cancel();
+            ui.set_voice_status("Agent brain status is unavailable; voice was not started.".into());
+            return;
+        };
+        *press_voice_scope.lock().unwrap() = Some((id, scope));
         press_queued_voice.lock().unwrap().take();
         ui.set_voice_preview("".into());
         ui.set_voice_status("".into());
@@ -893,12 +964,16 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
     let release_capture = voice_capture.clone();
     let release_pending_voice = pending_voice.clone();
     let release_queued_voice = queued_voice.clone();
+    let release_voice_scope = voice_scope.clone();
     let release_hotkey = hotkey_release.clone();
     window.on_voice_release(move || {
         release_hotkey.lock().unwrap().take();
         let Some((id, capture)) = release_capture.borrow_mut().take() else {
             return;
         };
+        let captured_scope = release_voice_scope.lock().unwrap().take()
+            .filter(|(utterance, _)| *utterance == id).map(|(_, scope)| scope);
+        let Some(captured_scope) = captured_scope else { capture.cancel(); return; };
         capture.release();
         if !release_state.lock().unwrap().release(id) {
             capture.cancel();
@@ -938,17 +1013,28 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
                     );
                     result
                 });
+                let scope_is_current = matches!(
+                    crate::ipc::request_with_approval(&Request::BrainStatus, &mut |_, _| Ok(false)),
+                    Ok(Response::BrainStatus { brain, epoch, .. })
+                        if brain == captured_scope.id && epoch == captured_scope.epoch
+                );
                 let _ = worker_window.upgrade_in_event_loop(move |ui| {
                     if !worker_state.lock().unwrap().complete(id, result.is_ok()) {
                         return;
                     }
                     match result {
                         Ok(text) => {
+                            if !scope_is_current || !projects::same_scope(&ui, &captured_scope) {
+                                ui.set_voice_preview(text.into());
+                                ui.set_voice_status("Project changed during transcription; transcript was not sent.".into());
+                                ui.set_voice_state("preview".into());
+                                return;
+                            }
                             if matches!(
                                 ui.get_inference_state().as_str(),
                                 "processing" | "approval" | "settling"
                             ) {
-                                *worker_queued_voice.lock().unwrap() = Some((id, text.clone()));
+                                *worker_queued_voice.lock().unwrap() = Some((id, text.clone(), captured_scope));
                                 ui.set_voice_preview(text.into());
                                 ui.set_voice_status(
                                     "Transcript ready; waiting for the previous turn to settle."
@@ -982,6 +1068,8 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
     let cancel_capture = voice_capture.clone();
     let cancel_hotkey_release = hotkey_release.clone();
     let cancel_queued_voice = queued_voice.clone();
+    let cancel_pending_voice = pending_voice.clone();
+    let cancel_voice_scope = voice_scope.clone();
     let cancel_active_voice = active_voice.clone();
     let cancel_pending = pending.clone();
     let cancel_ack = active_ack.clone();
@@ -1000,6 +1088,8 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .spawn(move || { let _ = crate::speech_ipc::cancel(crate::protocol::SpeechKind::Transcription, id); });
         }
         cancel_queued_voice.lock().unwrap().take();
+        cancel_pending_voice.store(0, Ordering::Release);
+        cancel_voice_scope.lock().unwrap().take();
         if let Some((_, capture)) = cancel_capture.borrow_mut().take() {
             let _ = std::thread::Builder::new()
                 .name("voice-cancel".into())
@@ -1150,8 +1240,6 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
     });
 
     let weak_window = window.as_weak();
-    let generation = Arc::new(AtomicU64::new((std::process::id() as u64) << 32));
-    let memory_generation = Arc::new(AtomicU64::new(0));
 
     let list_window = window.as_weak();
     let list_generation = memory_generation.clone();
@@ -1330,6 +1418,10 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
         if matches!(ui.get_inference_state().as_str(), "processing" | "approval" | "settling") {
             return;
         }
+        let Some(scope) = projects::scope(&ui) else {
+            ui.set_status("Agent brain status is unavailable; wait for reconnection.".into());
+            return;
+        };
         let voice_id = submit_pending_voice.swap(0, Ordering::AcqRel);
         let voice_id = if ui.get_voice_muted() { 0 } else { voice_id };
         submit_queued_voice.lock().unwrap().take();
@@ -1354,6 +1446,12 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
         let configured_model = ui.get_configured_model().to_string();
         let private = ui.get_private_next();
         let model_override = !selected_model.trim().is_empty() && selected_model != configured_model;
+        if matches!(scope.id, BrainId::Project(_))
+            && (!read_path.is_empty() || !write_path.is_empty() || !image_path.is_empty() || model_override)
+        {
+            ui.set_status("Project reads use the confirmed folder grant; exact file and model selections are unavailable here.".into());
+            return;
+        }
         if private && (!image_path.is_empty() || model_override) {
             ui.set_status("Image and model selections are available for normal turns only.".into());
             return;
@@ -1401,33 +1499,28 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
                 let write_path = (!write_path.trim().is_empty()).then_some(write_path);
                 let image_path = (!image_path.trim().is_empty()).then_some(image_path);
                 let model = model_override.then_some(selected_model);
-                let request = if is_voice && private {
-                    Request::PrivateAskStream {
-                        turn_id: request_id,
-                        prompt,
-                        read_path,
-                        write_path,
-                    }
-                } else if is_voice {
-                    Request::AskStream {
+                let request = if is_voice {
+                    Request::ScopedAskStream {
+                        brain: scope.id,
+                        epoch: scope.epoch,
                         turn_id: request_id,
                         prompt,
                         read_path,
                         write_path,
                         model,
                         image_path,
+                        private,
                     }
-                } else if private {
-                    Request::PrivateAsk { prompt, read_path, write_path }
-                } else if read_path.is_none() && write_path.is_none() && image_path.is_none() && model.is_none() {
-                    Request::Ask { prompt }
                 } else {
-                    Request::AskWithSelection {
+                    Request::ScopedAsk {
+                        brain: scope.id,
+                        epoch: scope.epoch,
                         prompt,
                         read_path,
                         write_path,
                         model,
                         image_path,
+                        private,
                     }
                 };
                 let cancelled = result_active_voice
@@ -1668,12 +1761,15 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
                         }
                         drop(active);
                         let queued = result_queued_voice.lock().unwrap().take();
-                        if let Some((id, text)) = queued {
+                        if let Some((id, text, scope)) = queued {
                             let is_preview = result_voice_state.lock().unwrap().is(id, Phase::Preview);
-                            if is_preview {
+                            if is_preview && projects::same_scope(&ui, &scope) {
                                 result_pending_voice.store(id, Ordering::Release);
                                 ui.set_voice_preview("".into());
                                 ui.invoke_submit(text.into());
+                            } else if is_preview {
+                                ui.set_voice_preview(text.into());
+                                ui.set_voice_status("Project changed; queued transcript was not sent.".into());
                             }
                         }
                     });

@@ -586,6 +586,24 @@ fn handle_client(
     } else {
         None
     };
+    let expected_scope = match decoded.as_ref() {
+        Ok(
+            Request::ScopedAsk { brain, epoch, .. } | Request::ScopedAskStream { brain, epoch, .. },
+        ) => Some((brain, *epoch)),
+        _ => None,
+    };
+    if expected_scope.is_some_and(|(brain, epoch)| {
+        !brain_lease
+            .as_ref()
+            .is_some_and(|lease| &lease.id == brain && lease.epoch == epoch)
+    }) {
+        return write_response(
+            &mut stream,
+            &Response::Error {
+                message: "Selected brain changed before this request; refresh and retry".into(),
+            },
+        );
+    }
     if brain_lease
         .as_ref()
         .is_some_and(|lease| matches!(lease.id, BrainId::Project(_)) && lease.root_grant.is_none())
@@ -682,7 +700,33 @@ fn handle_client(
                 | Request::PrivateAskStream {
                     write_path: Some(_),
                     ..
-                })
+                }
+                | Request::ScopedAsk {
+                    read_path: Some(_),
+                    ..
+                }
+                | Request::ScopedAsk {
+                    write_path: Some(_),
+                    ..
+                }
+                | Request::ScopedAsk {
+                    image_path: Some(_),
+                    ..
+                }
+                | Request::ScopedAsk { model: Some(_), .. }
+                | Request::ScopedAskStream {
+                    read_path: Some(_),
+                    ..
+                }
+                | Request::ScopedAskStream {
+                    write_path: Some(_),
+                    ..
+                }
+                | Request::ScopedAskStream {
+                    image_path: Some(_),
+                    ..
+                }
+                | Request::ScopedAskStream { model: Some(_), .. })
         )
     {
         return write_response(
@@ -1018,6 +1062,88 @@ fn handle_client(
                     message: format!("LLM request failed: {error}"),
                 },
             },
+
+            Ok(Request::ScopedAsk {
+                prompt,
+                read_path,
+                write_path,
+                model,
+                image_path,
+                private,
+                ..
+            }) => {
+                let selection = crate::inference::TurnSelection {
+                    read_path: read_path.as_deref().map(Path::new),
+                    write_path: write_path.as_deref().map(Path::new),
+                    model: model.as_deref(),
+                    image_path: image_path.as_deref().map(Path::new),
+                };
+                let reply = if private {
+                    if model.is_some() || image_path.is_some() {
+                        Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "Private turns cannot select a model or image",
+                        )
+                        .into())
+                    } else {
+                        crate::inference::ask_private_outcome(
+                            &config,
+                            &prompt,
+                            selection.read_path,
+                            selection.write_path,
+                            &mut |summary| approval(&mut stream, summary),
+                        )
+                    }
+                } else {
+                    crate::inference::ask_selected_context_outcome(
+                        &config,
+                        &prompt,
+                        selection,
+                        &mut |summary| approval(&mut stream, summary),
+                    )
+                };
+                match reply {
+                    Ok(reply) => {
+                        ask_delivery_epoch = Some(reply.authority_epoch);
+                        Response::Message { text: reply.text }
+                    }
+                    Err(error) => Response::Error {
+                        message: format!("Agent request failed: {error}"),
+                    },
+                }
+            }
+
+            Ok(Request::ScopedAskStream {
+                turn_id,
+                prompt,
+                read_path,
+                write_path,
+                model,
+                image_path,
+                private,
+                ..
+            }) => {
+                if turn_id == 0 || (private && (model.is_some() || image_path.is_some())) {
+                    Response::Error {
+                        message: "Invalid scoped stream request".into(),
+                    }
+                } else {
+                    stream.set_write_timeout(Some(Duration::from_secs(60)))?;
+                    return stream_ask(
+                        &mut stream,
+                        &config,
+                        turn_id,
+                        &prompt,
+                        crate::inference::TurnSelection {
+                            read_path: read_path.as_deref().map(Path::new),
+                            write_path: write_path.as_deref().map(Path::new),
+                            model: model.as_deref(),
+                            image_path: image_path.as_deref().map(Path::new),
+                        },
+                        private,
+                    );
+                }
+            }
 
             Ok(Request::AskWithFile { prompt, path }) => {
                 match crate::inference::ask_selected_outcome(
@@ -2738,16 +2864,53 @@ mod tests {
             .unwrap();
         let router = config.brains.clone();
         let server = RunningServer::with_config(Arc::new(config));
+        let mut first_epoch = None;
         for project in &projects {
             router.select_project(&registry, &project.id).unwrap();
-            assert!(
-                matches!(server.request(&Request::Ask { prompt: "What is the landmark?".into() }), Response::Message { text } if text == "fixture answer")
-            );
+            let epoch = router.status().unwrap().2;
+            if let Some(previous) = first_epoch {
+                assert!(matches!(
+                    server.request(&Request::ScopedAsk {
+                        brain: BrainId::Project(projects[0].id.clone()),
+                        epoch: previous,
+                        prompt: "stale voice text".into(),
+                        read_path: None,
+                        write_path: None,
+                        model: None,
+                        image_path: None,
+                        private: false,
+                    }),
+                    Response::Error { .. }
+                ));
+                assert!(matches!(
+                    server.request(&Request::ScopedAskStream {
+                        brain: BrainId::Project(projects[0].id.clone()),
+                        epoch: previous,
+                        turn_id: 91_001,
+                        prompt: "stale voice transcript".into(),
+                        read_path: None,
+                        write_path: None,
+                        model: None,
+                        image_path: None,
+                        private: false,
+                    }),
+                    Response::Error { .. }
+                ));
+            } else {
+                first_epoch = Some(epoch);
+            }
+            assert!(matches!(server.request(&Request::ScopedAsk {
+                    brain: BrainId::Project(project.id.clone()), epoch,
+                    prompt: "What is the landmark?".into(), read_path: None, write_path: None,
+                    model: None, image_path: None, private: false,
+                }), Response::Message { text } if text == "fixture answer"));
         }
         router.select_general().unwrap();
-        assert!(
-            matches!(server.request(&Request::Ask { prompt: "What is the landmark?".into() }), Response::Message { text } if text == "fixture answer")
-        );
+        assert!(matches!(server.request(&Request::ScopedAsk {
+                brain: BrainId::General, epoch: router.status().unwrap().2,
+                prompt: "What is the landmark?".into(), read_path: None, write_path: None,
+                model: None, image_path: None, private: false,
+            }), Response::Message { text } if text == "fixture answer"));
         let bodies = provider.join().unwrap();
         for (index, expected) in [
             "ALPHA_CYPRESS_TOKEN",
