@@ -693,6 +693,22 @@ fn wait_for_turn_settlement(turn_id: u64) -> bool {
 /// Other questions keep the normal saved-memory path while the switch is on.
 fn asks_about_screen(prompt: &str) -> bool {
     let prompt = prompt.to_ascii_lowercase();
+    // Present-tense activity questions refer to what is visible now even when
+    // the owner does not say "screen". Past/future questions belong to memory.
+    let current_activity = [
+        "what am i doing",
+        "what am i currently doing",
+        "what am i working on",
+        "what am i currently working on",
+    ]
+    .iter()
+    .any(|start| prompt.trim_start().starts_with(start));
+    let other_time = ["yesterday", "last night", "tomorrow", "next week", "later"]
+        .iter()
+        .any(|word| prompt.contains(word));
+    if current_activity && !other_time {
+        return true;
+    }
     [
         "screen",
         "screenshot",
@@ -705,9 +721,6 @@ fn asks_about_screen(prompt: &str) -> bool {
         "shown here",
         "this error",
         "fix this",
-        "what am i working on right now",
-        "what am i currently working on",
-        "what am i doing right now",
     ]
     .iter()
     .any(|phrase| prompt.contains(phrase))
@@ -1979,7 +1992,10 @@ mod tests {
         assert!(asks_about_screen("What am I working on right now?"));
         assert!(asks_about_screen("What am I currently working on?"));
         assert!(asks_about_screen("What am I doing right now?"));
+        assert!(asks_about_screen("what am i doing currently"));
+        assert!(asks_about_screen("What am I currently doing?"));
         assert!(!asks_about_screen("What was I working on yesterday?"));
+        assert!(!asks_about_screen("What am I doing tomorrow?"));
         assert!(!asks_about_screen("Remember that my dog's name is Max."));
         assert!(!asks_about_screen("What did I tell you about Max?"));
     }

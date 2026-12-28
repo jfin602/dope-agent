@@ -22,9 +22,10 @@ Rust validates the model's exact five-field JSON proposal, normalizes a short sl
 
 ## Follow-up: natural activity question and disk cleanup
 
-- The installed desktop previously sent “what am i working on right now” through ordinary Ask, which reproduced `Malformed Gemma tool call`. The screen-intent check now recognizes that wording and two close present-tense forms when Screen monitor is checked. A past-tense memory question remains on the ordinary path. This route has a source test; a successful live desktop answer is still pending.
-- Version `0.1.0-16b1b9b01579` was installed and both user services restarted. A separate ordinary text Ask succeeded against the loaded model after the restart. The exact activity question has not yet been retested through the desktop window because focus moved to another application during automated UI input.
-- Sixteen inactive installed versions were removed after checking links, mounts and process references. The active version and one rollback version remain. Root free space rose from about 1.5 GiB to 6.6 GiB. No source tree, memory database or model assets were removed.
+- The installed desktop previously sent “what am i working on right now” and then “what am i doing currently” through ordinary Ask, which reproduced `Malformed Gemma tool call`. The screen-intent check now recognizes present-tense activity questions when Screen monitor is checked. Past/future questions remain on the ordinary path. A source test covers these distinctions; a successful live desktop answer is still pending.
+- Tool-free requests now state that no tools are available and require plain-language answers from available evidence or an admission of uncertainty. This was added because the loaded Gemma model emitted native tool-call markup despite receiving no tool schema.
+- Version `0.1.0-7e0526f2a2e9` was installed and both user services restarted. An ordinary CLI Ask using the exact second wording succeeded against the loaded model without malformed-call failure; it correctly said that CLI text alone could not see the screen. The desktop visual path remains to be retested.
+- Seventeen inactive installed versions were removed across the two installs after checking links, mounts and process references. The active version and one rollback version, including their bundled speech assets, remain. Root free space rose from about 1.5 GiB to 6.6 GiB. No source tree or memory database was removed.
 
 ## Remaining gates
 

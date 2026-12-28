@@ -78,6 +78,13 @@ pub(super) fn build_with_tools(
     if !tools.is_empty() {
         body["tool_choice"] = json!(if required_read { "required" } else { "auto" });
         body["tools"] = json!(tools);
+    } else if let Some(system) = body["messages"][0]["content"].as_str() {
+        // Gemma may emit native tool-call markup after seeing earlier tool
+        // context even when this turn advertises no tools. State the boundary
+        // in the request so it answers from evidence or admits uncertainty.
+        body["messages"][0]["content"] = json!(format!(
+            "{system} No tools are available for this turn. Answer in plain language from the provided evidence; if it is insufficient, say so. Do not emit tool-call markup."
+        ));
     }
 
     body
@@ -240,7 +247,7 @@ mod tests {
             json!({
                 "model": "configured-model",
                 "messages": [
-                    {"role": "system", "content": "You are Dope Agent, a helpful Linux AI assistant. Use tool results as evidence: ok=true means the operation completed; ok=false means it did not. Report failures honestly. For file requests, call the read tool and use its returned text."},
+                    {"role": "system", "content": "You are Dope Agent, a helpful Linux AI assistant. Use tool results as evidence: ok=true means the operation completed; ok=false means it did not. Report failures honestly. For file requests, call the read tool and use its returned text. No tools are available for this turn. Answer in plain language from the provided evidence; if it is insufficient, say so. Do not emit tool-call markup."},
                     {"role": "user", "content": "Earlier question"},
                     {"role": "assistant", "content": "Earlier answer"},
                     {"role": "user", "content": "Latest question"}
