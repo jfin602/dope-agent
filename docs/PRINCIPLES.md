@@ -8,7 +8,7 @@ Voice is the primary interaction mode: summon, speak, hear an answer, interrupt,
 
 ## Memory
 
-One continuous assistant, no mandatory chat/session selection. Persistence is not recall: index and retrieve relevant evidence across time, distinguish unrelated topics, record provenance, handle corrections and deletion, and keep the active model context bounded. Do not confuse model-generated claims with facts. User controls storage and permissions. The sole memory/context authority is one SQLite hybrid document-relational engine; text, voice, opted-in desktop observations, knowledge and episodes use its common lifecycle. Continuous grounding means bounded event-driven awareness, not perpetual inference or unconsented recording. See [CONTEXT.md](CONTEXT.md).
+One continuous assistant, no mandatory chat/session selection. Persistence is not recall: index and retrieve relevant evidence across time, distinguish unrelated topics, record provenance, handle corrections and deletion, and keep the active model context bounded. Do not confuse model-generated claims with facts. User controls storage and permissions. The sole memory/context authority is one SQLite hybrid document-relational **engine implementation**, reused across physically isolated brains: general assistant and one per explicitly created project. Text, voice, opted-in desktop observations, knowledge and episodes use its common lifecycle within the selected brain; project memories never leak into general or other projects. Selecting a project also activates a learner-first Mentor Mode. See [PROJECTS.md](PROJECTS.md) and [MENTOR.md](MENTOR.md). Continuous grounding means bounded event-driven awareness, not perpetual inference or unconsented recording. See [CONTEXT.md](CONTEXT.md).
 
 ## Speed
 
@@ -26,7 +26,7 @@ A pet must animate **verified** capture, thinking, actual audio playback, approv
 
 ## Supporting invariants
 
-Local-first privacy, independent configurable providers/models/devices, user-controlled memory, explicit permissions, minimal complexity, and measured qualification support all four principles. No cloud speech fallback or always-on recording. Keep the Slint desktop client, existing Rust daemon and single per-user config/database home. Every new capability should advance at least one principle without unnecessarily harming the others.
+Local-first privacy, independent configurable providers/models/devices, user-controlled memory, explicit permissions, minimal complexity, and measured qualification support all four principles. No cloud speech fallback or always-on recording. Keep the Slint desktop client, existing Rust daemon and single per-user application home holding general configuration/database and private per-project brain databases. Every new capability should advance at least one principle without unnecessarily harming the others.
 
 The selected [bundled Balanced voice design](tasks/mvp4/bundled-balanced-voice.md) makes the installed daemon responsible for its own local speech runtime so speech does not require manual service setup. It preserves explicit microphone activation and an explicit choice for other local providers. This is a planned distribution change, not current installed behavior or proof that the separately configured reasoning model is ready.
 
