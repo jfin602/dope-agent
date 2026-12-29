@@ -1170,6 +1170,7 @@ fn ask_selected_inner(
         (messages, epoch)
     };
     let mut workspace_used = false;
+    let mut tool_used = false;
     let mut verified_diagnostic = None;
     let (answer, persistable) = if local_capabilities {
         (
@@ -1197,6 +1198,7 @@ fn ask_selected_inner(
                 cancelled,
                 reasoning: Some(&mut reasoning),
                 workspace_used: Some(&mut workspace_used),
+                tool_used: Some(&mut tool_used),
                 diagnostic_record: Some(&mut verified_diagnostic),
             },
             confirm,
@@ -1248,7 +1250,7 @@ fn ask_selected_inner(
         })?
     } else if persistable {
         if let Some(engine) = private_engine.as_mut() {
-            engine.commit_exchange(prompt, &answer, tool_turn)?;
+            engine.commit_exchange(prompt, &answer, tool_used)?;
             active_authority_epoch(config)?
         } else {
             let mut engine = config
@@ -1263,7 +1265,7 @@ fn ask_selected_inner(
                 .into());
             }
             engine
-                .commit_exchange(prompt, &answer, tool_turn)
+                .commit_exchange(prompt, &answer, tool_used)
                 .map_err(|error| io::Error::other(format!("Context commit failed: {error}")))?;
             engine.authority_epoch()
         }
@@ -1469,6 +1471,9 @@ struct AgentRun<'a, 'b> {
     cancelled: Option<&'a AtomicBool>,
     reasoning: Option<&'a mut ReasoningLease<'b>>,
     workspace_used: Option<&'a mut bool>,
+    /// Marks an exchange as tool-backed only after a real tool call, not merely
+    /// because optional project tools were advertised to the model.
+    tool_used: Option<&'a mut bool>,
     diagnostic_record: Option<&'a mut Option<VerifiedDiagnostic>>,
 }
 
@@ -1760,6 +1765,9 @@ fn run_agent_with_status(
                         checked.push(item);
                     }
                     let mut results = Vec::new();
+                    if let Some(used) = options.tool_used.as_deref_mut() {
+                        *used = true;
+                    }
                     for (call, item) in calls.iter().zip(checked) {
                         ensure_active(options.cancelled)?;
                         let result = match item {
@@ -1986,6 +1994,7 @@ fn run_agent(
             cancelled: None,
             reasoning: None,
             workspace_used: None,
+            tool_used: None,
             diagnostic_record: None,
         },
         confirm,
@@ -3692,6 +3701,59 @@ mod tests {
         );
         // Short fragments may be held until the final streamed reply is settled.
         provider.join().unwrap();
+    }
+
+    #[test]
+    fn selected_project_recall_keeps_a_turn_that_did_not_use_advertised_tools() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let parent = temp.path().join(".config");
+        fs::create_dir(&parent).unwrap();
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+        let root = temp.path().join("source");
+        fs::create_dir(&root).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        let registry = crate::projects::Registry::new(parent.join("dope-agent"));
+        let project = registry.create_existing("Study", &root).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut config = test_config(&listener);
+        config
+            .brains
+            .select_project(&registry, &project.id)
+            .unwrap();
+        let lease = config.brains.admit().unwrap();
+        config.engine = lease.engine.clone();
+        config.workspace_grant = lease.root_grant.clone();
+
+        let cue = "My study cue is build-first string-slice lifetimes";
+        let provider = thread::spawn(move || {
+            for round in 0..2 {
+                let (mut wire, _) = listener.accept().unwrap();
+                let body = mock_request(&mut wire);
+                if round == 1 {
+                    assert!(body.to_string().contains(cue), "{body}");
+                }
+                mock_response(&mut wire, "200 OK", &text_reply("acknowledged").to_string());
+            }
+        });
+        for prompt in [cue, "What was my study cue?"] {
+            assert_eq!(
+                ask_selected_context_outcome(
+                    &config,
+                    prompt,
+                    TurnSelection::default(),
+                    &mut |_| Ok(false),
+                )
+                .unwrap()
+                .text,
+                "acknowledged"
+            );
+        }
+        provider.join().unwrap();
+        let exchanges = config.engine.lock().unwrap().recent_exchanges().unwrap();
+        assert_eq!(exchanges.len(), 2);
+        assert!(!exchanges[0].tool_backed);
     }
 
     #[test]
