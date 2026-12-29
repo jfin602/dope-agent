@@ -10,7 +10,7 @@ The Mentor integration branch uses one SQLite-backed document-relational context
 
 ## Projects and automatic Mentor Mode (in progress)
 
-An optional [browserless Google Search AI Overview research tool](docs/tasks/mentor-mode/google-ai-overview-tool.md) is planned for Mentor teaching through a hosted JSON API. It is not implemented or enabled in this build.
+The [Mentor online research plan](docs/tasks/mentor-mode/google-ai-overview-tool.md) selects Playwright Core with Chrome Headless Shell as the lean browser bundle for a future permitted source. Google's Search robots instructions block the proposed automated AI Overview route. No browser or research tool is included in this build.
 
 A **Projects** button in the top header opens an in-window project selection page in the Mentor source branch where you can register an existing working directory or create a new project. Selecting a project automatically activates a learner-first **Mentor Mode** and replaces the header's "Dope Agent" title with the selected project name. Returning to General Assistant restores normal behavior. Each project gets a **separate physical SQLite `memory.db`** under `~/.config/dope-agent/projects/<stable-id>/`, isolated from all other projects and the existing general `~/.config/dope-agent/memory.db`. All brains use the same unified context-engine implementation; there is no automatic cross-project recall.
 
