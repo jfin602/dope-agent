@@ -421,10 +421,10 @@ pub(crate) fn canonical_source(path: &Path) -> io::Result<PathBuf> {
         ));
     }
     let metadata = fs::symlink_metadata(&root)?;
-    if !metadata.file_type().is_dir()
-        || metadata.uid() != unsafe { libc::geteuid() }
-        || metadata.mode() & 0o022 != 0
-    {
+    // A project is an existing working directory, not private agent storage.
+    // Group-writable source trees are valid when the current user owns the root;
+    // the separately stored project brain still requires private permissions.
+    if !metadata.file_type().is_dir() || metadata.uid() != unsafe { libc::geteuid() } {
         return Err(invalid("Project root must be a user-owned directory"));
     }
     Ok(root)
@@ -678,6 +678,35 @@ mod tests {
         assert_eq!(restarted.list().unwrap().projects.len(), 2);
         assert_eq!(fs::read(&a_database).unwrap(), before_list);
         assert_eq!(restarted.read(&a.id).unwrap().name, "Rust Lessons");
+    }
+
+    #[test]
+    fn group_writable_user_owned_source_is_accepted_without_relaxing_brain_privacy() {
+        let (_temp, registry, first, _second) = fixture();
+        fs::set_permissions(&first, fs::Permissions::from_mode(0o775)).unwrap();
+
+        let project = registry.create_existing("Group workspace", &first).unwrap();
+        assert_eq!(project.root, first);
+        assert_eq!(
+            fs::metadata(&first).unwrap().permissions().mode() & 0o777,
+            0o775
+        );
+        assert_eq!(
+            fs::metadata(registry.project_dir(&project.id))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::metadata(registry.project_dir(&project.id).join(DATABASE))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
     }
 
     #[test]
