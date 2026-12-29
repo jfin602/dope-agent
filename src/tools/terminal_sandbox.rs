@@ -8,7 +8,7 @@
 #![allow(dead_code)] // Task 08 has not connected this internal runner yet.
 
 use std::ffi::CStr;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::OsStringExt;
@@ -25,6 +25,106 @@ use std::time::{Duration, Instant};
 const BWRAP: &str = "/usr/bin/bwrap";
 const MAX_OUTPUT: usize = 64 * 1024;
 const MAX_DURATION: Duration = Duration::from_secs(120);
+const JOB_PIDS: &str = "32";
+const JOB_MEMORY_BYTES: &str = "1073741824";
+// Bubblewrap binds the pinned root after the host mount-table check. Recheck
+// inside its private mount namespace before any workspace-controlled program
+// starts, closing a host mount change during that setup interval.
+const MOUNT_GUARD: &str = r#"import os, sys
+with open('/proc/self/mountinfo', 'rb') as mounts:
+    if any(line.split()[4].startswith(b'/workspace/') for line in mounts):
+        os.write(2, b'Nested workspace mount denied before diagnostic\n')
+        os._exit(125)
+os.execv(sys.argv[1], sys.argv[1:])
+"#;
+
+/// One disposable cgroup bounds all descendants, including a hostile Cargo
+/// build script. The child joins before exec; no diagnostic can fork outside
+/// this per-job process and memory budget. An undelegated host fails closed.
+struct JobCgroup {
+    path: PathBuf,
+    procs: File,
+}
+
+impl JobCgroup {
+    fn create() -> io::Result<Self> {
+        let hierarchy = Path::new("/sys/fs/cgroup");
+        let membership = fs::read_to_string("/proc/self/cgroup")?;
+        let current = membership
+            .lines()
+            .find_map(|line| line.strip_prefix("0::/"))
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::Unsupported, "cgroup v2 is unavailable")
+            })?;
+        let parent = hierarchy
+            .join(current)
+            .parent()
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::Unsupported, "No delegated cgroup parent")
+            })?
+            .canonicalize()?;
+        if !parent.starts_with(hierarchy) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Cgroup parent escapes the unified hierarchy",
+            ));
+        }
+        let controllers = fs::read_to_string(parent.join("cgroup.subtree_control"))?;
+        if !controllers.split_whitespace().any(|item| item == "pids")
+            || !controllers.split_whitespace().any(|item| item == "memory")
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Per-job process and memory controllers are unavailable",
+            ));
+        }
+        let mut random = [0_u8; 16];
+        File::open("/dev/urandom")?.read_exact(&mut random)?;
+        let name = format!(
+            "dope-mentor-{}",
+            random
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>()
+        );
+        let path = parent.join(name);
+        fs::create_dir(&path)?;
+        let setup = (|| -> io::Result<File> {
+            fs::write(path.join("pids.max"), JOB_PIDS)?;
+            fs::write(path.join("memory.max"), JOB_MEMORY_BYTES)?;
+            fs::write(path.join("memory.swap.max"), "0")?;
+            OpenOptions::new()
+                .write(true)
+                .open(path.join("cgroup.procs"))
+        })();
+        match setup {
+            Ok(procs) => Ok(Self { path, procs }),
+            Err(error) => {
+                let _ = fs::remove_dir(&path);
+                Err(error)
+            }
+        }
+    }
+
+    fn kill(&self) -> io::Result<()> {
+        fs::write(self.path.join("cgroup.kill"), "1")
+    }
+}
+
+impl Drop for JobCgroup {
+    fn drop(&mut self) {
+        // PID-namespace cleanup normally empties the group. This also reaps
+        // any process that escaped the immediate bwrap parent on an error.
+        let _ = self.kill();
+        for _ in 0..100 {
+            if fs::remove_dir(&self.path).is_ok() {
+                return;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        tracing::warn!(path = %self.path.display(), "Sandbox cgroup cleanup did not finish");
+    }
+}
 
 /// A pinned root identity; the selected path cannot be swapped after this open.
 pub(crate) struct SandboxRoot {
@@ -136,6 +236,15 @@ impl SandboxToolchain {
                 ));
             }
         }
+        if !fs::symlink_metadata("/usr/bin/x86_64-linux-gnu-gcc-13")?
+            .file_type()
+            .is_file()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Qualified Rust linker is unavailable",
+            ));
+        }
         Ok(Self(root))
     }
 }
@@ -217,7 +326,7 @@ pub(crate) fn run(request: SandboxRequest<'_>) -> io::Result<SandboxResult> {
         sysroot.0.unchanged()?;
         reject_nested_mounts(&sysroot.0.path)?;
     }
-    run_contained(
+    let result = run_contained(
         request.operation_id,
         request.root,
         request.toolchain,
@@ -228,7 +337,14 @@ pub(crate) fn run(request: SandboxRequest<'_>) -> io::Result<SandboxResult> {
             output_cap: request.output_cap,
             cancelled: request.cancelled,
         },
-    )
+    )?;
+    if result.exit_code == Some(125) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Nested workspace mount appeared during sandbox setup",
+        ));
+    }
+    Ok(result)
 }
 
 struct SandboxLimits<'a> {
@@ -276,6 +392,9 @@ fn run_contained(
         "--setenv",
         "CARGO_TARGET_DIR",
         "/build",
+        "--setenv",
+        "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER",
+        "/usr/bin/x86_64-linux-gnu-gcc-13",
         "--setenv",
         "GIT_CONFIG_NOSYSTEM",
         "1",
@@ -341,7 +460,17 @@ fn run_contained(
         .arg("--seccomp")
         .arg(network_filter.as_raw_fd().to_string());
     command
-        .args(["--chdir", "/workspace", "--", program])
+        .args([
+            "--chdir",
+            "/workspace",
+            "--",
+            "/usr/bin/python3",
+            "-I",
+            "-S",
+            "-c",
+            MOUNT_GUARD,
+            program,
+        ])
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -351,12 +480,19 @@ fn run_contained(
     let root_fd = root.directory.as_raw_fd();
     let toolchain_fd = toolchain.map(|item| item.0.directory.as_raw_fd());
     let filter_fd = network_filter.as_raw_fd();
-    // RLIMIT_NPROC counts every process owned by this host UID, including the
-    // desktop and daemon. Reserve a small budget above the observed baseline.
+    // RLIMIT_NPROC remains a second ceiling. The cgroup below provides the
+    // actual per-job bound without counting unrelated owner processes.
     let process_limit = current_uid_tasks()?.saturating_add(64).min(4096);
+    let job_cgroup = JobCgroup::create()?;
+    let cgroup_fd = job_cgroup.procs.as_raw_fd();
     // File descriptors are the mount authority. Keep them through exec only for bwrap setup.
     unsafe {
         command.pre_exec(move || {
+            // "0" moves this child itself into the new cgroup before bwrap
+            // can exec or start any sandbox command.
+            if libc::write(cgroup_fd, b"0".as_ptr().cast(), 1) != 1 {
+                return Err(io::Error::last_os_error());
+            }
             // The daemon may hold private database and IPC descriptors. Mark every
             // inherited descriptor close-on-exec, then allow only bwrap's three
             // explicit setup inputs through the first exec.
@@ -423,13 +559,16 @@ fn run_contained(
         }
         thread::sleep(Duration::from_millis(10));
     };
+    // Close all descendant pipe writers even if bwrap's parent has already
+    // exited. The readers can then settle before the result is returned.
+    job_cgroup.kill()?;
     // A pipe still held open after the namespace init exits is a containment
     // failure. Never wait forever or return successful output in that state.
     let stdout = receive_output(stdout_reader)?;
     let stderr = receive_output(stderr_reader)?;
     Ok(SandboxResult {
         operation_id,
-        profile: "bubblewrap 0.9.0; readonly workspace; private pid/net/home/build/tmp; socket/connect seccomp deny".into(),
+        profile: "bubblewrap 0.9.0; per-job cgroup 32 tasks/1 GiB; readonly workspace; private pid/net/home/build/tmp; socket/connect seccomp deny".into(),
         exit_code: status.code(),
         signal: status.signal(),
         stdout,
@@ -928,6 +1067,43 @@ mod tests {
             "{}",
             String::from_utf8_lossy(&check.stderr)
         );
+
+        // Cargo runs user-controlled build scripts and tests. Confirm that
+        // both execute inside the same read-only, non-networked job sandbox.
+        let outside = fixture.path().join("outside-secret");
+        fs::write(&outside, "synthetic secret").unwrap();
+        let hostile = format!(
+            "fn main() {{ assert!(std::fs::read({:?}).is_err()); assert!(std::fs::OpenOptions::new().write(true).open(\"/workspace/README.md\").is_err()); assert!(std::net::TcpStream::connect(\"127.0.0.1:9\").is_err()); println!(\"cargo:warning=hostile build script contained\"); }}",
+            outside.to_str().unwrap()
+        );
+        fs::write(workspace.join("build.rs"), hostile).unwrap();
+        fs::write(
+            workspace.join("src/lib.rs"),
+            "#[test] fn hostile_test_is_contained() { assert!(std::fs::OpenOptions::new().write(true).open(\"/workspace/README.md\").is_err()); assert!(std::net::TcpStream::connect(\"127.0.0.1:9\").is_err()); }",
+        )
+        .unwrap();
+        let test = run(SandboxRequest {
+            operation_id: 11,
+            root: &root,
+            toolchain: Some(&toolchain),
+            diagnostic: Diagnostic::CargoTestLocked,
+            deadline: Instant::now() + Duration::from_secs(30),
+            output_cap: 4096,
+            cancelled: &cancelled,
+        })
+        .unwrap();
+        assert_eq!(
+            test.exit_code,
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&test.stderr)
+        );
+        assert!(String::from_utf8_lossy(&test.stderr).contains("hostile build script contained"));
+        assert_eq!(fs::read(&outside).unwrap(), b"synthetic secret");
+        assert_eq!(
+            fs::read(workspace.join("README.md")).unwrap(),
+            b"changed fixture\n"
+        );
     }
 
     #[test]
@@ -935,6 +1111,7 @@ mod tests {
         let fixture = tempfile::tempdir().unwrap();
         let workspace = fixture.path().join("workspace");
         fs::create_dir(&workspace).unwrap();
+        fs::create_dir(workspace.join("nested")).unwrap();
         let secret = fixture.path().join("host-secret");
         fs::write(&secret, "synthetic credential").unwrap();
         symlink(&secret, workspace.join("escape-link")).unwrap();
@@ -947,7 +1124,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port().to_string();
         let script = r#"
-import ctypes, os, socket, sys
+import ctypes, os, socket, subprocess, sys
 secret, port, inherited_fd = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
 checks = [not os.path.exists(secret), not os.path.exists('/workspace/escape-link')]
 checks.append(os.environ.get('DOPE_SANDBOX_TEST_SECRET') is None)
@@ -972,6 +1149,7 @@ for family, address in [(socket.AF_INET, ('127.0.0.1', port)), (socket.AF_UNIX, 
         checks.append(True)
 native = ctypes.CDLL(None, use_errno=True)
 checks.append(native.syscall(0x40000000 | 41, 1, 1, 0) == -1 and ctypes.get_errno() == 1)
+checks.append(subprocess.run(['/usr/bin/mount', '-t', 'tmpfs', 'tmpfs', '/workspace/nested'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode != 0)
 print('blocked' if all(checks) else 'ESCAPE')
 "#;
         let cancelled = AtomicBool::new(false);
@@ -1058,6 +1236,125 @@ time.sleep(30)
         .unwrap();
         assert_eq!(timeout.kind(), io::ErrorKind::TimedOut);
         assert_no_process_with_marker(&timeout_marker);
+    }
+
+    #[test]
+    fn fixture_job_cgroup_limits_forks_before_host_uid_limit() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = SandboxRoot::open(fixture.path()).unwrap();
+        let cancelled = AtomicBool::new(false);
+        let script = r#"
+import errno, os, signal, time
+children = []
+limited = False
+for _ in range(48):
+    try:
+        pid = os.fork()
+    except OSError as error:
+        limited = error.errno == errno.EAGAIN
+        break
+    if pid == 0:
+        time.sleep(5)
+        os._exit(0)
+    children.append(pid)
+for pid in children:
+    os.kill(pid, signal.SIGTERM)
+for pid in children:
+    os.waitpid(pid, 0)
+print(f'{int(limited)} {len(children)}')
+"#;
+        let result = run_contained(
+            10,
+            &root,
+            None,
+            "/usr/bin/python3",
+            &["-c", script],
+            SandboxLimits {
+                deadline: Instant::now() + Duration::from_secs(10),
+                output_cap: 1024,
+                cancelled: &cancelled,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            result.exit_code,
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let output = String::from_utf8(result.stdout).unwrap();
+        let mut values = output.split_whitespace();
+        assert_eq!(
+            values.next(),
+            Some("1"),
+            "fork pressure escaped job cap: {output}"
+        );
+        let children: usize = values.next().unwrap().parse().unwrap();
+        assert!(children < 32, "job created too many children: {children}");
+    }
+
+    #[test]
+    fn fixture_nested_mount_is_rejected_before_launch() {
+        if let Some(root) = std::env::var_os("DOPE_NESTED_MOUNT_FIXTURE") {
+            let error = reject_nested_mounts(Path::new(&root)).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+            let pinned = SandboxRoot::open(Path::new(&root)).unwrap();
+            let cancelled = AtomicBool::new(false);
+            let result = run_contained(
+                12,
+                &pinned,
+                None,
+                "/usr/bin/true",
+                &[],
+                SandboxLimits {
+                    deadline: Instant::now() + Duration::from_secs(5),
+                    output_cap: 1024,
+                    cancelled: &cancelled,
+                },
+            )
+            .unwrap();
+            assert_eq!(result.exit_code, Some(125));
+            assert_eq!(
+                result.stderr,
+                b"Nested workspace mount denied before diagnostic\n"
+            );
+            return;
+        }
+        let fixture = tempfile::tempdir().unwrap();
+        let nested = fixture.path().join("nested");
+        fs::create_dir(&nested).unwrap();
+        let program = std::env::current_exe().unwrap();
+        let script = r#"
+import os, subprocess, sys
+root, nested, test_binary = sys.argv[1:]
+subprocess.run(['/usr/bin/mount', '-t', 'tmpfs', '-o', 'size=1048576', 'tmpfs', nested], check=True)
+environment = os.environ.copy()
+environment['DOPE_NESTED_MOUNT_FIXTURE'] = root
+result = subprocess.run([test_binary, '--exact', 'tools::terminal_sandbox::tests::fixture_nested_mount_is_rejected_before_launch', '--nocapture'], env=environment)
+sys.exit(result.returncode)
+"#;
+        let result = Command::new("/usr/bin/unshare")
+            .args([
+                "--user",
+                "--map-root-user",
+                "--mount",
+                "--propagation",
+                "private",
+                "/usr/bin/python3",
+                "-c",
+                script,
+            ])
+            .arg(fixture.path())
+            .arg(&nested)
+            .arg(program)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "nested mount fixture failed: {} {}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
     }
 
     #[test]
