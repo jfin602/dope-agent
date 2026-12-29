@@ -1104,7 +1104,8 @@ export component AssistantWindow inherits Window {
             VerticalLayout {
                 width: parent.width - 8px;
                 spacing: 6px;
-                CheckBox { text: "Memory enabled"; checked <=> root.settings-memory-enabled; }
+                CheckBox { text: "Save General memory"; checked <=> root.settings-memory-enabled; }
+                Text { text: "Project brains are saved separately when you create them."; color: #b4b4ae; font-size: 11px; height: 28px; wrap: word-wrap; }
                 CheckBox { text: "Private next question"; checked <=> root.private-next; }
                 CheckBox { text: "Screen monitor"; checked <=> root.settings-screen-enabled; }
                 SettingsTextField { label: "Screen capture interval (seconds)"; value <=> root.settings-screen-capture-interval; }

@@ -29,6 +29,8 @@ const JOB_PIDS: &str = "32";
 const JOB_MEMORY_BYTES: &str = "1073741824";
 pub(crate) const PROFILE: &str = "bubblewrap 0.9.0; per-job cgroup 32 tasks/1 GiB; readonly workspace; private pid/net/home/build/tmp; socket/connect seccomp deny";
 
+type LaunchGate<'a> = dyn Fn(&mut Command) -> io::Result<Child> + 'a;
+
 #[cfg(test)]
 static JOB_START_OBSERVER: Mutex<Option<(PathBuf, mpsc::Sender<()>)>> = Mutex::new(None);
 
@@ -333,6 +335,9 @@ pub(crate) struct SandboxRequest<'a> {
     pub(crate) deadline: Instant,
     pub(crate) output_cap: usize,
     pub(crate) cancelled: &'a AtomicBool,
+    /// Optional daemon scope gate, held through the actual child spawn.
+    /// Fixture callers without a router use the runner's own checks.
+    pub(crate) launch_gate: Option<&'a LaunchGate<'a>>,
 }
 
 pub(crate) struct SandboxResult {
@@ -400,6 +405,7 @@ pub(crate) fn run(request: SandboxRequest<'_>) -> io::Result<SandboxResult> {
             deadline: request.deadline,
             output_cap: request.output_cap,
             cancelled: request.cancelled,
+            launch_gate: request.launch_gate,
         },
     )?;
     if result.exit_code == Some(125) {
@@ -415,6 +421,7 @@ struct SandboxLimits<'a> {
     deadline: Instant,
     output_cap: usize,
     cancelled: &'a AtomicBool,
+    launch_gate: Option<&'a LaunchGate<'a>>,
 }
 
 fn run_contained(
@@ -429,6 +436,7 @@ fn run_contained(
         deadline,
         output_cap,
         cancelled,
+        launch_gate,
     } = limits;
     let started = Instant::now();
     let network_filter = deny_socket_connections()?;
@@ -587,7 +595,12 @@ fn run_contained(
         });
     }
     check_ready(deadline, cancelled)?;
-    let mut child = ChildGuard(command.spawn()?);
+    // The final grant check and spawn share one router lock. Revocation that
+    // wins this lock prevents a child; revocation afterward cancels its job.
+    let mut child = ChildGuard(match launch_gate {
+        Some(gate) => gate(&mut command)?,
+        None => command.spawn()?,
+    });
     #[cfg(test)]
     if let Ok(mut observer) = JOB_START_OBSERVER.lock()
         && observer
@@ -1062,6 +1075,7 @@ mod tests {
             deadline: Instant::now() + Duration::from_secs(10),
             output_cap: 4096,
             cancelled: &cancelled,
+            launch_gate: None,
         })
         .unwrap();
         assert_eq!(
@@ -1106,6 +1120,7 @@ mod tests {
             deadline: Instant::now() + Duration::from_secs(10),
             output_cap: 4096,
             cancelled: &cancelled,
+            launch_gate: None,
         })
         .unwrap();
         assert_eq!(diff.exit_code, Some(0));
@@ -1120,6 +1135,7 @@ mod tests {
             deadline: Instant::now() + Duration::from_secs(10),
             output_cap: 4096,
             cancelled: &cancelled,
+            launch_gate: None,
         })
         .unwrap();
         assert_eq!(
@@ -1151,6 +1167,7 @@ mod tests {
             deadline: Instant::now() + Duration::from_secs(30),
             output_cap: 4096,
             cancelled: &cancelled,
+            launch_gate: None,
         })
         .unwrap();
         assert_eq!(
@@ -1182,6 +1199,7 @@ mod tests {
             deadline: Instant::now() + Duration::from_secs(30),
             output_cap: 4096,
             cancelled: &cancelled,
+            launch_gate: None,
         })
         .unwrap();
         assert_eq!(
@@ -1261,6 +1279,7 @@ print('blocked' if all(checks) else 'ESCAPE')
                 deadline: Instant::now() + Duration::from_secs(10),
                 output_cap: 4096,
                 cancelled: &cancelled,
+                launch_gate: None,
             },
         )
         .unwrap();
@@ -1294,6 +1313,7 @@ print('blocked' if all(checks) else 'ESCAPE')
                 deadline: Instant::now() + Duration::from_secs(10),
                 output_cap: 1024,
                 cancelled: &cancelled,
+                launch_gate: None,
             },
         )
         .unwrap();
@@ -1322,6 +1342,7 @@ time.sleep(30)
                 deadline: Instant::now() + Duration::from_secs(1),
                 output_cap: 1024,
                 cancelled: &cancelled,
+                launch_gate: None,
             },
         )
         .err()
@@ -1365,6 +1386,7 @@ print(f'{int(limited)} {len(children)}')
                 deadline: Instant::now() + Duration::from_secs(10),
                 output_cap: 1024,
                 cancelled: &cancelled,
+                launch_gate: None,
             },
         )
         .unwrap();
@@ -1402,6 +1424,7 @@ print(f'{int(limited)} {len(children)}')
                     deadline: Instant::now() + Duration::from_secs(5),
                     output_cap: 1024,
                     cancelled: &cancelled,
+                    launch_gate: None,
                 },
             )
             .unwrap();
@@ -1484,6 +1507,7 @@ print('spawned', flush=True)
                 deadline: Instant::now() + Duration::from_secs(3),
                 output_cap: 1024,
                 cancelled: &cancelled,
+                launch_gate: None,
             },
         )
         .unwrap();
@@ -1519,6 +1543,7 @@ print('spawned', flush=True)
                 deadline: Instant::now() + Duration::from_secs(3),
                 output_cap: 1024,
                 cancelled: &cancellation,
+                launch_gate: None,
             },
         )
         .err()

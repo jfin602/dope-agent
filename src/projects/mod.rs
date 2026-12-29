@@ -730,12 +730,19 @@ mod tests {
         fs::write(&source_file, "owner source").unwrap();
         let a = registry.create_existing("A", &first).unwrap();
         let b = registry.create_existing("B", &second).unwrap();
+        let general = registry.agent_home.join(DATABASE);
+        fs::write(&general, b"unrelated general bytes").unwrap();
+        fs::set_permissions(&general, fs::Permissions::from_mode(0o600)).unwrap();
+        let general_before = fs::read(&general).unwrap();
+        let b_path = registry.project_dir(&b.id).join(DATABASE);
+        let b_before = fs::read(&b_path).unwrap();
         assert!(registry.delete_brain(&a.id).is_err());
         registry.set_active(&a.id, false).unwrap();
         registry.delete_brain(&a.id).unwrap();
         assert!(!registry.project_dir(&a.id).exists());
         assert_eq!(fs::read_to_string(source_file).unwrap(), "owner source");
-        assert!(registry.project_dir(&b.id).join(DATABASE).exists());
+        assert_eq!(fs::read(&b_path).unwrap(), b_before);
+        assert_eq!(fs::read(&general).unwrap(), general_before);
         assert_eq!(registry.list().unwrap().projects.len(), 1);
     }
 

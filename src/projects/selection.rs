@@ -445,6 +445,7 @@ mod tests {
     use super::*;
     use std::fs;
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    use std::time::{Duration, Instant};
 
     fn fixture() -> (
         tempfile::TempDir,
@@ -587,5 +588,75 @@ mod tests {
         fs::rename(&b.root, &moved).unwrap();
         assert!(router.select_project(&registry, &b.id).is_err());
         assert_eq!(router.status().unwrap().0, BrainId::General);
+    }
+
+    #[test]
+    fn selecting_v9_project_upgrades_only_its_brain() {
+        let (_temp, registry, a, b, router) = fixture();
+        let a_path = registry.database_path(&a.id).unwrap();
+        let b_path = registry.database_path(&b.id).unwrap();
+        let a_before = fs::read(&a_path).unwrap();
+        let connection = rusqlite::Connection::open(&b_path).unwrap();
+        connection.execute_batch("PRAGMA user_version = 9").unwrap();
+        drop(connection);
+
+        router.select_project(&registry, &b.id).unwrap();
+        assert_eq!(router.status().unwrap().0, BrainId::Project(b.id.clone()));
+        assert_eq!(
+            router
+                .admit()
+                .unwrap()
+                .engine
+                .lock()
+                .unwrap()
+                .recent_exchanges()
+                .unwrap()[0]
+                .request,
+            "amber clock"
+        );
+        let version: i64 = rusqlite::Connection::open(&b_path)
+            .unwrap()
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 10);
+        assert_eq!(fs::read(&a_path).unwrap(), a_before);
+    }
+
+    #[test]
+    fn revoke_at_sandbox_launch_gate_starts_no_diagnostic_child() {
+        use crate::tools::terminal_sandbox::{self, Diagnostic, SandboxRequest};
+
+        let (_temp, registry, project, _other, router) = fixture();
+        router.select_project(&registry, &project.id).unwrap();
+        let brain = BrainId::Project(project.id.clone());
+        let epoch = router
+            .enable_terminal(&brain, router.status().unwrap().2)
+            .unwrap();
+        let lease = router.admit().unwrap();
+        let grant = lease.terminal_grant.as_ref().unwrap();
+        let cancelled = AtomicBool::new(false);
+        let spawned = AtomicBool::new(false);
+        // The preflight may run, but revocation wins immediately before the
+        // only path that can spawn the diagnostic's bwrap child.
+        let launch = |command: &mut std::process::Command| {
+            router.revoke_terminal(&brain, epoch)?;
+            grant.with_current(&router, || {
+                spawned.store(true, Ordering::Release);
+                command.spawn()
+            })
+        };
+        let result = terminal_sandbox::run(SandboxRequest {
+            operation_id: 712,
+            root: &grant.root,
+            toolchain: None,
+            diagnostic: Diagnostic::GitStatus,
+            deadline: Instant::now() + Duration::from_secs(15),
+            output_cap: 1024,
+            cancelled: &cancelled,
+            launch_gate: Some(&launch),
+        });
+        assert!(result.is_err());
+        assert!(!spawned.load(Ordering::Acquire));
+        assert!(grant.revoked.load(Ordering::Acquire));
     }
 }

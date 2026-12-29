@@ -2194,6 +2194,7 @@ fn request_stream_at_with_status(
     let turn_id = match command {
         Request::AskStream { turn_id, .. }
         | Request::PrivateAskStream { turn_id, .. }
+        | Request::ScopedAskStream { turn_id, .. }
         | Request::GroundedAskStream { turn_id, .. } => turn_id,
         _ => {
             return Err(io::Error::new(
@@ -3854,7 +3855,7 @@ mod tests {
         let endpoint = format!("http://{}/v1/chat/completions", model.local_addr().unwrap());
         let provider = thread::spawn(move || {
             let mut bodies = Vec::new();
-            for _ in 0..3 {
+            for round in 0..5 {
                 let (mut wire, _) = model.accept().unwrap();
                 wire.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
                 let mut reader = BufReader::new(wire.try_clone().unwrap());
@@ -3875,8 +3876,13 @@ mod tests {
                 let mut body = vec![0; length];
                 reader.read_exact(&mut body).unwrap();
                 bodies.push(String::from_utf8(body).unwrap());
-                let response = r#"{"choices":[{"message":{"content":"fixture answer"}}]}"#;
-                write!(wire, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len()).unwrap();
+                if round == 4 {
+                    let response = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"fixture answer\"}}]}\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+                    write!(wire, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len()).unwrap();
+                } else {
+                    let response = r#"{"choices":[{"message":{"content":"fixture answer"}}]}"#;
+                    write!(wire, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len()).unwrap();
+                }
             }
             bodies
         });
@@ -3932,6 +3938,13 @@ mod tests {
                     prompt: "What is the landmark?".into(), read_path: None, write_path: None,
                     model: None, image_path: None, private: false,
                 }), Response::Message { text } if text == "fixture answer"));
+            if project.id == projects[0].id {
+                assert!(matches!(server.request(&Request::ScopedAsk {
+                    brain: BrainId::Project(project.id.clone()), epoch,
+                    prompt: "Private lighthouse question".into(), read_path: None, write_path: None,
+                    model: None, image_path: None, private: true,
+                }), Response::Message { text } if text == "fixture answer"));
+            }
         }
         router.select_general().unwrap();
         assert!(matches!(server.request(&Request::ScopedAsk {
@@ -3939,18 +3952,42 @@ mod tests {
                 prompt: "What is the landmark?".into(), read_path: None, write_path: None,
                 model: None, image_path: None, private: false,
             }), Response::Message { text } if text == "fixture answer"));
+        // Returning to A must restore only A's working context and learning
+        // evidence, even after B and General used the same daemon and model.
+        router.select_project(&registry, &projects[0].id).unwrap();
+        let streamed = request_stream_at_with_approval(
+            &Request::ScopedAskStream {
+                brain: BrainId::Project(projects[0].id.clone()),
+                epoch: router.status().unwrap().2,
+                turn_id: 91_004,
+                prompt: "What is the landmark?".into(),
+                read_path: None,
+                write_path: None,
+                model: None,
+                image_path: None,
+                private: false,
+            },
+            &server.socket.path,
+            &mut |_, _| panic!("No action expected"),
+            &mut |_| Ok(()),
+        )
+        .unwrap();
+        assert!(matches!(streamed, Response::Message { text } if text == "fixture answer"));
         let bodies = provider.join().unwrap();
         for (index, expected) in [
             "ALPHA_CYPRESS_TOKEN",
+            "Private lighthouse question",
             "BETA_COBALT_TOKEN",
             "GAMMA_SILVER_TOKEN",
+            "ALPHA_CYPRESS_TOKEN",
         ]
         .iter()
         .enumerate()
         {
             let request: serde_json::Value = serde_json::from_str(&bodies[index]).unwrap();
+            assert_eq!(request["stream"], index == 4);
             let system = request["messages"][0]["content"].as_str().unwrap();
-            if index < 2 {
+            if index != 3 {
                 assert!(system.contains("learner-first mentor"));
             } else {
                 assert!(!system.contains("learner-first mentor"));
@@ -3960,8 +3997,11 @@ mod tests {
                 "request {index}: {}",
                 bodies[index]
             );
-            if index < 2 {
+            if index != 1 && index != 3 {
                 assert!(bodies[index].contains(&format!("landmark learning {expected}")));
+            }
+            if index == 1 {
+                assert!(!bodies[index].contains("ALPHA_CYPRESS_TOKEN"));
             }
             for other in [
                 "ALPHA_CYPRESS_TOKEN",
@@ -3981,8 +4021,11 @@ mod tests {
                     .unwrap()
                     .recent_exchanges()
                     .unwrap();
-            assert_eq!(saved.len(), 2);
-            assert_eq!(saved[1].request, "What is the landmark?");
+            assert_eq!(
+                saved.len(),
+                if project.id == projects[0].id { 3 } else { 2 }
+            );
+            assert_eq!(saved.last().unwrap().request, "What is the landmark?");
         }
     }
 

@@ -1374,6 +1374,19 @@ fn run_diagnostic(
     };
     let combined = AtomicBool::new(false);
     let finished = AtomicBool::new(false);
+    let launch = |command: &mut std::process::Command| {
+        grant.with_current(&config.brains, || {
+            if combined.load(Ordering::Acquire)
+                || turn_cancelled.is_some_and(|flag| flag.load(Ordering::Acquire))
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "Turn stopped before diagnostic launch",
+                ));
+            }
+            command.spawn()
+        })
+    };
     let result = std::thread::scope(|scope| {
         scope.spawn(|| {
             while !finished.load(Ordering::Acquire) {
@@ -1399,6 +1412,7 @@ fn run_diagnostic(
                 },
             output_cap: 3072,
             cancelled: &combined,
+            launch_gate: Some(&launch),
         });
         finished.store(true, Ordering::Release);
         result

@@ -72,6 +72,15 @@ fn apply_status(
         // A second desktop or CLI can switch brains. Discard pending UI
         // callbacks before showing a new title, and never display old rows or
         // an old answer under the new project's name.
+        let request_active = matches!(
+            ui.get_inference_state().as_str(),
+            "processing" | "approval" | "settling"
+        );
+        if request_active {
+            // An approval may be waiting in the desktop worker. Deny it now
+            // so it does not keep the old brain leased until its timeout.
+            ui.invoke_deny_action();
+        }
         turns.fetch_add(1, Ordering::AcqRel);
         memory.fetch_add(1, Ordering::AcqRel);
         if !matches!(ui.get_voice_state().as_str(), "idle" | "error") {
@@ -93,6 +102,11 @@ fn apply_status(
         ui.set_reply("".into());
         ui.set_provisional_reply("".into());
         ui.set_request_progress("".into());
+        ui.set_approval_summary("".into());
+        if request_active {
+            ui.set_inference_state("error".into());
+            ui.set_status("Project scope changed; the previous answer was discarded.".into());
+        }
     }
     ui.set_active_brain_id(project_id.into());
     ui.set_active_brain_epoch(epoch.to_string().into());
@@ -141,6 +155,13 @@ fn mark_status_unavailable(
     // A disconnected or unhealthy daemon cannot attest to the currently
     // selected brain. Keep old text out of later callbacks until it can.
     if ui.get_brain_known() {
+        let request_active = matches!(
+            ui.get_inference_state().as_str(),
+            "processing" | "approval" | "settling"
+        );
+        if request_active {
+            ui.invoke_deny_action();
+        }
         turns.fetch_add(1, Ordering::AcqRel);
         memory.fetch_add(1, Ordering::AcqRel);
         if !matches!(ui.get_voice_state().as_str(), "idle" | "error") {
@@ -149,6 +170,12 @@ fn mark_status_unavailable(
         ui.set_memory_rows(ModelRc::new(VecModel::<MemoryRow>::from(Vec::new())));
         ui.set_memory_busy(false);
         ui.set_memory_confirming(false);
+        ui.set_request_progress("".into());
+        ui.set_provisional_reply("".into());
+        ui.set_approval_summary("".into());
+        if request_active {
+            ui.set_inference_state("error".into());
+        }
     }
     ui.set_brain_known(false);
     ui.set_project_terminal_enabled(false);
