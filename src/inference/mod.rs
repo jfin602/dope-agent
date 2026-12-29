@@ -1058,12 +1058,21 @@ fn ask_selected_inner(
     }
     let (inspect_enabled, open_enabled) = tool_relevance(prompt);
     let workspace_enabled = config.workspace_grant.is_some() && !local_capabilities;
+    let terminal_enabled = workspace_enabled && config.terminal_grant.is_some();
+    if terminal_enabled {
+        config
+            .terminal_grant
+            .as_ref()
+            .expect("terminal enabled")
+            .check(&config.brains)?;
+    }
     let tool_turn = !local_capabilities
         && (grant.is_some()
             || write_path.is_some()
             || inspect_enabled
             || open_enabled
-            || workspace_enabled);
+            || workspace_enabled
+            || terminal_enabled);
     let (messages, snapshot_epoch) = {
         let (projection, recent_activity, derived, epoch) = match private_engine.as_ref() {
             Some(engine) => (
@@ -1120,6 +1129,9 @@ fn ask_selected_inner(
         }
         if workspace_enabled {
             possible_tools.extend(["workspace_read", "workspace_list"]);
+        }
+        if terminal_enabled {
+            possible_tools.push("diagnostic");
         }
         if inspect_enabled {
             possible_tools.push("inspect");
@@ -1195,6 +1207,9 @@ fn ask_selected_inner(
             format!("Turn cancelled before completion. {actions}"),
         )
         .into());
+    }
+    if let Some(grant) = &config.terminal_grant {
+        grant.check(&config.brains)?;
     }
     // File bytes and grounded answers can quote private source. Keep the
     // complete tool-backed exchange transient until a separate explicit
@@ -1305,11 +1320,83 @@ fn file_open_request(prompt: &str) -> bool {
 const MAX_TOOL_ROUNDS: usize = 4;
 const MAX_TOOL_CALLS: usize = 8;
 const MAX_ARGUMENT_BYTES: usize = 8192;
+static NEXT_DIAGNOSTIC_ID: AtomicU64 = AtomicU64::new(1);
+
+/// The runner accepts one cancellation flag. A short-lived watcher combines
+/// Stop with grant revocation without giving either authority to the model.
+fn run_diagnostic(
+    config: &AgentConfig,
+    diagnostic: crate::tools::terminal_sandbox::Diagnostic,
+    turn_cancelled: Option<&AtomicBool>,
+) -> io::Result<serde_json::Value> {
+    use crate::tools::terminal_sandbox::{self, SandboxRequest, SandboxToolchain};
+    use std::time::{Duration, Instant};
+
+    let grant = config.terminal_grant.as_ref().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::PermissionDenied, "Terminal is not enabled")
+    })?;
+    grant.check(&config.brains)?;
+    let toolchain = if diagnostic.argv().0.starts_with("/toolchain/") {
+        Some(SandboxToolchain::discover()?)
+    } else {
+        None
+    };
+    let combined = AtomicBool::new(false);
+    let finished = AtomicBool::new(false);
+    let result = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while !finished.load(Ordering::Acquire) {
+                if grant.check(&config.brains).is_err()
+                    || turn_cancelled.is_some_and(|flag| flag.load(Ordering::Acquire))
+                {
+                    combined.store(true, Ordering::Release);
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+        let result = terminal_sandbox::run(SandboxRequest {
+            operation_id: NEXT_DIAGNOSTIC_ID.fetch_add(1, Ordering::Relaxed),
+            root: &grant.root,
+            toolchain: toolchain.as_ref(),
+            diagnostic,
+            deadline: Instant::now()
+                + if toolchain.is_some() {
+                    Duration::from_secs(60)
+                } else {
+                    Duration::from_secs(15)
+                },
+            output_cap: 3072,
+            cancelled: &combined,
+        });
+        finished.store(true, Ordering::Release);
+        result
+    })?;
+    grant.check(&config.brains)?;
+    if turn_cancelled.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "Turn stopped during diagnostic",
+        ));
+    }
+    Ok(serde_json::json!({
+        "ok":result.exit_code == Some(0),
+        "operation_id":result.operation_id,
+        "exit_code":result.exit_code,
+        "signal":result.signal,
+        "stdout":String::from_utf8_lossy(&result.stdout),
+        "stderr":String::from_utf8_lossy(&result.stderr),
+        "truncated":result.truncated,
+        "elapsed_ms":result.elapsed.as_millis(),
+        "profile":result.profile,
+    }))
+}
 
 enum CheckedCall {
     Read(String),
     WorkspaceRead(String),
     WorkspaceList(String),
+    Diagnostic(crate::tools::terminal_sandbox::Diagnostic),
     Inspect(crate::tools::inspect::Topic),
     Open(crate::tools::open::Destination, String),
     Write(crate::tools::write::Proposal, String),
@@ -1381,6 +1468,7 @@ fn run_agent_with_status(
     let mut calls_used = 0;
     let mut read_succeeded = false;
     let mut write_attempted = false;
+    let mut diagnostic_attempted = false;
     let mut workspace_operations = 0;
     let mut workspace_deadline = None;
     let mut action_outcomes = Vec::new();
@@ -1388,6 +1476,7 @@ fn run_agent_with_status(
     let deadline = std::time::Instant::now() + recovery::TURN_TIMEOUT;
     let final_only = grant.is_some()
         || config.workspace_grant.is_some()
+        || config.terminal_grant.is_some()
         || write_path.is_some()
         || inspect_enabled
         || open_enabled;
@@ -1396,6 +1485,9 @@ fn run_agent_with_status(
     let run = (|| -> AgentResult<String> {
         loop {
             ensure_active(options.cancelled)?;
+            if let Some(grant) = &config.terminal_grant {
+                grant.check(&config.brains)?;
+            }
             let mut enabled = Vec::new();
             if grant.is_some() && !read_succeeded {
                 enabled.push("read");
@@ -1404,6 +1496,9 @@ fn run_agent_with_status(
                 && workspace_operations < crate::tools::workspace_read::MAX_OPERATIONS
             {
                 enabled.extend(["workspace_read", "workspace_list"]);
+            }
+            if config.terminal_grant.is_some() && !diagnostic_attempted {
+                enabled.push("diagnostic");
             }
             let after_required_read = grant.is_none() || read_succeeded;
             if inspect_enabled && after_required_read {
@@ -1522,6 +1617,7 @@ fn run_agent_with_status(
                     let mut checked = Vec::new();
                     let mut writes_in_round = 0;
                     let mut workspace_in_round = 0;
+                    let mut diagnostics_in_round = 0;
                     for call in &calls {
                         if !call.has_valid_shape()
                             || call.arguments().len() > MAX_ARGUMENT_BYTES
@@ -1552,6 +1648,16 @@ fn run_agent_with_status(
                                 .into());
                             }
                         }
+                        if call.name() == "diagnostic" {
+                            diagnostics_in_round += 1;
+                            if diagnostic_attempted || diagnostics_in_round > 1 {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    "Only one diagnostic is allowed per turn",
+                                )
+                                .into());
+                            }
+                        }
                         let item = match call.name() {
                             "read" => CheckedCall::Read(
                                 grant
@@ -1564,6 +1670,11 @@ fn run_agent_with_status(
                             ),
                             "workspace_list" => CheckedCall::WorkspaceList(
                                 crate::tools::workspace_read::parse(call.arguments(), true)?,
+                            ),
+                            "diagnostic" => CheckedCall::Diagnostic(
+                                crate::tools::terminal_sandbox::Diagnostic::parse(
+                                    call.arguments(),
+                                )?,
                             ),
                             "inspect" => CheckedCall::Inspect(crate::tools::inspect::parse(
                                 call.arguments(),
@@ -1638,6 +1749,43 @@ fn run_agent_with_status(
                                 )?;
                                 serde_json::json!({"ok":true,"path":path,"entries":entries,"truncated":truncated})
                             }
+                            CheckedCall::Diagnostic(diagnostic) => {
+                                diagnostic_attempted = true;
+                                if let Some(used) = options.workspace_used.as_deref_mut() {
+                                    *used = true;
+                                }
+                                let terminal =
+                                    config.terminal_grant.as_ref().expect("diagnostic enabled");
+                                terminal.check(&config.brains)?;
+                                let (executable, argv) = diagnostic.argv();
+                                let summary = format!(
+                                    "Run {} {} for project {:?} at {} in the offline read-only sandbox? Cargo may create temporary build files inside the sandbox; source files are mounted read-only",
+                                    executable,
+                                    argv.join(" "),
+                                    terminal.brain,
+                                    config
+                                        .workspace_grant
+                                        .as_ref()
+                                        .expect("project read grant")
+                                        .root
+                                        .display()
+                                );
+                                if confirm(&summary)? {
+                                    ensure_active(options.cancelled)?;
+                                    terminal.check(&config.brains)?;
+                                    match run_diagnostic(config, diagnostic, options.cancelled) {
+                                        Ok(result) => result,
+                                        Err(error) => {
+                                            terminal.check(&config.brains)?;
+                                            ensure_active(options.cancelled)?;
+                                            serde_json::json!({"ok":false,"error":error.to_string()})
+                                        }
+                                    }
+                                } else {
+                                    terminal.check(&config.brains)?;
+                                    serde_json::json!({"ok":false,"error":"User denied or approval expired"})
+                                }
+                            }
                             CheckedCall::Inspect(topic) => {
                                 serde_json::json!({"ok":true,"data":crate::tools::inspect::execute_topic(topic)?})
                             }
@@ -1677,19 +1825,28 @@ fn run_agent_with_status(
                             }
                         };
                         let content = result.to_string();
-                        if matches!(call.name(), "open" | "write") {
-                            let ok = result["ok"] == true;
-                            action_failed |= !ok;
-                            let detail = if ok {
-                                &result["message"]
+                        if matches!(call.name(), "open" | "write" | "diagnostic") {
+                            if call.name() == "diagnostic" {
+                                if let Some(exit) = result["exit_code"].as_i64() {
+                                    action_outcomes
+                                        .push(format!("diagnostic: executed; exit {exit}"));
+                                } else if let Some(signal) = result["signal"].as_i64() {
+                                    action_outcomes
+                                        .push(format!("diagnostic: stopped by signal {signal}"));
+                                } else {
+                                    action_failed = true;
+                                    action_outcomes.push("diagnostic: not executed".into());
+                                }
                             } else {
-                                &result["error"]
-                            };
-                            action_outcomes.push(format!(
-                                "{}: {}",
-                                call.name(),
-                                detail.as_str().unwrap_or("Unknown outcome")
-                            ));
+                                let ok = result["ok"] == true;
+                                action_failed |= !ok;
+                                let detail = if ok {
+                                    result["message"].as_str().unwrap_or("completed")
+                                } else {
+                                    result["error"].as_str().unwrap_or("failed")
+                                };
+                                action_outcomes.push(format!("{}: {}", call.name(), detail));
+                            }
                         }
                         if content.len() > 8192 {
                             return Err(io::Error::new(
@@ -2039,6 +2196,7 @@ mod tests {
             memory_path: std::path::PathBuf::from("/nonexistent/unused-memory.db"),
             emission_fence: Arc::new(Mutex::new(())),
             workspace_grant: None,
+            terminal_grant: None,
             brains: crate::projects::selection::BrainRouter::new(engine.clone()).unwrap(),
             engine,
             reasoning: Arc::new(coordinator::ReasoningCoordinator::new()),
@@ -3619,6 +3777,7 @@ mod tests {
             memory_path: std::path::PathBuf::from("/nonexistent/unused-memory.db"),
             emission_fence: Arc::new(Mutex::new(())),
             workspace_grant: None,
+            terminal_grant: None,
             brains: crate::projects::selection::BrainRouter::new(engine.clone()).unwrap(),
             engine,
             reasoning: Arc::new(coordinator::ReasoningCoordinator::new()),
@@ -3820,6 +3979,7 @@ mod tests {
             memory_path: std::path::PathBuf::from("/nonexistent/unused-memory.db"),
             emission_fence: Arc::new(Mutex::new(())),
             workspace_grant: None,
+            terminal_grant: None,
             brains: crate::projects::selection::BrainRouter::new(engine.clone()).unwrap(),
             engine,
             reasoning: Arc::new(coordinator::ReasoningCoordinator::new()),

@@ -7,10 +7,12 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, Read};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::context::engine::ContextEngine;
 use crate::protocol::BrainId;
+use crate::tools::terminal_sandbox::{self, SandboxRoot};
 
 use super::{Project, Registry, canonical_source};
 
@@ -72,6 +74,43 @@ struct SelectionState {
     general: Arc<Mutex<ContextEngine>>,
     project_engines: HashMap<String, Arc<Mutex<ContextEngine>>>,
     root_grant: Option<Arc<RootGrant>>,
+    terminal_grant: Option<Arc<TerminalGrant>>,
+}
+
+/// A terminal grant exists only in daemon RAM. Revocation is atomic so an
+/// in-flight diagnostic can stop without waiting for a brain lease to settle.
+pub(crate) struct TerminalGrant {
+    pub(crate) root: SandboxRoot,
+    pub(crate) brain: BrainId,
+    pub(crate) epoch: u64,
+    pub(crate) revoked: AtomicBool,
+}
+
+impl TerminalGrant {
+    pub(crate) fn check(&self, router: &BrainRouter) -> io::Result<()> {
+        let state = router
+            .state
+            .lock()
+            .map_err(|_| io::Error::other("Brain router poisoned"))?;
+        if self.revoked.load(Ordering::Acquire)
+            || self.brain != state.active
+            || self.epoch != state.epoch
+            || !state
+                .terminal_grant
+                .as_ref()
+                .is_some_and(|grant| std::ptr::eq(self, grant.as_ref()))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Terminal grant is no longer current",
+            ));
+        }
+        state
+            .root_grant
+            .as_ref()
+            .ok_or_else(|| io::Error::other("Project read grant missing"))?
+            .check_current()
+    }
 }
 
 /// A lease is acquired at request admission and released only when all reply
@@ -82,6 +121,7 @@ pub(crate) struct BrainLease {
     pub(crate) epoch: u64,
     pub(crate) engine: Arc<Mutex<ContextEngine>>,
     pub(crate) root_grant: Option<Arc<RootGrant>>,
+    pub(crate) terminal_grant: Option<Arc<TerminalGrant>>,
 }
 
 impl Drop for BrainLease {
@@ -112,6 +152,7 @@ impl BrainRouter {
                 general,
                 project_engines: HashMap::new(),
                 root_grant: None,
+                terminal_grant: None,
             }),
         }))
     }
@@ -157,6 +198,7 @@ impl BrainRouter {
             epoch: state.epoch,
             engine,
             root_grant: state.root_grant.clone(),
+            terminal_grant: state.terminal_grant.clone(),
         })
     }
 
@@ -174,6 +216,99 @@ impl BrainRouter {
             state.epoch,
             state.root_grant.as_ref().map(|grant| grant.root.clone()),
         ))
+    }
+
+    pub(crate) fn terminal_status(&self) -> io::Result<(BrainId, u64, Option<PathBuf>, bool)> {
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| io::Error::other("Brain router poisoned"))?;
+        if let Some(root) = &state.root_grant {
+            root.check_current()?;
+        }
+        Ok((
+            state.active.clone(),
+            state.epoch,
+            state.root_grant.as_ref().map(|grant| grant.root.clone()),
+            state
+                .terminal_grant
+                .as_ref()
+                .is_some_and(|grant| !grant.revoked.load(Ordering::Acquire)),
+        ))
+    }
+
+    pub(crate) fn enable_terminal(&self, expected: &BrainId, epoch: u64) -> io::Result<u64> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| io::Error::other("Brain router poisoned"))?;
+        if &state.active != expected
+            || state.epoch != epoch
+            || !matches!(expected, BrainId::Project(_))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Selected project changed during terminal approval",
+            ));
+        }
+        if state.in_flight != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "Current work is still settling",
+            ));
+        }
+        let read = state
+            .root_grant
+            .as_ref()
+            .ok_or_else(|| io::Error::other("Project read grant missing"))?;
+        read.check_current()?;
+        let root = SandboxRoot::open(&read.root)?;
+        if root.identity() != read.identity()? {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Project root changed during terminal approval",
+            ));
+        }
+        terminal_sandbox::preflight(&root)?;
+        state.epoch = state
+            .epoch
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("Brain epoch exhausted"))?;
+        if let Some(old) = state.terminal_grant.take() {
+            old.revoked.store(true, Ordering::Release);
+        }
+        state.terminal_grant = Some(Arc::new(TerminalGrant {
+            root,
+            brain: state.active.clone(),
+            epoch: state.epoch,
+            revoked: AtomicBool::new(false),
+        }));
+        Ok(state.epoch)
+    }
+
+    pub(crate) fn revoke_terminal(&self, expected: &BrainId, epoch: u64) -> io::Result<u64> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| io::Error::other("Brain router poisoned"))?;
+        if &state.active != expected
+            || state.epoch != epoch
+            || !matches!(expected, BrainId::Project(_))
+            || state.terminal_grant.is_none()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Selected project changed before terminal revoke",
+            ));
+        }
+        state.epoch = state
+            .epoch
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("Brain epoch exhausted"))?;
+        if let Some(grant) = state.terminal_grant.take() {
+            grant.revoked.store(true, Ordering::Release);
+        }
+        Ok(state.epoch)
     }
 
     /// Callers hold the registry mutation lock and complete the visible
@@ -214,6 +349,9 @@ impl BrainRouter {
             .epoch
             .checked_add(1)
             .ok_or_else(|| io::Error::other("Brain epoch exhausted"))?;
+        if let Some(grant) = state.terminal_grant.take() {
+            grant.revoked.store(true, Ordering::Release);
+        }
         state.project_engines.insert(id.into(), engine);
         state.active = BrainId::Project(id.into());
         state.name = project.name;
@@ -236,6 +374,9 @@ impl BrainRouter {
             .epoch
             .checked_add(1)
             .ok_or_else(|| io::Error::other("Brain epoch exhausted"))?;
+        if let Some(grant) = state.terminal_grant.take() {
+            grant.revoked.store(true, Ordering::Release);
+        }
         state.active = BrainId::General;
         state.name = "Dope Agent".into();
         state.root_grant = None;

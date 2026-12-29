@@ -105,6 +105,33 @@ fn apply_status(
     Ok(())
 }
 
+fn apply_terminal_status(ui: &AssistantWindow, response: Response) {
+    if let Response::TerminalStatus {
+        brain,
+        epoch,
+        enabled,
+        sandbox,
+        ..
+    } = response
+    {
+        let shown_brain = if ui.get_active_brain_id().is_empty() {
+            BrainId::General
+        } else {
+            BrainId::Project(ui.get_active_brain_id().to_string())
+        };
+        if ui.get_brain_known()
+            && brain == shown_brain
+            && epoch.to_string() == ui.get_active_brain_epoch().as_str()
+        {
+            ui.set_project_terminal_enabled(enabled);
+            ui.set_project_terminal_sandbox(sandbox.into());
+            return;
+        }
+    }
+    ui.set_project_terminal_enabled(false);
+    ui.set_project_terminal_sandbox("unavailable".into());
+}
+
 fn mark_status_unavailable(
     ui: &AssistantWindow,
     turns: &AtomicU64,
@@ -124,6 +151,8 @@ fn mark_status_unavailable(
         ui.set_memory_confirming(false);
     }
     ui.set_brain_known(false);
+    ui.set_project_terminal_enabled(false);
+    ui.set_project_terminal_sandbox("unavailable".into());
     ui.set_status(message.into());
 }
 
@@ -145,6 +174,8 @@ fn refresh_status(
         .spawn(move || {
             let result =
                 crate::ipc::request_with_approval(&Request::BrainStatus, &mut |_, _| Ok(false));
+            let terminal =
+                crate::ipc::request_with_approval(&Request::TerminalStatus, &mut |_, _| Ok(false));
             let callback_busy = worker_busy.clone();
             if result_window
                 .upgrade_in_event_loop(move |ui| {
@@ -160,6 +191,15 @@ fn refresh_status(
                                     &turns,
                                     &memory,
                                     format!("Project status unavailable: {error}"),
+                                );
+                            } else if let Ok(terminal) = terminal {
+                                apply_terminal_status(&ui, terminal);
+                            } else {
+                                apply_terminal_status(
+                                    &ui,
+                                    Response::Error {
+                                        message: "Terminal status unavailable".into(),
+                                    },
                                 );
                             }
                         }
@@ -278,6 +318,17 @@ fn request_for_action(ui: &AssistantWindow, action: &str) -> io::Result<Request>
         "delete" if !id.is_empty() => Request::ProjectDeleteBrain { id },
         "select" if !id.is_empty() => Request::ProjectSelect { id },
         "general" => Request::ProjectGeneral,
+        "terminal_on" | "terminal_off" => {
+            let scope = scope(ui).ok_or_else(|| io::Error::other("Project status unavailable"))?;
+            if !matches!(scope.id, BrainId::Project(_)) {
+                return Err(io::Error::other("Select a project first"));
+            }
+            Request::TerminalChange {
+                brain: scope.id,
+                epoch: scope.epoch,
+                enable: action == "terminal_on",
+            }
+        }
         _ => {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -499,6 +550,9 @@ pub(super) fn wire(
                 } else {
                     None
                 };
+                let terminal_brain = if matches!(response, Ok(Response::TerminalStatus { .. })) {
+                    Some(crate::ipc::request_with_approval(&Request::BrainStatus, &mut |_, _| Ok(false)))
+                } else { None };
                 let _ = result_window.upgrade_in_event_loop(move |ui| {
                     if result_revision.load(Ordering::Acquire) != action_revision {
                         return;
@@ -510,6 +564,14 @@ pub(super) fn wire(
                         return;
                     }
                     match response {
+                        Ok(terminal @ Response::TerminalStatus { .. }) => {
+                            if let Some(Ok(brain)) = terminal_brain {
+                                if apply_status(&ui, brain, &result_turns, &result_memory).is_ok() {
+                                    apply_terminal_status(&ui, terminal);
+                                    ui.set_projects_status("Terminal permission updated.".into());
+                                } else { ui.set_projects_status("Project status changed; refresh before using Terminal Diagnostics.".into()); }
+                            } else { ui.set_projects_status("Terminal permission changed; project status unavailable.".into()); }
+                        }
                         Ok(status @ Response::BrainStatus { .. }) => {
                             match apply_status(&ui, status, &result_turns, &result_memory) {
                                 Ok(()) => {

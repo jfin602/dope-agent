@@ -11,7 +11,7 @@ use crate::context::context_budget::ContextBudget;
 use crate::context::engine::ContextEngine;
 use crate::inference::coordinator::ReasoningCoordinator;
 use crate::observation::ObservationPolicy;
-use crate::projects::selection::{BrainRouter, RootGrant};
+use crate::projects::selection::{BrainRouter, RootGrant, TerminalGrant};
 use crate::screen_capture::{ScreenSource, X11Source};
 use crate::voice::{VoiceConfig, VoiceSettings};
 
@@ -33,6 +33,8 @@ pub(crate) struct AgentConfig {
     pub(crate) brains: Arc<BrainRouter>,
     /// Frozen per-request project read grant; None in General mode.
     pub(crate) workspace_grant: Option<Arc<RootGrant>>,
+    /// Ephemeral diagnostic capability frozen at request admission.
+    pub(crate) terminal_grant: Option<Arc<TerminalGrant>>,
     /// Serializes streamed answer delivery with active-store delete-all.
     pub(crate) emission_fence: Arc<Mutex<()>>,
     pub(crate) reasoning: Arc<ReasoningCoordinator>,
@@ -222,6 +224,7 @@ impl AgentConfig {
             engine,
             brains,
             workspace_grant: None,
+            terminal_grant: None,
             reasoning: Arc::new(ReasoningCoordinator::new()),
             observation: Arc::new(Mutex::new(ObservationPolicy::new()?)),
             screen_source: Arc::new(X11Source),

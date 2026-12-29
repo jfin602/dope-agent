@@ -53,6 +53,7 @@ pub fn ipc_action(request: Request) -> ExitCode {
             | Request::ProjectUnregister { .. }
             | Request::ProjectDeleteBrain { .. }
             | Request::MemoryDeleteScoped { .. }
+            | Request::TerminalChange { enable: true, .. }
     );
     match crate::ipc::request_with_approval(&request, &mut |_, summary| {
         if project_confirmation {
@@ -296,6 +297,23 @@ pub fn ipc_action(request: Request) -> ExitCode {
             ExitCode::SUCCESS
         }
 
+        Ok(Response::TerminalStatus {
+            brain,
+            epoch,
+            root,
+            enabled,
+            sandbox,
+        }) => {
+            println!(
+                "Terminal Diagnostics: {} for {brain:?}, epoch {epoch}; sandbox: {sandbox}",
+                if enabled { "on" } else { "off" }
+            );
+            if let Some(root) = root {
+                println!("Root: {root}");
+            }
+            ExitCode::SUCCESS
+        }
+
         Ok(Response::ScopedMemoryPage {
             brain,
             epoch,
@@ -436,7 +454,7 @@ pub(crate) fn project_scoped_action(
         ..
     }) = status
     else {
-        eprintln!("Select a project before using project learning memory.");
+        eprintln!("Select a project before using this project operation.");
         return ExitCode::FAILURE;
     };
     ipc_action(request(crate::protocol::BrainId::Project(id), epoch))

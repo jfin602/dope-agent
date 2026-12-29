@@ -112,6 +112,8 @@ export component AssistantWindow inherits Window {
     in-out property <bool> projects-busy: false;
     in-out property <bool> projects-picking: false;
     in-out property <string> projects-status: "";
+    in-out property <bool> project-terminal-enabled: false;
+    in-out property <string> project-terminal-sandbox: "inactive";
     in-out property <[ProjectRow]> project-rows: [];
     in-out property <string> project-selected-id: "";
     in-out property <string> project-selected-name: "";
@@ -1008,7 +1010,25 @@ export component AssistantWindow inherits Window {
                 Button { text: root.project-selected-active ? "Unregister" : "Restore"; enabled: !root.projects-busy && root.project-selected-id != ""; clicked => { root.project-action(root.project-selected-active ? "unregister" : "restore"); } }
                 Button { text: "Delete brain"; enabled: !root.projects-busy && root.project-selected-id != "" && !root.project-selected-active; clicked => { root.project-action("delete"); } }
             }
-            Text { height: 15px; text: "Terminal Diagnostics requires separate permission."; color: #929eaf; font-size: 9px; }
+            HorizontalLayout {
+                height: 30px; spacing: 6px;
+                Button {
+                    text: root.project-terminal-enabled ? "Revoke Terminal Diagnostics" : "Enable Terminal Diagnostics";
+                    enabled: root.brain-known && root.active-brain-id != "" && !root.projects-busy
+                        && (root.project-terminal-enabled || root.project-switch-ready);
+                    clicked => { root.project-action(root.project-terminal-enabled ? "terminal_off" : "terminal_on"); }
+                }
+            }
+            ScrollView {
+                height: 42px;
+                VerticalLayout {
+                    width: parent.width;
+                    Text {
+                        width: parent.width; wrap: word-wrap; color: #929eaf; font-size: 9px;
+                        text: "Terminal: " + (root.project-terminal-enabled ? "on" : "off") + "; sandbox: " + root.project-terminal-sandbox + "; root: " + root.active-brain-root;
+                    }
+                }
+            }
         }
 
         if root.project-form != "list": VerticalLayout {

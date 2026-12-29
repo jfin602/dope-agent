@@ -459,6 +459,19 @@ fn main() -> ExitCode {
                     }
                 }
                 [action] if action == "status" => commands::ipc_action(Request::BrainStatus),
+                [group, action] if group == "terminal" && action == "status" => {
+                    commands::ipc_action(Request::TerminalStatus)
+                }
+                [group, action]
+                    if group == "terminal" && matches!(action.as_str(), "enable" | "revoke") =>
+                {
+                    let enable = action == "enable";
+                    commands::project_scoped_action(|brain, epoch| Request::TerminalChange {
+                        brain,
+                        epoch,
+                        enable,
+                    })
+                }
                 [action, id] if action == "select" => {
                     commands::ipc_action(Request::ProjectSelect { id: id.clone() })
                 }
@@ -507,7 +520,7 @@ fn main() -> ExitCode {
                 }
                 _ => {
                     eprintln!(
-                        "Usage: dope-agent project status | list [after-id] | select <id> | general | create <name> <absolute-root> | create-new <name> <absolute-parent> <folder> | rename <id> <name> | relink <id> <absolute-root> | unregister <id> | restore <id> | delete-brain <inactive-id> | memory list|search|inspect|correct|delete ... | learn <objective|exercise|hint|attempt|unresolved|preference|checkpoint> <source-id> <revision> <note>"
+                        "Usage: dope-agent project status | terminal status|enable|revoke | list [after-id] | select <id> | general | create <name> <absolute-root> | create-new <name> <absolute-parent> <folder> | rename <id> <name> | relink <id> <absolute-root> | unregister <id> | restore <id> | delete-brain <inactive-id> | memory list|search|inspect|correct|delete ... | learn <objective|exercise|hint|attempt|unresolved|preference|checkpoint> <source-id> <revision> <note>"
                     );
                     ExitCode::FAILURE
                 }

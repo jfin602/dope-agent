@@ -532,6 +532,26 @@ fn handle_project_request(
     }
 }
 
+fn terminal_status_response(config: &AgentConfig) -> Response {
+    match config.brains.terminal_status() {
+        Ok((brain, epoch, root, enabled)) => Response::TerminalStatus {
+            brain,
+            epoch,
+            root: root.and_then(|path| path.to_str().map(str::to_owned)),
+            enabled,
+            sandbox: if enabled {
+                "checked at enable; rechecked per job"
+            } else {
+                "inactive"
+            }
+            .into(),
+        },
+        Err(error) => Response::Error {
+            message: error.to_string(),
+        },
+    }
+}
+
 fn handle_client(
     mut stream: UnixStream,
     started: Instant,
@@ -569,7 +589,9 @@ fn handle_client(
             | Request::ProjectDeleteBrain { .. }
             | Request::ProjectSelect { .. }
             | Request::ProjectGeneral
-            | Request::BrainStatus)
+            | Request::BrainStatus
+            | Request::TerminalStatus
+            | Request::TerminalChange { .. })
     );
     let brain_lease = if line.ends_with(b"\n") && !management && decoded.is_ok() {
         match config.brains.admit() {
@@ -742,6 +764,7 @@ fn handle_client(
     if let Some(lease) = &brain_lease {
         selected_config.engine = Arc::clone(&lease.engine);
         selected_config.workspace_grant = lease.root_grant.clone();
+        selected_config.terminal_grant = lease.terminal_grant.clone();
         if matches!(lease.id, BrainId::Project(_)) {
             // A registered project explicitly owns durable memory even when
             // General was configured as transient.
@@ -797,6 +820,51 @@ fn handle_client(
                     message: error.to_string(),
                 },
             },
+
+            Ok(Request::TerminalStatus) => terminal_status_response(&config),
+            Ok(Request::TerminalChange {
+                brain,
+                epoch,
+                enable,
+            }) => {
+                let result = (|| -> io::Result<Response> {
+                    if enable {
+                        let (current, current_epoch, root, _) = config.brains.terminal_status()?;
+                        if current != brain || current_epoch != epoch {
+                            return Err(io::Error::new(
+                                io::ErrorKind::PermissionDenied,
+                                "Selected brain changed; refresh terminal status",
+                            ));
+                        }
+                        let path = root.ok_or_else(|| {
+                            io::Error::new(
+                                io::ErrorKind::PermissionDenied,
+                                "Select a project with a read grant first",
+                            )
+                        })?;
+                        if !approval(
+                            &mut stream,
+                            &format!(
+                                "Enable Terminal Diagnostics for project {:?} at {} with a read-only, offline sandbox? Each exact diagnostic still needs separate approval",
+                                brain,
+                                path.display()
+                            ),
+                        )? {
+                            return Err(io::Error::new(
+                                io::ErrorKind::PermissionDenied,
+                                "Terminal opt-in was denied or expired",
+                            ));
+                        }
+                        config.brains.enable_terminal(&brain, epoch)?;
+                    } else {
+                        config.brains.revoke_terminal(&brain, epoch)?;
+                    }
+                    Ok(terminal_status_response(&config))
+                })();
+                result.unwrap_or_else(|error| Response::Error {
+                    message: error.to_string(),
+                })
+            }
 
             Ok(Request::ProjectSelect { id }) => {
                 let result = (|| -> io::Result<Response> {
@@ -1709,6 +1777,14 @@ fn handle_client(
 
     if let Some(epoch) = ask_delivery_epoch {
         match crate::inference::deliver_ask_if_current(&config, epoch, || {
+            if let Some(grant) = &config.terminal_grant {
+                grant.check(&config.brains).map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::Interrupted,
+                        "Terminal scope changed before reply delivery",
+                    )
+                })?;
+            }
             write_response(&mut stream, &response)
         }) {
             Err(error) if error.kind() == io::ErrorKind::Interrupted => write_response(
@@ -1821,6 +1897,14 @@ fn stream_ask(
     match result {
         Ok(reply) => {
             match crate::inference::deliver_ask_if_current(config, reply.authority_epoch, || {
+                if let Some(grant) = &config.terminal_grant {
+                    grant.check(&config.brains).map_err(|_| {
+                        io::Error::new(
+                            io::ErrorKind::Interrupted,
+                            "Terminal scope changed before reply delivery",
+                        )
+                    })?;
+                }
                 stream_chunks(&mut wire.borrow_mut(), turn_id, &next, &reply.text, true)?;
                 stream_event(
                     &mut wire.borrow_mut(),
@@ -2226,7 +2310,8 @@ fn request_at_with_approval(
         | Request::ProjectCreateNew { .. }
         | Request::ProjectRelink { .. }
         | Request::ProjectUnregister { .. }
-        | Request::ProjectDeleteBrain { .. } => Duration::from_secs(180),
+        | Request::ProjectDeleteBrain { .. }
+        | Request::TerminalChange { enable: true, .. } => Duration::from_secs(180),
         Request::ObservationChange {
             action: ObservationAction::Grant { .. },
             ..
@@ -2376,7 +2461,7 @@ mod tests {
     use std::cell::Cell;
     use std::fs;
     use std::io::{self, BufRead, BufReader, Read, Write};
-    use std::net::TcpListener;
+    use std::net::{TcpListener, TcpStream};
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::path::PathBuf;
@@ -2386,6 +2471,33 @@ mod tests {
     use std::time::{Duration, Instant};
 
     static NEXT_DIR: AtomicUsize = AtomicUsize::new(0);
+
+    fn mock_model_request(wire: &mut TcpStream) -> serde_json::Value {
+        wire.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut reader = BufReader::new(wire.try_clone().unwrap());
+        let mut line = String::new();
+        let mut length = 0;
+        loop {
+            line.clear();
+            reader.read_line(&mut line).unwrap();
+            if line == "\r\n" {
+                break;
+            }
+            if let Some((key, value)) = line.split_once(':')
+                && key.eq_ignore_ascii_case("content-length")
+            {
+                length = value.trim().parse().unwrap();
+            }
+        }
+        let mut body = vec![0; length];
+        reader.read_exact(&mut body).unwrap();
+        serde_json::from_slice(&body).unwrap()
+    }
+
+    fn mock_model_response(wire: &mut TcpStream, reply: serde_json::Value) {
+        let reply = reply.to_string();
+        write!(wire, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len()).unwrap();
+    }
 
     #[test]
     fn screen_stage_requires_client_status_callback_before_ack() {
@@ -2686,6 +2798,7 @@ mod tests {
             memory_path: std::path::PathBuf::from("/nonexistent/unused-memory.db"),
             emission_fence: std::sync::Arc::new(std::sync::Mutex::new(())),
             workspace_grant: None,
+            terminal_grant: None,
             brains: crate::projects::selection::BrainRouter::new(engine.clone()).unwrap(),
             engine,
             reasoning: std::sync::Arc::new(
@@ -3118,6 +3231,581 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn terminal_opt_in_is_separate_revocable_and_bound_to_project_epoch() {
+        let temp = tempfile::tempdir().unwrap();
+        let parent = temp.path().join(".config");
+        fs::create_dir(&parent).unwrap();
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+        let registry = Registry::new(parent.join("dope-agent"));
+        let root = temp.path().join("source");
+        fs::create_dir(&root).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        let project = registry.create_existing("Fixture", &root).unwrap();
+        let mut config = Arc::try_unwrap(test_config()).ok().unwrap();
+        config.memory_path = parent.join("dope-agent/memory.db");
+        let server = RunningServer::with_config(Arc::new(config));
+        assert!(matches!(
+            server.request(&Request::TerminalStatus),
+            Response::TerminalStatus {
+                brain: BrainId::General,
+                enabled: false,
+                ..
+            }
+        ));
+        let selected = request_at_with_approval(
+            &Request::ProjectSelect {
+                id: project.id.clone(),
+            },
+            &server.socket.path,
+            &mut |_, _| Ok(true),
+        )
+        .unwrap();
+        let epoch = match selected {
+            Response::BrainStatus { epoch, .. } => epoch,
+            other => panic!("{other:?}"),
+        };
+        let brain = BrainId::Project(project.id.clone());
+        assert!(matches!(
+            server.request(&Request::TerminalStatus),
+            Response::TerminalStatus { enabled: false, .. }
+        ));
+        let change = Request::TerminalChange {
+            brain: brain.clone(),
+            epoch,
+            enable: true,
+        };
+        let denied =
+            request_at_with_approval(&change, &server.socket.path, &mut |_, _| Ok(false)).unwrap();
+        assert!(matches!(denied, Response::Error { .. }));
+        assert!(matches!(
+            server.request(&Request::TerminalStatus),
+            Response::TerminalStatus { enabled: false, .. }
+        ));
+        let enabled = request_at_with_approval(&change, &server.socket.path, &mut |_, summary| {
+            assert!(summary.contains(root.to_str().unwrap()));
+            assert!(summary.contains("read-only"));
+            Ok(true)
+        })
+        .unwrap();
+        let enabled_epoch = match enabled {
+            Response::TerminalStatus {
+                enabled: true,
+                epoch,
+                ..
+            } => epoch,
+            other => panic!("{other:?}"),
+        };
+        assert!(enabled_epoch > epoch);
+        assert!(matches!(server.request(&change), Response::Error { .. }));
+        let stale = Request::TerminalChange {
+            brain: brain.clone(),
+            epoch,
+            enable: false,
+        };
+        assert!(matches!(server.request(&stale), Response::Error { .. }));
+        let grant = server.request(&Request::TerminalStatus);
+        assert!(matches!(
+            grant,
+            Response::TerminalStatus { enabled: true, .. }
+        ));
+        let revoked = server.request(&Request::TerminalChange {
+            brain,
+            epoch: enabled_epoch,
+            enable: false,
+        });
+        assert!(
+            matches!(revoked, Response::TerminalStatus { enabled: false, epoch: next, .. } if next > enabled_epoch)
+        );
+        assert!(matches!(
+            server.request(&Request::ProjectGeneral),
+            Response::BrainStatus {
+                brain: BrainId::General,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn approved_ipc_diagnostic_runs_hostile_fixture_inside_sandbox_without_saving_output() {
+        let temp = tempfile::tempdir().unwrap();
+        let parent = temp.path().join(".config");
+        fs::create_dir(&parent).unwrap();
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+        let registry = Registry::new(parent.join("dope-agent"));
+        let root = temp.path().join("source");
+        fs::create_dir(&root).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::create_dir(root.join("src")).unwrap();
+        fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"mentor_ipc_fixture\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .unwrap();
+        let outside = temp.path().join("outside-secret");
+        fs::write(&outside, "HOST_SECRET_MARKER").unwrap();
+        let unrelated_db = temp.path().join("unrelated-memory.db");
+        fs::write(&unrelated_db, "OTHER_BRAIN_MARKER").unwrap();
+        fs::write(root.join("src/lib.rs"), format!(
+            "#[test] fn sandbox_contract() {{ assert!(std::fs::read({:?}).is_err()); assert!(std::fs::read({:?}).is_err()); assert!(std::env::var(\"DOPE_SANDBOX_TEST_SECRET\").is_err()); assert!(std::fs::OpenOptions::new().write(true).open(\"/workspace/src/lib.rs\").is_err()); assert!(std::net::TcpStream::connect(\"127.0.0.1:9\").is_err()); }}\n", outside.to_str().unwrap(), unrelated_db.to_str().unwrap()
+        )).unwrap();
+        assert!(
+            std::process::Command::new("cargo")
+                .arg("generate-lockfile")
+                .arg("--offline")
+                .current_dir(&root)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let project = registry.create_existing("Fixture", &root).unwrap();
+        let model = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}/v1/chat/completions", model.local_addr().unwrap());
+        let provider = thread::spawn(move || {
+            for round in 0..2 {
+                let (mut wire, _) = model.accept().unwrap();
+                wire.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let mut reader = BufReader::new(wire.try_clone().unwrap());
+                let mut line = String::new();
+                let mut length = 0;
+                loop {
+                    line.clear();
+                    reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some((key, value)) = line.split_once(':')
+                        && key.eq_ignore_ascii_case("content-length")
+                    {
+                        length = value.trim().parse().unwrap();
+                    }
+                }
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).unwrap();
+                let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                let response = if round == 0 {
+                    assert!(
+                        request["tools"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .any(|tool| tool["function"]["name"] == "diagnostic")
+                    );
+                    serde_json::json!({"choices":[{"message":{"content":null,"tool_calls":[{
+                        "id":"diagnostic-one","type":"function","function":{"name":"diagnostic","arguments":"{\"executable\":\"/toolchain/bin/cargo\",\"argv\":[\"test\",\"--locked\",\"--offline\"]}"}
+                    }]}}]})
+                } else {
+                    let messages = request["messages"].as_array().unwrap();
+                    let content: serde_json::Value =
+                        serde_json::from_str(messages.last().unwrap()["content"].as_str().unwrap())
+                            .unwrap();
+                    assert_eq!(content["ok"], true, "{content}");
+                    assert!(
+                        content.to_string().contains("sandbox_contract"),
+                        "{content}"
+                    );
+                    assert!(!content.to_string().contains("HOST_SECRET_MARKER"));
+                    serde_json::json!({"choices":[{"message":{"content":"Diagnostic passed inside the sandbox."}}]})
+                };
+                let response = response.to_string();
+                write!(wire, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len()).unwrap();
+            }
+        });
+        let mut config = Arc::try_unwrap(test_config()).ok().unwrap();
+        config.endpoint = endpoint;
+        config.memory_path = parent.join("dope-agent/memory.db");
+        let server = RunningServer::with_config(Arc::new(config));
+        let selected = request_at_with_approval(
+            &Request::ProjectSelect {
+                id: project.id.clone(),
+            },
+            &server.socket.path,
+            &mut |_, _| Ok(true),
+        )
+        .unwrap();
+        let epoch = match selected {
+            Response::BrainStatus { epoch, .. } => epoch,
+            other => panic!("{other:?}"),
+        };
+        let brain = BrainId::Project(project.id.clone());
+        let enabled = request_at_with_approval(
+            &Request::TerminalChange {
+                brain: brain.clone(),
+                epoch,
+                enable: true,
+            },
+            &server.socket.path,
+            &mut |_, _| Ok(true),
+        )
+        .unwrap();
+        let epoch = match enabled {
+            Response::TerminalStatus {
+                enabled: true,
+                epoch,
+                ..
+            } => epoch,
+            other => panic!("{other:?}"),
+        };
+        let ask = Request::ScopedAsk {
+            brain,
+            epoch,
+            prompt: "Run the project tests".into(),
+            read_path: None,
+            write_path: None,
+            model: None,
+            image_path: None,
+            private: false,
+        };
+        let reply = request_at_with_approval(&ask, &server.socket.path, &mut |_, summary| {
+            assert!(summary.contains("/toolchain/bin/cargo test --locked --offline"));
+            assert!(summary.contains(root.to_str().unwrap()));
+            Ok(true)
+        })
+        .unwrap();
+        assert!(
+            matches!(&reply, Response::Message { text } if text.contains("Diagnostic passed")),
+            "{reply:?}"
+        );
+        provider.join().unwrap();
+        let saved = ContextEngine::open_existing_at(&registry.database_path(&project.id).unwrap())
+            .unwrap()
+            .recent_exchanges()
+            .unwrap();
+        assert!(saved.is_empty(), "Diagnostic output must remain transient");
+        assert!(!fs::read(root.join("src/lib.rs")).unwrap().is_empty());
+        assert_eq!(fs::read(&outside).unwrap(), b"HOST_SECRET_MARKER");
+        assert_eq!(fs::read(&unrelated_db).unwrap(), b"OTHER_BRAIN_MARKER");
+    }
+
+    #[test]
+    fn general_and_unopted_project_never_advertise_diagnostic() {
+        let temp = tempfile::tempdir().unwrap();
+        let parent = temp.path().join(".config");
+        fs::create_dir(&parent).unwrap();
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+        let registry = Registry::new(parent.join("dope-agent"));
+        let root = temp.path().join("source");
+        fs::create_dir(&root).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        let project = registry.create_existing("Fixture", &root).unwrap();
+        let model = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}/v1/chat/completions", model.local_addr().unwrap());
+        let provider = thread::spawn(move || {
+            for round in 0..3 {
+                let (mut wire, _) = model.accept().unwrap();
+                let request = mock_model_request(&mut wire);
+                assert!(!request["tools"].as_array().is_some_and(|tools| {
+                    tools
+                        .iter()
+                        .any(|tool| tool["function"]["name"] == "diagnostic")
+                }));
+                let reply = if round == 2 {
+                    serde_json::json!({"choices":[{"message":{"content":"Normal Ask recovered."}}]})
+                } else {
+                    serde_json::json!({"choices":[{"message":{"content":null,"tool_calls":[{
+                        "id":"unauthorized","type":"function","function":{"name":"diagnostic","arguments":"{\"executable\":\"/usr/bin/git\",\"argv\":[\"-c\",\"core.pager=cat\",\"status\",\"--short\"]}"}
+                    }]}}]})
+                };
+                mock_model_response(&mut wire, reply);
+            }
+        });
+        let mut config = Arc::try_unwrap(test_config()).ok().unwrap();
+        config.endpoint = endpoint;
+        config.memory_path = parent.join("dope-agent/memory.db");
+        let server = RunningServer::with_config(Arc::new(config));
+        assert!(matches!(
+            server.request(&Request::Ask {
+                prompt: "Run project status".into()
+            }),
+            Response::Error { .. }
+        ));
+        let selected = request_at_with_approval(
+            &Request::ProjectSelect {
+                id: project.id.clone(),
+            },
+            &server.socket.path,
+            &mut |_, _| Ok(true),
+        )
+        .unwrap();
+        let epoch = match selected {
+            Response::BrainStatus { epoch, .. } => epoch,
+            other => panic!("{other:?}"),
+        };
+        assert!(matches!(
+            server.request(&Request::ScopedAsk {
+                brain: BrainId::Project(project.id.clone()),
+                epoch,
+                prompt: "Run project status".into(),
+                read_path: None,
+                write_path: None,
+                model: None,
+                image_path: None,
+                private: false
+            }),
+            Response::Error { .. }
+        ));
+        assert!(matches!(server.request(&Request::ScopedAsk {
+            brain: BrainId::Project(project.id), epoch, prompt: "Continue the lesson".into(),
+            read_path: None, write_path: None, model: None, image_path: None, private: false
+        }), Response::Message { text } if text == "Normal Ask recovered."));
+        provider.join().unwrap();
+    }
+
+    #[test]
+    fn revoking_during_exact_approval_prevents_diagnostic_spawn() {
+        let temp = tempfile::tempdir().unwrap();
+        let parent = temp.path().join(".config");
+        fs::create_dir(&parent).unwrap();
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+        let registry = Registry::new(parent.join("dope-agent"));
+        let root = temp.path().join("source");
+        fs::create_dir(&root).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        let project = registry.create_existing("Fixture", &root).unwrap();
+        let other_root = temp.path().join("other");
+        fs::create_dir(&other_root).unwrap();
+        fs::set_permissions(&other_root, fs::Permissions::from_mode(0o700)).unwrap();
+        let other = registry.create_existing("Other", &other_root).unwrap();
+        let model = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}/v1/chat/completions", model.local_addr().unwrap());
+        let provider = thread::spawn(move || {
+            let (mut wire, _) = model.accept().unwrap();
+            let request = mock_model_request(&mut wire);
+            assert!(
+                request["tools"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|tool| tool["function"]["name"] == "diagnostic")
+            );
+            mock_model_response(
+                &mut wire,
+                serde_json::json!({"choices":[{"message":{"content":null,"tool_calls":[{
+                    "id":"revoke-before-spawn","type":"function","function":{"name":"diagnostic","arguments":"{\"executable\":\"/usr/bin/git\",\"argv\":[\"-c\",\"core.pager=cat\",\"status\",\"--short\"]}"}
+                }]}}]}),
+            );
+        });
+        let mut config = Arc::try_unwrap(test_config()).ok().unwrap();
+        config.endpoint = endpoint;
+        config.memory_path = parent.join("dope-agent/memory.db");
+        let server = RunningServer::with_config(Arc::new(config));
+        let selected = request_at_with_approval(
+            &Request::ProjectSelect {
+                id: project.id.clone(),
+            },
+            &server.socket.path,
+            &mut |_, _| Ok(true),
+        )
+        .unwrap();
+        let epoch = match selected {
+            Response::BrainStatus { epoch, .. } => epoch,
+            other => panic!("{other:?}"),
+        };
+        let brain = BrainId::Project(project.id);
+        let enabled = request_at_with_approval(
+            &Request::TerminalChange {
+                brain: brain.clone(),
+                epoch,
+                enable: true,
+            },
+            &server.socket.path,
+            &mut |_, _| Ok(true),
+        )
+        .unwrap();
+        let epoch = match enabled {
+            Response::TerminalStatus { epoch, .. } => epoch,
+            other => panic!("{other:?}"),
+        };
+        let ask = Request::ScopedAsk {
+            brain: brain.clone(),
+            epoch,
+            prompt: "Run status".into(),
+            read_path: None,
+            write_path: None,
+            model: None,
+            image_path: None,
+            private: false,
+        };
+        let result = request_at_with_approval(&ask, &server.socket.path, &mut |_, _| {
+            let pending_switch = request_at_with_approval(
+                &Request::ProjectSelect {
+                    id: other.id.clone(),
+                },
+                &server.socket.path,
+                &mut |_, _| Ok(true),
+            )
+            .unwrap();
+            assert!(
+                matches!(pending_switch, Response::Error { .. }),
+                "A pending approval must block switching to B"
+            );
+            assert!(matches!(
+                server.request(&Request::TerminalChange {
+                    brain: brain.clone(),
+                    epoch,
+                    enable: false
+                }),
+                Response::TerminalStatus { enabled: false, .. }
+            ));
+            Ok(true)
+        })
+        .unwrap();
+        assert!(matches!(result, Response::Error { .. }));
+        provider.join().unwrap();
+        assert!(matches!(server.request(&ask), Response::Error { .. }));
+        assert!(matches!(
+            request_at_with_approval(
+                &Request::ProjectSelect { id: other.id },
+                &server.socket.path,
+                &mut |_, _| Ok(true)
+            )
+            .unwrap(),
+            Response::BrainStatus {
+                brain: BrainId::Project(_),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn revoking_a_running_ipc_diagnostic_cancels_the_sandbox_job() {
+        let temp = tempfile::tempdir().unwrap();
+        let parent = temp.path().join(".config");
+        fs::create_dir(&parent).unwrap();
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+        let registry = Registry::new(parent.join("dope-agent"));
+        let root = temp.path().join("source");
+        fs::create_dir(&root).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::create_dir(root.join("src")).unwrap();
+        fs::write(root.join("Cargo.toml"), "[package]\nname = \"mentor_cancel_fixture\"\nversion = \"0.1.0\"\nedition = \"2024\"\n").unwrap();
+        fs::write(
+            root.join("src/lib.rs"),
+            "#[test] fn slow() { std::thread::sleep(std::time::Duration::from_secs(10)); }\n",
+        )
+        .unwrap();
+        assert!(
+            std::process::Command::new("cargo")
+                .args(["generate-lockfile", "--offline"])
+                .current_dir(&root)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let project = registry.create_existing("Fixture", &root).unwrap();
+        let model = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}/v1/chat/completions", model.local_addr().unwrap());
+        let provider = thread::spawn(move || {
+            let (mut wire, _) = model.accept().unwrap();
+            let request = mock_model_request(&mut wire);
+            assert!(
+                request["tools"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|tool| tool["function"]["name"] == "diagnostic")
+            );
+            mock_model_response(
+                &mut wire,
+                serde_json::json!({"choices":[{"message":{"content":null,"tool_calls":[{
+                    "id":"cancel-running","type":"function","function":{"name":"diagnostic","arguments":"{\"executable\":\"/toolchain/bin/cargo\",\"argv\":[\"test\",\"--locked\",\"--offline\"]}"}
+                }]}}]}),
+            );
+        });
+        let mut config = Arc::try_unwrap(test_config()).ok().unwrap();
+        config.endpoint = endpoint;
+        config.memory_path = parent.join("dope-agent/memory.db");
+        let server = RunningServer::with_config(Arc::new(config));
+        let selected = request_at_with_approval(
+            &Request::ProjectSelect {
+                id: project.id.clone(),
+            },
+            &server.socket.path,
+            &mut |_, _| Ok(true),
+        )
+        .unwrap();
+        let epoch = match selected {
+            Response::BrainStatus { epoch, .. } => epoch,
+            other => panic!("{other:?}"),
+        };
+        let brain = BrainId::Project(project.id);
+        let enabled = request_at_with_approval(
+            &Request::TerminalChange {
+                brain: brain.clone(),
+                epoch,
+                enable: true,
+            },
+            &server.socket.path,
+            &mut |_, _| Ok(true),
+        )
+        .unwrap();
+        let epoch = match enabled {
+            Response::TerminalStatus { epoch, .. } => epoch,
+            other => panic!("{other:?}"),
+        };
+        let started = crate::tools::terminal_sandbox::observe_job_start(&root);
+        let ask = Request::ScopedAsk {
+            brain: brain.clone(),
+            epoch,
+            prompt: "Run the slow test".into(),
+            read_path: None,
+            write_path: None,
+            model: None,
+            image_path: None,
+            private: false,
+        };
+        let mut revoker = None;
+        let mut started = Some(started);
+        let began = Instant::now();
+        let result = request_at_with_approval(&ask, &server.socket.path, &mut |_, _| {
+            let path = server.socket.path.clone();
+            let brain = brain.clone();
+            let started = started.take().unwrap();
+            revoker = Some(thread::spawn(move || {
+                started
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("Sandbox child never started");
+                thread::sleep(Duration::from_millis(250));
+                let result = request_at(
+                    &Request::TerminalChange {
+                        brain,
+                        epoch,
+                        enable: false,
+                    },
+                    &path,
+                )
+                .unwrap();
+                assert!(matches!(
+                    result,
+                    Response::TerminalStatus { enabled: false, .. }
+                ));
+            }));
+            Ok(true)
+        })
+        .unwrap();
+        revoker.unwrap().join().unwrap();
+        assert!(matches!(result, Response::Error { .. }), "{result:?}");
+        assert!(
+            began.elapsed() < Duration::from_secs(9),
+            "Revocation did not stop the long diagnostic"
+        );
+        provider.join().unwrap();
+        assert!(
+            ContextEngine::open_existing_at(
+                &registry
+                    .database_path(&match brain {
+                        BrainId::Project(id) => id,
+                        _ => unreachable!(),
+                    })
+                    .unwrap()
+            )
+            .unwrap()
+            .recent_exchanges()
+            .unwrap()
+            .is_empty()
+        );
     }
 
     #[test]
@@ -4366,9 +5054,9 @@ mod tests {
     }
 
     #[test]
-    fn approval_denial_mismatch_and_expiry_fail_closed() {
+    fn approval_denial_mismatch_expiry_and_disconnect_fail_closed() {
         use crate::protocol::Decision;
-        for case in 0..3 {
+        for case in 0..4 {
             let (mut server, mut client) = UnixStream::pair().unwrap();
             let worker = thread::spawn(move || {
                 approval_for(&mut server, "Open exact URL", Duration::from_millis(80))
@@ -4379,7 +5067,9 @@ mod tests {
                 panic!("Expected approval");
             };
             assert_eq!(summary, "Open exact URL");
-            if case != 2 {
+            if case == 3 {
+                drop(client);
+            } else if case != 2 {
                 let decision = Decision {
                     id: if case == 1 {
                         "replayed-old-id".into()

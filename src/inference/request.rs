@@ -76,6 +76,16 @@ pub(super) fn build_with_tools(
                     "parameters": {"type":"object","properties":{"path":{"type":"string","description":"Relative project directory path or ."}},"required":["path"],"additionalProperties":false}
                 }
             }),
+            "diagnostic" => json!({
+                "type":"function", "function": {
+                    "name":"diagnostic",
+                    "description":"Propose one offline, read-only project diagnostic. The owner must approve the exact executable and argv. No shell, network or source writes.",
+                    "parameters":{"type":"object","properties":{
+                        "executable":{"type":"string","enum":["/usr/bin/git","/toolchain/bin/cargo"]},
+                        "argv":{"type":"array","items":{"type":"string"},"maxItems":4}
+                    },"required":["executable","argv"],"additionalProperties":false}
+                }
+            }),
             "inspect" => {
                 json!({"type":"function","function":{"name":"inspect","description":"Inspect current Linux system status","parameters":{"type":"object","properties":{"topic":{"type":"string","enum":["os","memory","cpu","disk","uptime","processes"]}},"required":["topic"],"additionalProperties":false}}})
             }

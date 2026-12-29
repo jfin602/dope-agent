@@ -35,6 +35,12 @@ pub enum Request {
     },
     Models,
     BrainStatus,
+    TerminalStatus,
+    TerminalChange {
+        brain: BrainId,
+        epoch: u64,
+        enable: bool,
+    },
     /// Selection requires an exact confirmation of the canonical project root.
     ProjectSelect {
         id: String,
@@ -287,6 +293,13 @@ pub enum Response {
         root: Option<String>,
         epoch: u64,
         read_granted: bool,
+    },
+    TerminalStatus {
+        brain: BrainId,
+        epoch: u64,
+        root: Option<String>,
+        enabled: bool,
+        sandbox: String,
     },
     Uptime {
         seconds: u64,

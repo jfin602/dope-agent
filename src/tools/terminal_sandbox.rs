@@ -5,8 +5,6 @@
 //! including children that leave the command's process group. No host HOME, run
 //! directory, network, or caller environment is mounted into the sandbox.
 
-#![allow(dead_code)] // Task 08 has not connected this internal runner yet.
-
 use std::ffi::CStr;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -17,6 +15,8 @@ use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::Arc;
+#[cfg(test)]
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
@@ -27,6 +27,17 @@ const MAX_OUTPUT: usize = 64 * 1024;
 const MAX_DURATION: Duration = Duration::from_secs(120);
 const JOB_PIDS: &str = "32";
 const JOB_MEMORY_BYTES: &str = "1073741824";
+
+#[cfg(test)]
+static JOB_START_OBSERVER: Mutex<Option<(PathBuf, mpsc::Sender<()>)>> = Mutex::new(None);
+
+/// A fixture can wait for the real bwrap child before revoking a grant.
+#[cfg(test)]
+pub(crate) fn observe_job_start(root: &Path) -> Receiver<()> {
+    let (sender, receiver) = mpsc::channel();
+    *JOB_START_OBSERVER.lock().unwrap() = Some((root.to_path_buf(), sender));
+    receiver
+}
 // Bubblewrap binds the pinned root after the host mount-table check. Recheck
 // inside its private mount namespace before any workspace-controlled program
 // starts, closing a host mount change during that setup interval.
@@ -168,6 +179,10 @@ impl SandboxRoot {
         })
     }
 
+    pub(crate) fn identity(&self) -> (u64, u64) {
+        (self.device, self.inode)
+    }
+
     fn unchanged(&self) -> io::Result<()> {
         let current = fs::symlink_metadata(&self.path)?;
         if !current.is_dir() || current.dev() != self.device || current.ino() != self.inode {
@@ -180,7 +195,8 @@ impl SandboxRoot {
     }
 }
 
-/// Only these exact read-only diagnostics can be requested by future policy code.
+/// Only these exact read-only diagnostics can be requested by policy code.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Diagnostic {
     GitStatus,
     GitDiff,
@@ -190,7 +206,7 @@ pub(crate) enum Diagnostic {
 }
 
 impl Diagnostic {
-    fn argv(&self) -> (&'static str, &'static [&'static str]) {
+    pub(crate) fn argv(&self) -> (&'static str, &'static [&'static str]) {
         match self {
             Self::GitStatus => (
                 "/usr/bin/git",
@@ -204,6 +220,40 @@ impl Diagnostic {
             Self::CargoCheckLocked => ("/toolchain/bin/cargo", &["check", "--locked", "--offline"]),
             Self::CargoTestLocked => ("/toolchain/bin/cargo", &["test", "--locked", "--offline"]),
         }
+    }
+
+    /// The model supplies both fields, but neither becomes command authority.
+    /// Only a byte-for-byte match to one fixed profile is accepted.
+    pub(crate) fn parse(arguments: &str) -> io::Result<Self> {
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Proposal {
+            executable: String,
+            argv: Vec<String>,
+        }
+        let proposal: Proposal = serde_json::from_str(arguments).map_err(io::Error::other)?;
+        for diagnostic in [
+            Self::GitStatus,
+            Self::GitDiff,
+            Self::CargoVersion,
+            Self::CargoCheckLocked,
+            Self::CargoTestLocked,
+        ] {
+            let (executable, argv) = diagnostic.argv();
+            if proposal.executable == executable
+                && proposal
+                    .argv
+                    .iter()
+                    .map(String::as_str)
+                    .eq(argv.iter().copied())
+            {
+                return Ok(diagnostic);
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Diagnostic command is not allowed",
+        ))
     }
 }
 
@@ -293,6 +343,19 @@ pub(crate) struct SandboxResult {
     pub(crate) stderr: Vec<u8>,
     pub(crate) truncated: bool,
     pub(crate) elapsed: Duration,
+}
+
+/// Check the host's exact qualified profile before granting terminal access.
+/// The job repeats these checks immediately before execution.
+pub(crate) fn preflight(root: &SandboxRoot) -> io::Result<()> {
+    root.unchanged()?;
+    reject_nested_mounts(&root.path)?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let cancelled = AtomicBool::new(false);
+    verify_bwrap(Path::new(BWRAP), deadline, &cancelled)?;
+    probe_namespace(None, deadline, &cancelled)?;
+    let _cgroup = JobCgroup::create()?;
+    Ok(())
 }
 
 /// Runs only after all sandbox prerequisites have been checked; any failure executes nothing.
@@ -524,6 +587,15 @@ fn run_contained(
     }
     check_ready(deadline, cancelled)?;
     let mut child = ChildGuard(command.spawn()?);
+    #[cfg(test)]
+    if let Ok(mut observer) = JOB_START_OBSERVER.lock()
+        && observer
+            .as_ref()
+            .is_some_and(|(path, _)| path == &root.path)
+        && let Some((_, sender)) = observer.take()
+    {
+        let _ = sender.send(());
+    }
     check_ready(deadline, cancelled)?;
     let overflow = Arc::new(AtomicBool::new(false));
     let remaining = Arc::new(AtomicUsize::new(output_cap));
@@ -947,6 +1019,25 @@ mod tests {
     use std::net::TcpListener;
     use std::os::unix::fs::symlink;
     use std::os::unix::net::UnixListener;
+
+    #[test]
+    fn diagnostic_policy_accepts_only_fixed_executable_and_argv() {
+        assert_eq!(
+            Diagnostic::parse(
+                r#"{"executable":"/usr/bin/git","argv":["-c","core.pager=cat","status","--short"]}"#
+            )
+            .unwrap(),
+            Diagnostic::GitStatus
+        );
+        for proposed in [
+            r#"{"executable":"/bin/sh","argv":["-c","id"]}"#,
+            r#"{"executable":"/usr/bin/git","argv":["-c","core.pager=cat","status","--short; id"]}"#,
+            r#"{"executable":"/toolchain/bin/cargo","argv":["test","--locked"]}"#,
+            r#"{"executable":"/usr/bin/git","argv":["-c","core.pager=cat","status","--short"],"cwd":"/tmp"}"#,
+        ] {
+            assert!(Diagnostic::parse(proposed).is_err(), "{proposed}");
+        }
+    }
 
     #[test]
     fn fixture_git_and_cargo_run_in_pinned_readonly_workspace() {
