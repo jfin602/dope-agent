@@ -290,8 +290,18 @@ fn fetch_projects() -> io::Result<(Vec<ProjectEntry>, Vec<String>)> {
 
 fn show_projects(ui: &AssistantWindow, entries: Vec<ProjectEntry>, invalid: Vec<String>) {
     let selected = ui.get_project_selected_id().to_string();
-    let current = entries.iter().find(|entry| entry.id == selected);
+    // Preserve a row the user deliberately chose. On first open, select the
+    // daemon's active project so its full name and root are visible even when
+    // the compact header has to elide a long title.
+    let current = entries
+        .iter()
+        .find(|entry| entry.id == selected)
+        .or_else(|| {
+            let active = ui.get_active_brain_id();
+            entries.iter().find(|entry| entry.id == active.as_str())
+        });
     if let Some(project) = current {
+        ui.set_project_selected_id(project.id.clone().into());
         ui.set_project_selected_name(project.name.clone().into());
         ui.set_project_selected_root(project.root.clone().into());
         ui.set_project_selected_database(project.database_path.clone().into());

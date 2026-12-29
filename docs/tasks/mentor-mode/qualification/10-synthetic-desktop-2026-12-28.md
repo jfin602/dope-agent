@@ -1,0 +1,17 @@
+# Mentor 10 follow-up — isolated synthetic desktop
+
+Date: 2026-12-28. Parent: `3db33a7` on `codex/mentor-integration`. Result: **PASS for the inspected Xvfb interaction; OPEN for native Mint/Cinnamon/X11, physical voice and installed-service acceptance.** This follow-up fixes one visible Projects-page state mismatch found after the integrated receipt. It does not revise the earlier source or local OS evidence.
+
+## Fixture and exercised path
+
+Built the current branch with `CARGO_TARGET_DIR=/dev/shm/dope-agent-mentor-sandbox-target cargo build`, then ran the source-built daemon and Slint desktop under `xvfb-run -a -s '-screen 0 1024x768x24'`. A fresh temporary `HOME` and `XDG_RUNTIME_DIR` held the config, socket and project registry; General memory and voice were explicitly disabled. A temporary user-owned project root was used. The CLI's project-creation prompt was answered through a pseudo-terminal; the temporary path and private brain were confirmed. Python Xlib/XTest sent actual pointer clicks to the 460×420 Slint window, and Pillow captured its X11 pixels. The temporary daemon and desktop were terminated at the end.
+
+The first screenshot exposed a contradiction: the header reflected a project selected by the CLI while the Projects page said “No project selected,” with no row details selected. The page now derives its empty-status text from the daemon-confirmed brain and initially selects the active row for full name/root inspection. [Projects page after fix](10-synthetic-desktop/projects.png) shows the active long-name row, full name, root and a private-brain path preview without covering the top-row controls. [Create form](10-synthetic-desktop/create-form.png) shows both folder choices, fields, persistence notice and disabled submit in an empty form. The form was visually inspected; its submit path remains covered by source fixtures, not this Xvfb interaction.
+
+From General mode, clicking a project row and **Select** displayed the [exact read-scope confirmation](10-synthetic-desktop/selection-confirmation.png), including the long name, temporary root, hidden-file warning and separate terminal/screen permissions. Clicking **Confirm once** returned a project `BrainStatus` with a new epoch and `folder read: granted`; the [selected header](10-synthetic-desktop/selected-header.png) elided the long name without overlapping Projects, Settings, Memory, Pin, Sticky or close. Settings and Memory navigation were also observed on the synthetic display; the memory inspector opened for the selected project.
+
+`CARGO_TARGET_DIR=/dev/shm/dope-agent-mentor-sandbox-target make verify` passed after the UI fix: formatting, all-target compilation, strict Clippy and **354 passed, 0 failed, 8 ignored**. `cargo build` passed. `git diff --check` passed before staging. The initial synthetic setup rejected an unsafe temporary `.config` parent; changing the fixture directories to private mode 0700 satisfied the app's intended ownership check. The first pointer probe missed because Xvfb placed the window at screen y=348; later clicks used the actual window origin. These fixture corrections did not relax product checks.
+
+## Limits
+
+Xvfb had no Cinnamon window manager, physical audio device, loaded reasoning model or installed Dope Agent service. It does not qualify Pin/Sticky workspace behavior, drag/focus, physical voice, real-model teaching quality, switch/answer latency or resource cost on the target desktop. No real user database, screen or microphone was accessed. The integrated Task 10 outcome remains **PARTIAL**.

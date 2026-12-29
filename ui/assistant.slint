@@ -960,7 +960,7 @@ export component AssistantWindow inherits Window {
             }
             Text {
                 height: 31px;
-                text: root.projects-busy ? "Working..." : (root.projects-status == "" ? "No project selected. Registered brains are separate and persistent." : root.projects-status);
+                text: root.projects-busy ? "Working..." : (root.projects-status == "" ? (root.active-brain-id == "" ? "General assistant selected. Registered brains are separate and persistent." : "Project selected. Registered brains are separate and persistent.") : root.projects-status);
                 color: #c7d0df; font-size: 10px; wrap: word-wrap;
             }
             ScrollView {
