@@ -1778,12 +1778,8 @@ fn handle_client(
     if let Some(epoch) = ask_delivery_epoch {
         match crate::inference::deliver_ask_if_current(&config, epoch, || {
             if let Some(grant) = &config.terminal_grant {
-                grant.check(&config.brains).map_err(|_| {
-                    io::Error::new(
-                        io::ErrorKind::Interrupted,
-                        "Terminal scope changed before reply delivery",
-                    )
-                })?;
+                return grant
+                    .with_current(&config.brains, || write_response(&mut stream, &response));
             }
             write_response(&mut stream, &response)
         }) {
@@ -1898,12 +1894,15 @@ fn stream_ask(
         Ok(reply) => {
             match crate::inference::deliver_ask_if_current(config, reply.authority_epoch, || {
                 if let Some(grant) = &config.terminal_grant {
-                    grant.check(&config.brains).map_err(|_| {
-                        io::Error::new(
-                            io::ErrorKind::Interrupted,
-                            "Terminal scope changed before reply delivery",
+                    return grant.with_current(&config.brains, || {
+                        stream_chunks(&mut wire.borrow_mut(), turn_id, &next, &reply.text, true)?;
+                        stream_event(
+                            &mut wire.borrow_mut(),
+                            turn_id,
+                            &next,
+                            StreamEvent::Complete,
                         )
-                    })?;
+                    });
                 }
                 stream_chunks(&mut wire.borrow_mut(), turn_id, &next, &reply.text, true)?;
                 stream_event(
@@ -3469,11 +3468,20 @@ mod tests {
             "{reply:?}"
         );
         provider.join().unwrap();
-        let saved = ContextEngine::open_existing_at(&registry.database_path(&project.id).unwrap())
-            .unwrap()
-            .recent_exchanges()
-            .unwrap();
-        assert!(saved.is_empty(), "Diagnostic output must remain transient");
+        let saved =
+            ContextEngine::open_existing_at(&registry.database_path(&project.id).unwrap()).unwrap();
+        assert!(
+            saved.recent_exchanges().unwrap().is_empty(),
+            "Diagnostic output must remain transient"
+        );
+        let (documents, _) = saved.list_page(None).unwrap();
+        assert_eq!(documents.len(), 1);
+        assert_eq!(documents[0].kind, "diagnostic");
+        assert_eq!(documents[0].uncertainty, "verified_execution_only");
+        assert!(documents[0].text.contains("cargo test --locked --offline"));
+        assert!(!documents[0].text.contains("sandbox_contract"));
+        assert!(!documents[0].text.contains("HOST_SECRET_MARKER"));
+        assert!(documents[0].answer.is_empty());
         assert!(!fs::read(root.join("src/lib.rs")).unwrap().is_empty());
         assert_eq!(fs::read(&outside).unwrap(), b"HOST_SECRET_MARKER");
         assert_eq!(fs::read(&unrelated_db).unwrap(), b"OTHER_BRAIN_MARKER");

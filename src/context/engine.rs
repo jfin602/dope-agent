@@ -1,7 +1,8 @@
 //! The versioned SQLite authority for completed context documents.
 //!
-//! It owns validated exchanges and user corrections. Read-only activity
-//! projections reuse those documents without adding another history store.
+//! It owns validated exchanges, corrections, derived evidence and compact
+//! sandbox outcomes. Read-only projections reuse those documents without
+//! adding another history store.
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
@@ -15,14 +16,18 @@ use serde::{Deserialize, Serialize};
 use crate::config::AgentPaths;
 
 mod derived;
+mod diagnostic;
 pub(crate) use derived::{
     Attribution, ConsolidationSource, DerivedCandidate, DerivedKind, ObservationOrigin,
 };
 use derived::{
     owner_derived_description, rebuild_derived_index, validate_derived, validate_derived_index,
 };
+pub(crate) use diagnostic::VerifiedDiagnostic;
 
-const VERSION: i64 = 8;
+const VERSION: i64 = 10;
+const DIAGNOSTIC_PREVIOUS_VERSION: i64 = 9;
+const MAINTENANCE_VERSION: i64 = 8;
 const DERIVED_VERSION: i64 = 7;
 const PREVIOUS_VERSION: i64 = 6;
 const LEGACY_VERSION: i64 = 5;
@@ -269,7 +274,10 @@ impl ContextEngine {
         let readonly = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
             .map_err(db_error)?;
         check_capabilities(&readonly)?;
-        if database_version(&readonly)? != VERSION {
+        if !matches!(
+            database_version(&readonly)?,
+            VERSION | DIAGNOSTIC_PREVIOUS_VERSION
+        ) {
             return Err(invalid("Project brain needs a controlled schema upgrade"));
         }
         validate_existing(&readonly)?;
@@ -339,18 +347,25 @@ impl ContextEngine {
                     upgrade_v5(&mut connection)?;
                     upgrade_v6(&mut connection)?;
                     upgrade_v7(&mut connection)?;
+                    upgrade_v8(&mut connection)?;
+                    upgrade_v9(&mut connection)?;
                 }
                 PREVIOUS_VERSION => {
                     upgrade_v6(&mut connection)?;
                     upgrade_v7(&mut connection)?;
+                    upgrade_v8(&mut connection)?;
+                    upgrade_v9(&mut connection)?;
                 }
                 DERIVED_VERSION => {
                     upgrade_v7(&mut connection)?;
-                    if validate_v8_index(&connection).is_err() {
-                        rebuild_fts(&mut connection)?;
-                        validate_v8_index(&connection)?;
-                    }
+                    upgrade_v8(&mut connection)?;
+                    upgrade_v9(&mut connection)?;
                 }
+                MAINTENANCE_VERSION => {
+                    upgrade_v8(&mut connection)?;
+                    upgrade_v9(&mut connection)?;
+                }
+                DIAGNOSTIC_PREVIOUS_VERSION => upgrade_v9(&mut connection)?,
                 VERSION => {
                     if validate_v8_index(&connection).is_err() {
                         // The primary records were validated read-only above. A derived
@@ -896,6 +911,19 @@ impl ContextEngine {
                     format!("Corrects #{source_id}"),
                 )
             }
+            "diagnostic" => {
+                let record = diagnostic::parse(&row.encoded)?;
+                let (text, provenance) = record.owner_description();
+                (
+                    text,
+                    String::new(),
+                    None,
+                    "sandbox_diagnostic",
+                    "verified_execution_only".into(),
+                    "normal".into(),
+                    provenance,
+                )
+            }
             "observation" | "episode" | "knowledge" | "task" => {
                 let (text, uncertainty, scope, provenance) =
                     owner_derived_description(&self.connection, row.id, &row.kind, &row.encoded)?;
@@ -940,7 +968,7 @@ impl ContextEngine {
         }
         let transaction = self.connection.transaction().map_err(db_error)?;
         let exists: bool = transaction.query_row(
-            "SELECT EXISTS(SELECT 1 FROM documents WHERE id = ?1 AND kind IN ('exchange', 'correction', 'observation', 'episode', 'knowledge', 'task'))",
+            "SELECT EXISTS(SELECT 1 FROM documents WHERE id = ?1 AND kind IN ('exchange', 'correction', 'diagnostic', 'observation', 'episode', 'knowledge', 'task'))",
             [id], |row| row.get(0)).map_err(db_error)?;
         if !exists {
             return Err(io::Error::new(
@@ -1388,7 +1416,13 @@ fn create_schema_for_version(connection: &mut Connection, version: i64) -> io::R
     if count != 0 {
         return Err(invalid("Unversioned database is not empty"));
     }
-    transaction.execute_batch(SCHEMA).map_err(db_error)?;
+    transaction
+        .execute_batch(if version >= DIAGNOSTIC_PREVIOUS_VERSION {
+            SCHEMA
+        } else {
+            V8_SCHEMA
+        })
+        .map_err(db_error)?;
     transaction.execute_batch(INDEX).map_err(db_error)?;
     transaction.execute_batch(EXPIRY_COLUMN).map_err(db_error)?;
     transaction.execute_batch(FTS_SCHEMA).map_err(db_error)?;
@@ -1421,11 +1455,27 @@ fn validate_existing(connection: &Connection) -> io::Result<()> {
     }
     if !matches!(
         version,
-        LEGACY_VERSION | PREVIOUS_VERSION | DERIVED_VERSION | VERSION
+        EXCHANGE_VERSION
+            | LEGACY_VERSION
+            | PREVIOUS_VERSION
+            | DERIVED_VERSION
+            | MAINTENANCE_VERSION
+            | DIAGNOSTIC_PREVIOUS_VERSION
+            | VERSION
     ) {
         return Err(invalid("Unsupported context database version"));
     }
-    if version == VERSION {
+    if version == EXCHANGE_VERSION {
+        return validate_v1(connection);
+    }
+    if matches!(version, VERSION | DIAGNOSTIC_PREVIOUS_VERSION) {
+        validate_v9_schema(connection)?;
+        validate_documents(connection, true, true)?;
+        validate_derived(connection)?;
+        validate_maintenance_sources(connection)?;
+        return Ok(());
+    }
+    if version == MAINTENANCE_VERSION {
         validate_v8_schema(connection)?;
         validate_documents(connection, true, true)?;
         validate_derived(connection)?;
@@ -1485,6 +1535,7 @@ fn validate_documents(
     has_expiry: bool,
     allow_derived: bool,
 ) -> io::Result<()> {
+    let allow_diagnostic = database_version(connection)? == VERSION;
     let expiry = if has_expiry { ", expires_at" } else { "" };
     let mut rows = connection
         .prepare(&format!("SELECT id, kind, scope, source, revision, lifecycle, created_at, updated_at, tool_backed, payload{expiry} FROM documents"))
@@ -1524,6 +1575,22 @@ fn validate_documents(
             payload,
             expires_at,
         ) = record.map_err(db_error)?;
+        if kind == "diagnostic" {
+            if !allow_diagnostic
+                || scope != "normal"
+                || source != "sandbox_diagnostic"
+                || revision != 1
+                || lifecycle != "active"
+                || tool_backed != 1
+                || expires_at.is_some()
+                || created_at.len() != 24
+                || !created_at.ends_with('Z')
+            {
+                return Err(invalid("Invalid diagnostic document metadata"));
+            }
+            diagnostic::parse(&payload)?;
+            continue;
+        }
         if allow_derived
             && matches!(
                 kind.as_str(),
@@ -1570,6 +1637,9 @@ fn validate_documents(
         } else {
             parse_correction(id, &payload)?;
         }
+    }
+    if allow_diagnostic {
+        diagnostic::validate_collection(connection)?;
     }
     let mut statement = connection
         .prepare(
@@ -1724,7 +1794,16 @@ fn validate_context_metadata(connection: &Connection) -> io::Result<()> {
 
 fn validate_v8_schema(connection: &Connection) -> io::Result<()> {
     let mut expected = Connection::open_in_memory().map_err(db_error)?;
-    create_schema(&mut expected)?;
+    create_schema_for_version(&mut expected, MAINTENANCE_VERSION)?;
+    if schema_objects(connection)? != schema_objects(&expected)? {
+        return Err(invalid("Unexpected context database schema"));
+    }
+    validate_context_metadata(connection)
+}
+
+fn validate_v9_schema(connection: &Connection) -> io::Result<()> {
+    let mut expected = Connection::open_in_memory().map_err(db_error)?;
+    create_schema_for_version(&mut expected, DIAGNOSTIC_PREVIOUS_VERSION)?;
     if schema_objects(connection)? != schema_objects(&expected)? {
         return Err(invalid("Unexpected context database schema"));
     }
@@ -1770,8 +1849,75 @@ fn upgrade_v7(connection: &mut Connection) -> io::Result<()> {
         [],
     ).map_err(db_error)?;
     transaction
+        .execute_batch(&format!("PRAGMA user_version = {MAINTENANCE_VERSION}"))
+        .map_err(db_error)?;
+    transaction.commit().map_err(db_error)
+}
+
+/// Version 9 raises the encoded payload ceiling so every valid legacy v1
+/// exchange, including control-character-heavy text, has a lossless home.
+fn upgrade_v8(connection: &mut Connection) -> io::Result<()> {
+    let transaction = connection.transaction().map_err(db_error)?;
+    validate_v8_schema(&transaction)?;
+    let prior_sequence: i64 = transaction
+        .query_row(
+            "SELECT coalesce((SELECT seq FROM sqlite_sequence WHERE name = 'documents'), 0)",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(db_error)?;
+    transaction
+        .execute_batch("ALTER TABLE documents RENAME TO documents_v8")
+        .map_err(db_error)?;
+    transaction.execute_batch(SCHEMA).map_err(db_error)?;
+    transaction.execute_batch(EXPIRY_COLUMN).map_err(db_error)?;
+    transaction.execute(
+        "INSERT INTO documents (id, kind, created_at, updated_at, scope, source, revision, lifecycle, tool_backed, payload, expires_at) SELECT id, kind, created_at, updated_at, scope, source, revision, lifecycle, tool_backed, payload, expires_at FROM documents_v8",
+        [],
+    ).map_err(db_error)?;
+    transaction
+        .execute_batch("DROP TABLE documents_v8")
+        .map_err(db_error)?;
+    transaction.execute_batch(INDEX).map_err(db_error)?;
+    transaction
+        .execute("DELETE FROM sqlite_sequence WHERE name = 'documents'", [])
+        .map_err(db_error)?;
+    transaction
+        .execute(
+            "INSERT INTO sqlite_sequence(name, seq) VALUES ('documents', ?1)",
+            [prior_sequence],
+        )
+        .map_err(db_error)?;
+    transaction
+        .execute("DELETE FROM document_fts", [])
+        .map_err(db_error)?;
+    backfill_fts(&transaction)?;
+    rebuild_derived_index(&transaction)?;
+    transaction
+        .execute_batch(&format!(
+            "PRAGMA user_version = {DIAGNOSTIC_PREVIOUS_VERSION}"
+        ))
+        .map_err(db_error)?;
+    transaction.commit().map_err(db_error)
+}
+
+/// Version 10 adds a validated compact sandbox outcome kind without changing
+/// the table layout or rewriting existing documents. The marker is committed
+/// atomically so a failed upgrade leaves the v9 brain intact.
+fn upgrade_v9(connection: &mut Connection) -> io::Result<()> {
+    upgrade_v9_steps(connection, || Ok(()))
+}
+
+fn upgrade_v9_steps(
+    connection: &mut Connection,
+    before_commit: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    validate_v9_index(connection)?;
+    let transaction = connection.transaction().map_err(db_error)?;
+    transaction
         .execute_batch(&format!("PRAGMA user_version = {VERSION}"))
         .map_err(db_error)?;
+    before_commit()?;
     transaction.commit().map_err(db_error)
 }
 
@@ -2335,6 +2481,190 @@ mod tests {
             assert!(ContextEngine::open_at(&path).is_err());
             assert_eq!(fs::read(&path).unwrap(), before);
         }
+    }
+
+    #[test]
+    fn v1_migration_preserves_ids_timestamps_text_and_tool_markers() {
+        let dir = private_dir();
+        let path = dir.path().join("memory.db");
+        let legacy = Connection::open(&path).unwrap();
+        legacy.execute_batch(V1_SCHEMA).unwrap();
+        legacy.execute(
+            "INSERT INTO exchanges (id, created_at, user_message, final_answer, tool_backed) VALUES (2, '2026-01-01T00:00:00.000Z', 'café 🦀', 'first answer', 0)",
+            [],
+        ).unwrap();
+        legacy.execute(
+            "INSERT INTO exchanges (id, created_at, user_message, final_answer, tool_backed) VALUES (9, '2026-01-01T00:00:00.000Z', 'tool request', 'tool answer', 1)",
+            [],
+        ).unwrap();
+        legacy.execute_batch("PRAGMA user_version = 1").unwrap();
+        drop(legacy);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        // The owner can inspect an existing store while persistence is off.
+        let mut engine = ContextEngine::open_existing_at(&path).unwrap();
+        assert_eq!(database_version(&engine.connection).unwrap(), VERSION);
+        let recent = engine.recent_exchanges().unwrap();
+        assert_eq!(recent.iter().map(|row| row.id).collect::<Vec<_>>(), [2, 9]);
+        assert_eq!(recent[0].created_at, "2026-01-01T00:00:00.000Z");
+        assert_eq!(recent[1].created_at, recent[0].created_at);
+        assert_eq!(recent[0].request, "café 🦀");
+        assert_eq!(recent[0].answer, "first answer");
+        assert!(!recent[0].tool_backed);
+        assert_eq!(recent[1].request, "tool request");
+        assert_eq!(recent[1].answer, "tool answer");
+        assert!(recent[1].tool_backed);
+        assert_eq!(
+            engine
+                .list_page(None)
+                .unwrap()
+                .0
+                .iter()
+                .map(|row| row.id)
+                .collect::<Vec<_>>(),
+            [9, 2]
+        );
+        assert_eq!(engine.owner_search("café").unwrap()[0].id, 2);
+        engine.forget(9).unwrap();
+        drop(engine);
+        let mut reopened = ContextEngine::open_at(&path).unwrap();
+        assert_eq!(reopened.recent_exchanges().unwrap().len(), 1);
+        assert_eq!(
+            reopened.commit_exchange("new", "answer", false).unwrap(),
+            10
+        );
+    }
+
+    #[test]
+    fn v1_late_failure_restores_original_file() {
+        let dir = private_dir();
+        let path = dir.path().join("memory.db");
+        let legacy = Connection::open(&path).unwrap();
+        legacy.execute_batch(V1_SCHEMA).unwrap();
+        legacy.execute("INSERT INTO exchanges (id, user_message, final_answer, tool_backed) VALUES (7, 'request', 'answer', 1)", []).unwrap();
+        legacy.execute_batch("PRAGMA user_version = 1").unwrap();
+        drop(legacy);
+        let before = fs::read(&path).unwrap();
+        let mut connection = Connection::open(&path).unwrap();
+        assert!(
+            migrate_v1_steps(&mut connection, || Err(io::Error::other(
+                "injected late failure"
+            )))
+            .is_err()
+        );
+        assert_eq!(database_version(&connection).unwrap(), EXCHANGE_VERSION);
+        assert_eq!(
+            schema_objects(&connection).unwrap(),
+            vec![("table".into(), "exchanges".into(), V1_SCHEMA.into())]
+        );
+        drop(connection);
+        assert_eq!(fs::read(&path).unwrap(), before);
+    }
+
+    #[test]
+    fn v1_maximum_retained_history_and_escaped_payloads_migrate_losslessly() {
+        let mut connection = Connection::open_in_memory().unwrap();
+        connection.execute_batch(V1_SCHEMA).unwrap();
+        let request = "\u{1}".repeat(MAX_REQUEST_BYTES);
+        let answer = "\u{1}".repeat(MAX_ANSWER_BYTES);
+        let transaction = connection.transaction().unwrap();
+        for id in 1..=MAX_DOCUMENTS {
+            transaction.execute(
+                "INSERT INTO exchanges (id, user_message, final_answer, tool_backed) VALUES (?1, ?2, ?3, ?4)",
+                params![id, request, answer, id % 2],
+            ).unwrap();
+        }
+        transaction
+            .execute_batch("PRAGMA user_version = 1")
+            .unwrap();
+        transaction.commit().unwrap();
+        migrate_v1(&mut connection).unwrap();
+        let count: i64 = connection
+            .query_row("SELECT count(*) FROM documents", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, MAX_DOCUMENTS);
+        let encoded: String = connection
+            .query_row(
+                "SELECT payload FROM documents WHERE id = ?1",
+                [MAX_DOCUMENTS],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let migrated: ExchangePayload = serde_json::from_str(&encoded).unwrap();
+        assert_eq!((migrated.request, migrated.answer), (request, answer));
+    }
+
+    #[test]
+    fn v8_upgrade_preserves_rows_indexes_and_nonreused_ids() {
+        let mut connection = Connection::open_in_memory().unwrap();
+        create_schema_for_version(&mut connection, MAINTENANCE_VERSION).unwrap();
+        let payload =
+            serde_json::to_string(&ExchangePayload::new("original café", "answer").unwrap())
+                .unwrap();
+        for id in [7, 12] {
+            connection.execute(
+                "INSERT INTO documents (id, kind, scope, source, revision, lifecycle, tool_backed, payload) VALUES (?1, 'exchange', 'normal', 'user_turn', 1, 'active', 0, ?2)",
+                params![id, payload],
+            ).unwrap();
+        }
+        backfill_fts(&connection).unwrap();
+        connection
+            .execute("DELETE FROM documents WHERE id = 12", [])
+            .unwrap();
+        connection
+            .execute("DELETE FROM document_fts WHERE rowid = 12", [])
+            .unwrap();
+        let before = primary_rows(&connection);
+        upgrade_v8(&mut connection).unwrap();
+        assert_eq!(primary_rows(&connection), before);
+        assert_eq!(
+            database_version(&connection).unwrap(),
+            DIAGNOSTIC_PREVIOUS_VERSION
+        );
+        upgrade_v9(&mut connection).unwrap();
+        assert_eq!(primary_rows(&connection), before);
+        assert_eq!(database_version(&connection).unwrap(), VERSION);
+        let matches: i64 = connection
+            .query_row(
+                "SELECT count(*) FROM document_fts WHERE document_fts MATCH 'café'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(matches, 1);
+        connection.execute(
+            "INSERT INTO documents (kind, scope, source, revision, lifecycle, tool_backed, payload) VALUES ('exchange', 'normal', 'user_turn', 1, 'active', 0, ?1)",
+            [payload],
+        ).unwrap();
+        assert_eq!(connection.last_insert_rowid(), 13);
+    }
+
+    #[test]
+    fn v9_upgrade_failure_preserves_version_and_primary_records() {
+        let mut connection = Connection::open_in_memory().unwrap();
+        create_schema_for_version(&mut connection, DIAGNOSTIC_PREVIOUS_VERSION).unwrap();
+        let payload =
+            serde_json::to_string(&ExchangePayload::new("prior lesson", "kept").unwrap()).unwrap();
+        connection.execute(
+            "INSERT INTO documents (kind, scope, source, revision, lifecycle, tool_backed, payload) VALUES ('exchange', 'normal', 'user_turn', 1, 'active', 0, ?1)",
+            [payload],
+        ).unwrap();
+        backfill_fts(&connection).unwrap();
+        let before = primary_rows(&connection);
+
+        let error = upgrade_v9_steps(&mut connection, || {
+            Err(io::Error::other("injected failure"))
+        });
+        assert!(error.is_err());
+        assert_eq!(
+            database_version(&connection).unwrap(),
+            DIAGNOSTIC_PREVIOUS_VERSION
+        );
+        assert_eq!(primary_rows(&connection), before);
+
+        upgrade_v9(&mut connection).unwrap();
+        assert_eq!(database_version(&connection).unwrap(), VERSION);
+        assert_eq!(primary_rows(&connection), before);
     }
 
     #[test]

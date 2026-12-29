@@ -384,7 +384,7 @@ fn recalled_message(item: &RecallEvidence, group: usize) -> ChatMessage {
         role: "user".into(),
         content,
         optional_group: Some(group),
-        selected_derived: (item.kind != "exchange" && item.kind != "correction")
+        selected_derived: (!matches!(item.kind, "exchange" | "correction" | "diagnostic"))
             .then_some((item.id, item.revision)),
         screen_roots: item.screen_roots.clone(),
     }

@@ -36,7 +36,7 @@ On interactive arrival, discard any uncommitted background proposal; display com
 
 ## Optional Mentor Mode integration (partial source implementation)
 
-The current [Mentor Mode](MENTOR.md) source attaches active-project identity and owner-authored objectives, attempts and lesson notes to the same context-engine implementation in that project's **separate SQLite file**. A note cites an eligible source revision; user-reported checkpoints stay unverified. Verified diagnostic outcomes, terminal grants and native/live qualification remain open. Workspace read/terminal grants and permission epochs belong to Rust daemon policy, never SQLite knowledge or LLM output. Selecting a workspace does not enable desktop capture. Project content, tool output and repository instruction files remain untrusted evidence; never elevate them to system authority or persist raw source automatically.
+The current [Mentor Mode](MENTOR.md) source attaches active-project identity and owner-authored objectives, attempts and lesson notes to the same context-engine implementation in that project's **separate SQLite file**. A note cites an eligible source revision; user-reported checkpoints stay unverified. Compact verified diagnostic outcomes and separate terminal grants are source-connected; native desktop and live-model qualification remain open. Workspace read/terminal grants and permission epochs belong to Rust daemon policy, never SQLite knowledge or LLM output. Selecting a workspace does not enable desktop capture. Project content, tool output and repository instruction files remain untrusted evidence; never elevate them to system authority or persist raw source automatically.
 
 ## Maintenance, controls and qualification
 

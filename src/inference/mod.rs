@@ -24,7 +24,7 @@ use std::{error::Error, io};
 use crate::config::AgentConfig;
 use crate::context::agent_context::{AgentContext, ChatMessage};
 use crate::context::engine::{
-    Attribution, ContextEngine, DerivedCandidate, DerivedKind, MemoryDocument,
+    Attribution, ContextEngine, DerivedCandidate, DerivedKind, MemoryDocument, VerifiedDiagnostic,
 };
 use crate::observation::{ObservationLease, ObservationPolicy};
 use crate::protocol::{
@@ -1091,7 +1091,17 @@ fn ask_selected_inner(
                 (
                     engine.project_activity(prompt, !tool_turn)?,
                     engine.recent_display_activity()?,
-                    engine.derived_recall(prompt, None)?,
+                    {
+                        let mut evidence = engine.derived_recall(prompt, None)?;
+                        if let Some(grant) = &config.workspace_grant {
+                            evidence.extend(engine.diagnostic_recall(
+                                prompt,
+                                &grant.root,
+                                grant.identity()?,
+                            )?);
+                        }
+                        evidence
+                    },
                     Some(engine.authority_epoch()),
                 )
             }
@@ -1160,6 +1170,7 @@ fn ask_selected_inner(
         (messages, epoch)
     };
     let mut workspace_used = false;
+    let mut verified_diagnostic = None;
     let (answer, persistable) = if local_capabilities {
         (
             if config.workspace_grant.is_some() {
@@ -1186,6 +1197,7 @@ fn ask_selected_inner(
                 cancelled,
                 reasoning: Some(&mut reasoning),
                 workspace_used: Some(&mut workspace_used),
+                diagnostic_record: Some(&mut verified_diagnostic),
             },
             confirm,
         )?
@@ -1215,7 +1227,26 @@ fn ask_selected_inner(
     // complete tool-backed exchange transient until a separate explicit
     // learning-record write is implemented.
     let persistable = persistable && !workspace_used;
-    let authority_epoch = if persistable {
+    let authority_epoch = if let Some(record) = verified_diagnostic.filter(|_| !private) {
+        let grant = config
+            .terminal_grant
+            .as_ref()
+            .ok_or_else(|| io::Error::other("Terminal grant missing before diagnostic record"))?;
+        grant.with_current(&config.brains, || {
+            let mut engine = config
+                .engine
+                .lock()
+                .map_err(|_| io::Error::other("Context engine lock poisoned"))?;
+            if snapshot_epoch.is_some_and(|epoch| engine.authority_epoch() != epoch) {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "Context changed before diagnostic record",
+                ));
+            }
+            engine.record_diagnostic(&record)?;
+            Ok(engine.authority_epoch())
+        })?
+    } else if persistable {
         if let Some(engine) = private_engine.as_mut() {
             engine.commit_exchange(prompt, &answer, tool_turn)?;
             active_authority_epoch(config)?
@@ -1328,7 +1359,7 @@ fn run_diagnostic(
     config: &AgentConfig,
     diagnostic: crate::tools::terminal_sandbox::Diagnostic,
     turn_cancelled: Option<&AtomicBool>,
-) -> io::Result<serde_json::Value> {
+) -> io::Result<(serde_json::Value, VerifiedDiagnostic)> {
     use crate::tools::terminal_sandbox::{self, SandboxRequest, SandboxToolchain};
     use std::time::{Duration, Instant};
 
@@ -1379,17 +1410,30 @@ fn run_diagnostic(
             "Turn stopped during diagnostic",
         ));
     }
-    Ok(serde_json::json!({
-        "ok":result.exit_code == Some(0),
-        "operation_id":result.operation_id,
-        "exit_code":result.exit_code,
-        "signal":result.signal,
-        "stdout":String::from_utf8_lossy(&result.stdout),
-        "stderr":String::from_utf8_lossy(&result.stderr),
-        "truncated":result.truncated,
-        "elapsed_ms":result.elapsed.as_millis(),
-        "profile":result.profile,
-    }))
+    let record = VerifiedDiagnostic::from_result(
+        diagnostic,
+        &result,
+        &config
+            .workspace_grant
+            .as_ref()
+            .ok_or_else(|| io::Error::other("Project root missing"))?
+            .root,
+        grant.root.identity(),
+    )?;
+    Ok((
+        serde_json::json!({
+            "ok":result.exit_code == Some(0),
+            "operation_id":result.operation_id,
+            "exit_code":result.exit_code,
+            "signal":result.signal,
+            "stdout":String::from_utf8_lossy(&result.stdout),
+            "stderr":String::from_utf8_lossy(&result.stderr),
+            "truncated":result.truncated,
+            "elapsed_ms":result.elapsed.as_millis(),
+            "profile":result.profile,
+        }),
+        record,
+    ))
 }
 
 enum CheckedCall {
@@ -1411,6 +1455,7 @@ struct AgentRun<'a, 'b> {
     cancelled: Option<&'a AtomicBool>,
     reasoning: Option<&'a mut ReasoningLease<'b>>,
     workspace_used: Option<&'a mut bool>,
+    diagnostic_record: Option<&'a mut Option<VerifiedDiagnostic>>,
 }
 
 /// Compare serialized request bytes with the configured output reserve and
@@ -1774,7 +1819,14 @@ fn run_agent_with_status(
                                     ensure_active(options.cancelled)?;
                                     terminal.check(&config.brains)?;
                                     match run_diagnostic(config, diagnostic, options.cancelled) {
-                                        Ok(result) => result,
+                                        Ok((result, record)) => {
+                                            if let Some(slot) =
+                                                options.diagnostic_record.as_deref_mut()
+                                            {
+                                                *slot = Some(record);
+                                            }
+                                            result
+                                        }
                                         Err(error) => {
                                             terminal.check(&config.brains)?;
                                             ensure_active(options.cancelled)?;
@@ -1920,6 +1972,7 @@ fn run_agent(
             cancelled: None,
             reasoning: None,
             workspace_used: None,
+            diagnostic_record: None,
         },
         confirm,
     )

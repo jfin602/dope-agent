@@ -87,11 +87,7 @@ pub(crate) struct TerminalGrant {
 }
 
 impl TerminalGrant {
-    pub(crate) fn check(&self, router: &BrainRouter) -> io::Result<()> {
-        let state = router
-            .state
-            .lock()
-            .map_err(|_| io::Error::other("Brain router poisoned"))?;
+    fn check_locked(&self, state: &SelectionState) -> io::Result<()> {
         if self.revoked.load(Ordering::Acquire)
             || self.brain != state.active
             || self.epoch != state.epoch
@@ -110,6 +106,30 @@ impl TerminalGrant {
             .as_ref()
             .ok_or_else(|| io::Error::other("Project read grant missing"))?
             .check_current()
+    }
+
+    pub(crate) fn check(&self, router: &BrainRouter) -> io::Result<()> {
+        self.with_current(router, || Ok(()))
+    }
+
+    /// Linearize a short database commit or reply with revocation. Revoke
+    /// cannot complete between the final scope check and this side effect.
+    pub(crate) fn with_current<T>(
+        &self,
+        router: &BrainRouter,
+        action: impl FnOnce() -> io::Result<T>,
+    ) -> io::Result<T> {
+        let state = router
+            .state
+            .lock()
+            .map_err(|_| io::Error::other("Brain router poisoned"))?;
+        self.check_locked(&state).map_err(|error| {
+            io::Error::new(
+                io::ErrorKind::Interrupted,
+                format!("Terminal scope changed: {error}"),
+            )
+        })?;
+        action()
     }
 }
 

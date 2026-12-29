@@ -27,6 +27,7 @@ const MAX_OUTPUT: usize = 64 * 1024;
 const MAX_DURATION: Duration = Duration::from_secs(120);
 const JOB_PIDS: &str = "32";
 const JOB_MEMORY_BYTES: &str = "1073741824";
+pub(crate) const PROFILE: &str = "bubblewrap 0.9.0; per-job cgroup 32 tasks/1 GiB; readonly workspace; private pid/net/home/build/tmp; socket/connect seccomp deny";
 
 #[cfg(test)]
 static JOB_START_OBSERVER: Mutex<Option<(PathBuf, mpsc::Sender<()>)>> = Mutex::new(None);
@@ -640,7 +641,7 @@ fn run_contained(
     let stderr = receive_output(stderr_reader)?;
     Ok(SandboxResult {
         operation_id,
-        profile: "bubblewrap 0.9.0; per-job cgroup 32 tasks/1 GiB; readonly workspace; private pid/net/home/build/tmp; socket/connect seccomp deny".into(),
+        profile: PROFILE.into(),
         exit_code: status.code(),
         signal: status.signal(),
         stdout,
