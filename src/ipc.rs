@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use crate::config::{AgentConfig, AgentPaths, SettingsDraft};
+use crate::config::AgentConfig;
 use std::sync::Arc;
 
 use tracing::{info, warn};
@@ -669,13 +669,19 @@ fn handle_client(
         .is_some_and(|lease| matches!(lease.id, BrainId::Project(_)))
         && matches!(
             decoded.as_ref(),
-            Ok(Request::ObservationChange { .. } | Request::GroundedAskStream { .. })
+            Ok(Request::ObservationChange {
+                action: ObservationAction::Grant { .. }
+                    | ObservationAction::Resume
+                    | ObservationAction::StoreGrant { .. }
+                    | ObservationAction::StoreResume,
+                ..
+            } | Request::GroundedAskStream { .. })
         )
     {
         return write_response(
             &mut stream,
             &Response::Error {
-                message: "Screen observation is unavailable in a selected project".into(),
+                message: "On-demand screen observation is unavailable in a selected project".into(),
             },
         );
     }
@@ -805,10 +811,7 @@ fn handle_client(
             },
 
             Ok(Request::ScreenMonitorSet { enabled, .. }) => {
-                let result = AgentPaths::new()
-                    .map_err(io::Error::other)
-                    .and_then(|paths| set_screen_monitor(&config, &paths, enabled));
-                match result {
+                match set_screen_monitor(&config, enabled) {
                     Ok(status) => Response::ObservationStatus { status },
                     Err(error) => Response::Error {
                         message: error.to_string(),
@@ -1009,7 +1012,13 @@ fn handle_client(
                             .observation
                             .lock()
                             .map_err(|_| io::Error::other("Observation state unavailable"))?;
+                        let revoked_monitor = matches!(action, ObservationAction::Revoke);
                         policy.change(expected_epoch, action)?;
+                        if revoked_monitor {
+                            config
+                                .screen_monitor_enabled
+                                .store(false, Ordering::Release);
+                        }
                         if let Some(Ok(identity)) = identity {
                             policy.bind_window(identity)?;
                         }
@@ -1947,11 +1956,10 @@ fn stream_ask(
     }
 }
 
-/// Persist and apply the owner's full-display permission in the running daemon.
-/// Keeping this live preserves the selected project and its separate read grant.
+/// Apply one-session full-display permission without changing the selected
+/// project or its separate read grant. A daemon restart always returns to off.
 fn set_screen_monitor(
     config: &AgentConfig,
-    paths: &AgentPaths,
     enabled: bool,
 ) -> io::Result<crate::protocol::ObservationStatus> {
     let current = config.screen_monitor_enabled.load(Ordering::Acquire);
@@ -1960,11 +1968,6 @@ fn set_screen_monitor(
     } else {
         None
     };
-    let (mut draft, original) = SettingsDraft::load(paths)?;
-    if draft.screen_monitor_enabled != enabled {
-        draft.screen_monitor_enabled = enabled;
-        draft.save(paths, &original)?;
-    }
     let mut policy = config
         .observation
         .lock()
@@ -2501,7 +2504,7 @@ mod tests {
         request_stream_at_with_status, set_screen_monitor, stream_chunks, stream_event,
         write_response,
     };
-    use crate::config::{AgentConfig, AgentPaths, SettingsDraft};
+    use crate::config::AgentConfig;
     use crate::context::context_budget::ContextBudget;
     use crate::context::engine::ContextEngine;
     use crate::projects::Registry;
@@ -2863,7 +2866,7 @@ mod tests {
     }
 
     #[test]
-    fn screen_toggle_keeps_selected_project_and_persists_permission() {
+    fn screen_toggle_keeps_selected_project_and_stays_in_this_session() {
         struct FullDisplay;
         impl crate::screen_capture::ScreenSource for FullDisplay {
             fn identify(
@@ -2887,43 +2890,44 @@ mod tests {
         let private = home.path().join(".config");
         fs::create_dir(&private).unwrap();
         fs::set_permissions(&private, fs::Permissions::from_mode(0o700)).unwrap();
-        let paths = AgentPaths::test_home(home.path());
         let registry = Registry::new(private.join("dope-agent"));
         let workspace = home.path().join("workspace");
         fs::create_dir(&workspace).unwrap();
         let project = registry.create_existing("Lessons", &workspace).unwrap();
         let mut config = Arc::try_unwrap(test_config()).ok().unwrap();
         config.screen_source = Arc::new(FullDisplay);
+        let config = Arc::new(config);
+        let server = RunningServer::with_config(Arc::clone(&config));
         let epoch = config
             .brains
             .select_project(&registry, &project.id)
             .unwrap();
 
-        let on = set_screen_monitor(&config, &paths, true).unwrap();
+        let on = set_screen_monitor(&config, true).unwrap();
         assert_eq!(on.phase, crate::protocol::ObservationPhase::Armed);
         assert!(config.screen_monitor_enabled.load(Ordering::Acquire));
-        assert!(
-            SettingsDraft::load(&paths)
-                .unwrap()
-                .0
-                .screen_monitor_enabled
-        );
         assert_eq!(config.brains.status().unwrap().2, epoch);
         assert_eq!(
             config.brains.status().unwrap().0,
             BrainId::Project(project.id.clone())
         );
 
-        let off = set_screen_monitor(&config, &paths, false).unwrap();
-        assert_eq!(off.phase, crate::protocol::ObservationPhase::Off);
+        let revoked = server.request(&Request::ObservationChange {
+            expected_epoch: on.epoch,
+            action: crate::protocol::ObservationAction::Revoke,
+        });
         assert!(
-            !SettingsDraft::load(&paths)
-                .unwrap()
-                .0
-                .screen_monitor_enabled
+            matches!(revoked, Response::ObservationStatus { status } if status.phase == ObservationPhase::Off)
         );
+        assert!(!config.screen_monitor_enabled.load(Ordering::Acquire));
+        assert_eq!(
+            set_screen_monitor(&config, true).unwrap().phase,
+            ObservationPhase::Armed
+        );
+        let off = set_screen_monitor(&config, false).unwrap();
+        assert_eq!(off.phase, crate::protocol::ObservationPhase::Off);
         assert_eq!(config.brains.status().unwrap().2, epoch);
-        assert!(!paths.memory_db().exists());
+        assert!(!home.path().join(".config/dope-agent/memory.db").exists());
     }
 
     #[test]

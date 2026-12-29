@@ -199,8 +199,9 @@ fn run_screen_monitor(
     }
 }
 
-/// Consent is the saved checkbox, not the presence of an open popup. The
-/// generation fence also rejects a result after a question has already ended.
+/// Consent is the running daemon's session checkbox, not the presence of an
+/// open popup. The generation fence also rejects a result after a question
+/// has already ended.
 fn process_screen_change(
     foreground: &AgentConfig,
     background: &AgentConfig,
@@ -509,20 +510,8 @@ impl Agent {
         let paths = AgentPaths::new().map_err(io::Error::other)?;
         let mut settings = AgentConfig::load(&paths)?;
         settings.start_memory(&paths)?;
-        if settings.screen_monitor_enabled.load(Ordering::Acquire) {
-            // Screen errors disable observation for this run without disabling
-            // ordinary text or voice requests.
-            match settings.screen_source.identify(0, &[]) {
-                Ok(identity) => {
-                    settings
-                        .observation
-                        .lock()
-                        .map_err(|_| io::Error::other("Observation state unavailable"))?
-                        .enable_screen_monitor(identity, true)?;
-                }
-                Err(error) => warn!(%error, "Screen monitor unavailable"),
-            }
-        }
+        // Screen capture has no startup grant. The desktop checkbox must
+        // establish it explicitly in each daemon session.
         let config = Arc::new(settings);
 
         // Start the IPC server with shared configuration

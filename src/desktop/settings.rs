@@ -94,6 +94,19 @@ fn refresh_observed_status(window: slint::Weak<AssistantWindow>, endpoint: Strin
 fn show_observation_status(ui: &AssistantWindow, status: &ObservationStatus) {
     let phase = observation_phase_label(status.phase);
     ui.set_observation_phase(phase.into());
+    // A replacement desktop must follow the daemon's session permission,
+    // including a revoke from the CLI. Do not overwrite an in-flight click.
+    if !ui.get_settings_busy() {
+        ui.set_settings_screen_enabled(
+            matches!(
+                status.phase,
+                ObservationPhase::Armed
+                    | ObservationPhase::Capturing
+                    | ObservationPhase::SendingImage
+                    | ObservationPhase::Paused
+            ) && matches!(&status.scope, Some(ObservationScope::Display { name }) if name == "all"),
+        );
+    }
     ui.set_observation_display_enabled(
         matches!(
             status.phase,
@@ -367,14 +380,8 @@ pub(super) fn install(
     hotkey_origin: Arc<AtomicBool>,
     hotkey_release: Arc<Mutex<Option<ReleaseLatch>>>,
 ) {
-    // The main-window checkbox reflects the saved daemon setting before the
-    // owner opens Settings. The daemon still decides whether X11 is available.
-    if let Ok((draft, _)) = AgentPaths::new()
-        .map_err(io::Error::other)
-        .and_then(|paths| SettingsDraft::load(&paths))
-    {
-        window.set_settings_screen_enabled(draft.screen_monitor_enabled);
-    }
+    // Screen capture begins off in every daemon session. The status request
+    // below refreshes the checkbox from the running daemon, never config.env.
     let observation_generation = Arc::new(AtomicU64::new(0));
     fetch_observation_status(window.as_weak(), observation_generation.clone());
     schedule_observation_poll(window.as_weak(), observation_generation.clone());
@@ -528,7 +535,6 @@ pub(super) fn install(
         ui.set_settings_output_tokens(draft.output_tokens.into());
         ui.set_settings_headroom_tokens(draft.headroom_tokens.into());
         ui.set_settings_memory_enabled(draft.memory_enabled);
-        ui.set_settings_screen_enabled(draft.screen_monitor_enabled);
         ui.set_settings_screen_capture_interval(draft.screen_capture_interval_secs.into());
         ui.set_settings_compaction_interval(draft.context_compaction_interval_secs.into());
         ui.set_settings_voice_enabled(draft.voice_enabled);
@@ -612,7 +618,6 @@ pub(super) fn install(
             output_tokens: ui.get_settings_output_tokens().to_string(),
             headroom_tokens: ui.get_settings_headroom_tokens().to_string(),
             memory_enabled: ui.get_settings_memory_enabled(),
-            screen_monitor_enabled: ui.get_settings_screen_enabled(),
             screen_capture_interval_secs: ui.get_settings_screen_capture_interval().to_string(),
             context_compaction_interval_secs: ui.get_settings_compaction_interval().to_string(),
             voice_enabled: ui.get_settings_voice_enabled(),

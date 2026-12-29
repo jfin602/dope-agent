@@ -67,7 +67,6 @@ impl AgentConfig {
         let mut output_tokens = 512;
         let mut headroom_tokens = 512;
         let mut memory_enabled = true;
-        let mut screen_monitor_enabled = false;
         let mut screen_capture_interval_secs = 15;
         let mut context_compaction_interval_secs = 300;
         let mut voice = VoiceSettings::default();
@@ -143,7 +142,9 @@ impl AgentConfig {
                     };
                 }
                 "DOPE_SCREEN_MONITOR_ENABLED" => {
-                    screen_monitor_enabled = parse_bool(key, value)?;
+                    // Accept older profiles, but a saved value cannot grant
+                    // screen capture after a daemon restart.
+                    parse_bool(key, value)?;
                 }
                 "DOPE_SCREEN_CAPTURE_INTERVAL_SECS" => {
                     screen_capture_interval_secs = parse_interval(key, value, 2, 3600)?;
@@ -219,7 +220,7 @@ impl AgentConfig {
             stream_reasoning_effort,
             budget,
             memory_enabled,
-            screen_monitor_enabled: Arc::new(AtomicBool::new(screen_monitor_enabled)),
+            screen_monitor_enabled: Arc::new(AtomicBool::new(false)),
             screen_capture_interval_secs,
             context_compaction_interval_secs,
             memory_path: paths.memory_db().to_path_buf(),
@@ -299,7 +300,6 @@ pub(crate) struct SettingsDraft {
     pub output_tokens: String,
     pub headroom_tokens: String,
     pub memory_enabled: bool,
-    pub screen_monitor_enabled: bool,
     pub screen_capture_interval_secs: String,
     pub context_compaction_interval_secs: String,
     pub voice_enabled: bool,
@@ -328,7 +328,6 @@ impl SettingsDraft {
                 output_tokens: value("DOPE_OUTPUT_TOKENS", "512"),
                 headroom_tokens: value("DOPE_HEADROOM_TOKENS", "512"),
                 memory_enabled: value("DOPE_MEMORY_ENABLED", "true") == "true",
-                screen_monitor_enabled: value("DOPE_SCREEN_MONITOR_ENABLED", "false") == "true",
                 screen_capture_interval_secs: value("DOPE_SCREEN_CAPTURE_INTERVAL_SECS", "15"),
                 context_compaction_interval_secs: value(
                     "DOPE_CONTEXT_COMPACTION_INTERVAL_SECS",
@@ -378,10 +377,9 @@ impl SettingsDraft {
             ("DOPE_OUTPUT_TOKENS", self.output_tokens.clone()),
             ("DOPE_HEADROOM_TOKENS", self.headroom_tokens.clone()),
             ("DOPE_MEMORY_ENABLED", self.memory_enabled.to_string()),
-            (
-                "DOPE_SCREEN_MONITOR_ENABLED",
-                self.screen_monitor_enabled.to_string(),
-            ),
+            // A Settings save restarts the daemon. Normalize legacy saved
+            // consent to off; the main-window checkbox is session scoped.
+            ("DOPE_SCREEN_MONITOR_ENABLED", "false".into()),
             (
                 "DOPE_SCREEN_CAPTURE_INTERVAL_SECS",
                 self.screen_capture_interval_secs.clone(),
@@ -565,11 +563,6 @@ impl AgentPaths {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn test_home(home: &Path) -> Self {
-        Self::for_home(home)
-    }
-
     pub(crate) fn read_config(&self) -> io::Result<String> {
         fs::read_to_string(&self.config)
     }
@@ -679,7 +672,7 @@ mod tests {
     }
 
     #[test]
-    fn screen_monitor_defaults_off_and_settings_persist_its_choice() {
+    fn screen_monitor_starts_off_even_when_an_old_profile_saved_on() {
         let (_dir, paths) = isolated_paths();
         let config = AgentConfig::load(&paths).unwrap();
         assert!(
@@ -687,17 +680,18 @@ mod tests {
                 .screen_monitor_enabled
                 .load(std::sync::atomic::Ordering::Acquire)
         );
-        let (mut draft, baseline) = SettingsDraft::load(&paths).unwrap();
-        assert!(!draft.screen_monitor_enabled);
-        draft.screen_monitor_enabled = true;
-        let saved = draft.save(&paths, &baseline).unwrap();
-        assert!(saved.contains("DOPE_SCREEN_MONITOR_ENABLED=true"));
+        fs::create_dir(&paths.root).unwrap();
+        fs::set_permissions(&paths.root, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(&paths.config, "DOPE_SCREEN_MONITOR_ENABLED=true\n").unwrap();
         assert!(
-            AgentConfig::load(&paths)
+            !AgentConfig::load(&paths)
                 .unwrap()
                 .screen_monitor_enabled
                 .load(std::sync::atomic::Ordering::Acquire)
         );
+        let (draft, baseline) = SettingsDraft::load(&paths).unwrap();
+        let saved = draft.save(&paths, &baseline).unwrap();
+        assert!(saved.contains("DOPE_SCREEN_MONITOR_ENABLED=false"));
     }
 
     #[test]

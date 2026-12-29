@@ -3,6 +3,9 @@ Description=Dope Agent user daemon
 
 [Service]
 Type=simple
+# The initial supported desktop is the local Mint/Cinnamon X11 seat. User
+# units started at login do not inherit DISPLAY from the later desktop session.
+Environment=DISPLAY=:0 XAUTHORITY=%h/.Xauthority XDG_SESSION_TYPE=x11
 ExecStart=%h/.local/bin/dope-agent run
 Restart=on-failure
 RestartSec=2

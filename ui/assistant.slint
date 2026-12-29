@@ -1274,12 +1274,11 @@ export component AssistantWindow inherits Window {
                 CheckBox { text: "Save General memory"; checked <=> root.settings-memory-enabled; }
                 Text { text: "Project brains are saved separately when you create them."; color: #b4b4ae; font-size: 11px; height: 28px; wrap: word-wrap; }
                 CheckBox { text: "Private next question"; checked <=> root.private-next; }
-                CheckBox { text: "Screen monitor"; checked <=> root.settings-screen-enabled; }
+                Text { text: "Screen monitor starts off after every agent start. Use the main-window checkbox to enable it for this session."; color: #b4b4ae; font-size: 11px; height: 42px; wrap: word-wrap; }
                 SettingsTextField { label: "Screen capture interval (seconds)"; value <=> root.settings-screen-capture-interval; }
                 SettingsTextField { label: "Context compaction interval (seconds)"; value <=> root.settings-compaction-interval; }
                 Text { text: "Automatic compaction is waiting for safe interruption support."; color: #e2b078; font-size: 11px; height: 30px; wrap: word-wrap; }
                 Text { text: "Watches the entire screen for changes between questions. Screen questions use a fresh screenshot. Images are temporary."; color: #b4b4ae; font-size: 11px; height: 36px; wrap: word-wrap; }
-                if root.settings-screen-enabled && !root.observation-display-enabled: Text { text: "Screen capture will start after Save, or is unavailable in this session."; color: #e2b078; font-size: 11px; height: 30px; wrap: word-wrap; }
                 Text { text: "Desktop"; color: #efefec; font-size: 13px; font-weight: 600; height: 22px; }
                 NamedButton {
                     text: root.sticky ? "All workspaces: on" : "All workspaces: off";

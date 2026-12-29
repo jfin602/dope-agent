@@ -50,6 +50,8 @@ Current resolution: built-in defaults are overridden by values in `config.env`; 
 
 The desktop model selector supplies an optional override for one normal request; it does not edit `config.env` or change the daemon's configured default. Image attachments require the configured model and its live image-capability proof.
 
+Screen monitor permission is session scoped and starts **off on every daemon start**, including when an older config file contains `DOPE_SCREEN_MONITOR_ENABLED=true`. The legacy key is accepted for compatibility but cannot rearm capture. The main-window checkbox changes only the running daemon; Settings saves normalize the legacy key to `false`. Screen capture and derived storage still require their separate live grant checks.
+
 `AgentPaths` in `src/config.rs` derives the persistent home and child paths from `HOME`; the runtime socket is resolved separately. Keep the simple parser unless a concrete feature needs more.
 
 ## Persistence and security
