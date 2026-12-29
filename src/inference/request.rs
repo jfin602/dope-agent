@@ -76,6 +76,15 @@ pub(super) fn build_with_tools(
                     "parameters": {"type":"object","properties":{"path":{"type":"string","description":"Relative project directory path or ."}},"required":["path"],"additionalProperties":false}
                 }
             }),
+            "rust_docs" => json!({
+                "type":"function", "function": {
+                    "name":"rust_docs",
+                    "description":"Read short offline Rust docs for one to three comma-separated symbolic items. Use for exact API claims; never supply a file path.",
+                    "parameters":{"type":"object","properties":{
+                        "item":{"type":"string","description":"For example: std::collections::HashMap::entry, std::collections::HashMap::get"}
+                    },"required":["item"],"additionalProperties":false}
+                }
+            }),
             "diagnostic" => json!({
                 "type":"function", "function": {
                     "name":"diagnostic",
@@ -169,7 +178,7 @@ pub(super) fn capability_answer(read_selected: bool, write_selected: bool) -> St
 }
 
 pub(super) fn project_capability_answer() -> String {
-    "This project has a confirmed folder-read grant. I can list up to 24 regular files and directories at a time and read the first 4096 UTF-8 bytes of a relative file path, with at most four workspace operations per turn. Hidden files are in scope. I cannot follow symlinks, cross mounts, run terminal commands, write project files, or capture the screen from this grant. File contents and tool results are temporary; no model request or file read was made for this capability answer.".into()
+    "This project has a confirmed folder-read grant. I can list up to 24 regular files and directories at a time and read the first 4096 UTF-8 bytes of a relative file path, with at most four workspace operations per turn. Hidden files are in scope. For Rust questions, I can look up short excerpts in the installed offline Rust documentation when available. I cannot follow symlinks, cross mounts, run terminal commands, write project files, or capture the screen from this grant. File contents and tool results are temporary; no model request or file read was made for this capability answer.".into()
 }
 
 pub(super) fn tool_result(call_id: &str, content: &str) -> Value {

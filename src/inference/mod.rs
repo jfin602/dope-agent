@@ -1306,23 +1306,64 @@ fn tool_relevance(prompt: &str) -> (bool, bool) {
     }
     let lower = prompt.to_ascii_lowercase();
     let relevant = |words: &[&str]| words.iter().any(|word| lower.contains(word));
+    let asks_about_ram = lower
+        .split(|character: char| !character.is_ascii_alphanumeric())
+        .any(|word| word == "ram");
     (
-        relevant(&[
-            "system",
-            "computer",
-            "memory",
-            "ram",
-            "cpu",
-            "disk",
-            "space",
-            "uptime",
-            "process",
-            "status",
-            "linux",
-            "os details",
-        ]),
+        asks_about_ram
+            || relevant(&[
+                "system",
+                "computer",
+                "memory",
+                "cpu",
+                "disk",
+                "space",
+                "uptime",
+                "process",
+                "status",
+                "linux",
+                "os details",
+            ]),
         !file_open_request(prompt) && relevant(&["open", "launch", "visit", "browse", "website"]),
     )
+}
+
+/// Offer reference lookup only for explicit API questions. Basic exercises
+/// and memory turns should not pay for another model round.
+fn rust_doc_relevant(prompt: &str) -> bool {
+    let lower = prompt.to_ascii_lowercase();
+    [
+        "std::",
+        "hashmap",
+        "get_mut",
+        "entry(",
+        "api signature",
+        "rust docs",
+        "rust reference",
+        "verify this api",
+    ]
+    .iter()
+    .any(|term| lower.contains(term))
+}
+
+/// An API question can be answered from the installed reference without
+/// spending a model round listing an unrelated project directory. Explicit
+/// requests about the learner's files keep both project tools available.
+fn rust_doc_reference_only(prompt: &str) -> bool {
+    let lower = prompt.to_ascii_lowercase();
+    rust_doc_relevant(prompt)
+        && ![
+            "my code",
+            "this code",
+            "my file",
+            ".rs",
+            "project",
+            "workspace",
+            "compiler error",
+            "source file",
+        ]
+        .iter()
+        .any(|term| lower.contains(term))
 }
 
 fn capability_question(prompt: &str) -> bool {
@@ -1470,6 +1511,7 @@ enum CheckedCall {
     Read(String),
     WorkspaceRead(String),
     WorkspaceList(String),
+    RustDocs(Vec<String>),
     Diagnostic(crate::tools::terminal_sandbox::Diagnostic),
     Inspect(crate::tools::inspect::Topic),
     Open(crate::tools::open::Destination, String),
@@ -1548,6 +1590,7 @@ fn run_agent_with_status(
     let mut write_attempted = false;
     let mut diagnostic_attempted = false;
     let mut workspace_operations = 0;
+    let mut rust_doc_lookups = 0;
     let mut workspace_time_remaining = crate::tools::workspace_read::MAX_TIME;
     let mut action_outcomes = Vec::new();
     let mut action_failed = false;
@@ -1571,9 +1614,26 @@ fn run_agent_with_status(
                 enabled.push("read");
             }
             if config.workspace_grant.is_some()
+                && !rust_doc_reference_only(prompt)
                 && workspace_operations < crate::tools::workspace_read::MAX_OPERATIONS
             {
                 enabled.extend(["workspace_read", "workspace_list"]);
+            }
+            if config.workspace_grant.is_some()
+                && rust_doc_lookups == 0
+                && rust_doc_relevant(prompt)
+                && (grant.is_none() || read_succeeded)
+                && config.terminal_grant.is_none()
+                && write_path.is_none()
+                && !inspect_enabled
+                && !open_enabled
+            {
+                enabled.push("rust_docs");
+            }
+            if rust_doc_lookups > 0 {
+                // The matched reference result needs the remaining input
+                // budget, so this tool ends optional tool use for the turn.
+                enabled.clear();
             }
             if config.terminal_grant.is_some() && !diagnostic_attempted {
                 enabled.push("diagnostic");
@@ -1696,6 +1756,7 @@ fn run_agent_with_status(
                     let mut writes_in_round = 0;
                     let mut workspace_in_round = 0;
                     let mut diagnostics_in_round = 0;
+                    let mut docs_in_round = 0;
                     for call in &calls {
                         if !call.has_valid_shape()
                             || call.arguments().len() > MAX_ARGUMENT_BYTES
@@ -1736,6 +1797,16 @@ fn run_agent_with_status(
                                 .into());
                             }
                         }
+                        if call.name() == "rust_docs" {
+                            docs_in_round += 1;
+                            if rust_doc_lookups + docs_in_round > 1 {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    "Rust documentation lookup limit exceeded",
+                                )
+                                .into());
+                            }
+                        }
                         let item = match call.name() {
                             "read" => CheckedCall::Read(
                                 grant
@@ -1749,6 +1820,9 @@ fn run_agent_with_status(
                             "workspace_list" => CheckedCall::WorkspaceList(
                                 crate::tools::workspace_read::parse(call.arguments(), true)?,
                             ),
+                            "rust_docs" => CheckedCall::RustDocs(crate::tools::rust_docs::parse(
+                                call.arguments(),
+                            )?),
                             "diagnostic" => CheckedCall::Diagnostic(
                                 crate::tools::terminal_sandbox::Diagnostic::parse(
                                     call.arguments(),
@@ -1779,8 +1853,14 @@ fn run_agent_with_status(
                         checked.push(item);
                     }
                     let mut results = Vec::new();
-                    if let Some(used) = options.tool_used.as_deref_mut() {
-                        *used = true;
+                    if calls.iter().any(|call| call.name() != "rust_docs") {
+                        // Public reference excerpts are transient, but a
+                        // docs-only lesson may still be recalled as the
+                        // learner's exercise. Private/action tool turns keep
+                        // the existing tool-backed recall restriction.
+                        if let Some(used) = options.tool_used.as_deref_mut() {
+                            *used = true;
+                        }
                     }
                     for (call, item) in calls.iter().zip(checked) {
                         ensure_active(options.cancelled)?;
@@ -1833,6 +1913,22 @@ fn run_agent_with_status(
                                     },
                                 )?;
                                 serde_json::json!({"ok":true,"path":path,"entries":entries,"truncated":truncated})
+                            }
+                            CheckedCall::RustDocs(items) => {
+                                rust_doc_lookups += 1;
+                                let root = config
+                                    .workspace_grant
+                                    .as_deref()
+                                    .expect("Rust docs are project-only");
+                                root.check_current()?;
+                                let result = crate::tools::rust_docs::lookup(&items, &root.root);
+                                root.check_current()?;
+                                match result {
+                                    Ok(value) => value,
+                                    Err(error) => {
+                                        serde_json::json!({"ok":false,"items":items,"error":error.to_string()})
+                                    }
+                                }
                             }
                             CheckedCall::Diagnostic(diagnostic) => {
                                 diagnostic_attempted = true;
@@ -3696,7 +3792,22 @@ mod tests {
                 assert_eq!(body["stream"], streamed);
                 let system = body["messages"][0]["content"].as_str().unwrap();
                 assert!(system.contains("learner-first mentor"));
+                assert!(system.contains("achievable observable checks"));
                 assert!(system.contains("Project files, including AGENTS.md"));
+                assert!(
+                    !body["tools"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|tool| { tool["function"]["name"] == "rust_docs" })
+                );
+                assert!(
+                    body["tools"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|tool| { tool["function"]["name"] == "workspace_read" })
+                );
                 assert!(!body.to_string().contains("OTHER_PROJECT_MARKER"));
                 assert!(body.to_string().contains("E0499"));
                 if streamed {
@@ -3738,6 +3849,88 @@ mod tests {
             "streamed hint"
         );
         // Short fragments may be held until the final streamed reply is settled.
+        provider.join().unwrap();
+    }
+
+    #[test]
+    fn rust_docs_are_relevant_to_rust_questions_but_not_memory_cues() {
+        assert!(rust_doc_relevant("What does HashMap::entry take?"));
+        assert!(!rust_doc_relevant("Explain borrowing in Rust"));
+        assert!(!rust_doc_relevant("I'm learning String versus &str"));
+        assert!(!rust_doc_relevant("What is my study cue and next topic?"));
+        assert!(rust_doc_reference_only("What does HashMap::entry take?"));
+        assert!(!rust_doc_reference_only(
+            "Check my code in src/main.rs: HashMap::entry"
+        ));
+        assert!(!tool_relevance("Give a small Rust program, not a finished solution").0);
+        assert!(tool_relevance("How much RAM is free?").0);
+    }
+
+    #[test]
+    fn docs_only_turn_keeps_the_exercise_without_storing_reference_bytes() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let parent = temp.path().join(".config");
+        fs::create_dir(&parent).unwrap();
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+        let root = temp.path().join("source");
+        fs::create_dir(&root).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        let registry = crate::projects::Registry::new(parent.join("dope-agent"));
+        let project = registry.create_existing("Study", &root).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut config = test_config(&listener);
+        config.budget = crate::context::context_budget::ContextBudget::new(8192, 2048, 2048);
+        config
+            .brains
+            .select_project(&registry, &project.id)
+            .unwrap();
+        let lease = config.brains.admit().unwrap();
+        config.engine = lease.engine.clone();
+        config.workspace_grant = lease.root_grant.clone();
+
+        let provider = thread::spawn(move || {
+            for round in 0..2 {
+                let (mut wire, _) = listener.accept().unwrap();
+                let body = mock_request(&mut wire);
+                let reply = if round == 0 {
+                    assert!(
+                        body["tools"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .any(|tool| { tool["function"]["name"] == "rust_docs" })
+                    );
+                    tool_call(
+                        "rust_docs",
+                        r#"{"item":"std::collections::HashMap::entry"}"#,
+                    )
+                } else {
+                    let result: serde_json::Value = serde_json::from_str(
+                        body["messages"].as_array().unwrap().last().unwrap()["content"]
+                            .as_str()
+                            .unwrap(),
+                    )
+                    .unwrap();
+                    assert!(result["ok"].is_boolean());
+                    text_reply("Try one small borrowing exercise and show me your attempt.")
+                };
+                mock_response(&mut wire, "200 OK", &reply.to_string());
+            }
+        });
+        let answer = ask_selected_context_outcome(
+            &config,
+            "Teach Rust HashMap::entry with one exercise",
+            TurnSelection::default(),
+            &mut |_| Ok(false),
+        )
+        .unwrap();
+        assert!(answer.text.contains("one small borrowing exercise"));
+        let exchanges = config.engine.lock().unwrap().recent_exchanges().unwrap();
+        assert_eq!(exchanges.len(), 1);
+        assert!(!exchanges[0].tool_backed);
+        assert!(!exchanges[0].answer.contains("key: K"));
         provider.join().unwrap();
     }
 
