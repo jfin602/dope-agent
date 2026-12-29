@@ -441,7 +441,7 @@ mod tests {
             stream_reasoning_effort: None,
             budget: ContextBudget::new(8192, 512, 512),
             memory_enabled: true,
-            screen_monitor_enabled: false,
+            screen_monitor_enabled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             screen_capture_interval_secs: 15,
             context_compaction_interval_secs: 300,
             memory_path: path.to_path_buf(),

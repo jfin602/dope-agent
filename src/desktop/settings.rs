@@ -404,7 +404,7 @@ pub(super) fn install(
                 return;
             }
         };
-        ui.set_settings_screen_enabled(config.screen_monitor_enabled);
+        ui.set_settings_screen_enabled(config.screen_monitor_enabled.load(Ordering::Acquire));
         let config = config.voice;
         let enabled = config.enabled();
         *voice_config.borrow_mut() = enabled.then_some(config.clone());
@@ -443,33 +443,13 @@ pub(super) fn install(
         let Some(ui) = quick_window.upgrade() else {
             return;
         };
-        let loaded = AgentPaths::new()
-            .map_err(io::Error::other)
-            .and_then(|paths| {
-                SettingsDraft::load(&paths).map(|(draft, original)| (paths, draft, original))
-            });
-        let (paths, mut draft, original) = match loaded {
-            Ok(loaded) => loaded,
-            Err(error) => {
-                ui.set_settings_screen_enabled(!requested);
-                ui.set_status(format!("Screen monitor setting unavailable: {error}").into());
-                return;
-            }
-        };
-        if draft.screen_monitor_enabled == requested {
+        if ui.get_settings_screen_enabled() == requested {
             return; // A programmatic settings refresh did not request a toggle.
         }
-        if !may_restart_user_service() {
-            ui.set_settings_screen_enabled(draft.screen_monitor_enabled);
-            ui.set_status("Open Settings to change Screen monitor in this profile.".into());
+        let Some(scope) = super::projects::scope(&ui) else {
+            ui.set_status("Project status unavailable; refresh and try again.".into());
             return;
-        }
-        draft.screen_monitor_enabled = requested;
-        if let Err(error) = draft.save(&paths, &original) {
-            ui.set_settings_screen_enabled(!requested);
-            ui.set_status(format!("Screen monitor was not changed: {error}").into());
-            return;
-        }
+        };
         ui.set_settings_screen_enabled(requested);
         ui.set_settings_busy(true);
         ui.set_status("Applying Screen monitor...".into());
@@ -477,29 +457,42 @@ pub(super) fn install(
         let spawn = std::thread::Builder::new()
             .name("desktop-screen-toggle".into())
             .spawn(move || {
-                let result = restart_user_service();
+                let result = crate::ipc::request_with_approval(
+                    &Request::ScreenMonitorSet {
+                        brain: scope.id,
+                        epoch: scope.epoch,
+                        enabled: requested,
+                    },
+                    &mut |_, _| Ok(false),
+                );
                 let _ = result_window.upgrade_in_event_loop(move |ui| {
-                    ui.set_status(match &result {
-                        Ok(()) if requested => "Screen monitor on".into(),
-                        Ok(()) => "Screen monitor off".into(),
-                        Err(error) => {
-                            format!("Screen monitor saved, but restart failed: {error}").into()
+                    ui.set_settings_busy(false);
+                    match result {
+                        Ok(Response::ObservationStatus { status }) => {
+                            show_observation_status(&ui, &status);
+                            ui.set_status(if requested {
+                                "Screen monitor on".into()
+                            } else {
+                                "Screen monitor off".into()
+                            });
                         }
-                    });
-                    ui.invoke_settings_restart_finished(
-                        result.is_ok(),
-                        result
-                            .err()
-                            .map_or_else(String::new, |error| error.to_string())
-                            .into(),
-                    );
+                        Ok(Response::Error { message }) => {
+                            ui.set_settings_screen_enabled(!requested);
+                            ui.set_status(
+                                format!("Screen monitor was not changed: {message}").into(),
+                            );
+                        }
+                        Ok(_) | Err(_) => {
+                            ui.set_settings_screen_enabled(!requested);
+                            ui.set_status("Screen monitor was not changed; try again.".into());
+                        }
+                    }
                 });
             });
         if let Err(error) = spawn {
             ui.set_settings_busy(false);
-            ui.set_status(
-                format!("Screen monitor saved, but restart could not start: {error}").into(),
-            );
+            ui.set_settings_screen_enabled(!requested);
+            ui.set_status(format!("Screen monitor was not changed: {error}").into());
         }
     });
     let input_choices = Rc::new(RefCell::new(device_options("", "default", true)));

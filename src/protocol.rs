@@ -29,6 +29,12 @@ pub enum Request {
     Ping,
     Uptime,
     ObservationStatus,
+    /// Change the saved full-display permission without resetting brain selection.
+    ScreenMonitorSet {
+        brain: BrainId,
+        epoch: u64,
+        enabled: bool,
+    },
     ObservationChange {
         expected_epoch: u64,
         action: ObservationAction,

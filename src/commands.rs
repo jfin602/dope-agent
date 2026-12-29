@@ -403,7 +403,7 @@ pub(crate) fn observation_status_text(status: &ObservationStatus) -> String {
         status.excluded_apps.join(", ")
     };
     format!(
-        "Screen capture: {:?}; scope: {scope}; excluded apps: {excluded}; expires in: {}; capture supported: {}; epoch: {}\nInterpretation storage consent: {:?}; expires in: {}; durable writes also require general memory. Pause/revoke capture stops new capture and normal screen-derived recall; stop storage consent stops future derived writes and normal recall; Forget deletes retained records. Existing records remain inspectable until deleted.",
+        "Screen capture: {:?}; scope: {scope}; excluded apps: {excluded}; expires in: {}; capture supported: {}; epoch: {}\nInterpretation storage consent: {:?}; expires in: {}; durable writes require memory in the active brain. Pause/revoke capture stops new capture and normal screen-derived recall; stop storage consent stops future derived writes and normal recall; Forget deletes retained records. Existing records remain inspectable until deleted.",
         status.phase,
         status.expires_in_seconds.map_or_else(
             || "none".into(),

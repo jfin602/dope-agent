@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use crate::config::AgentConfig;
+use crate::config::{AgentConfig, AgentPaths, SettingsDraft};
 use std::sync::Arc;
 
 use tracing::{info, warn};
@@ -610,7 +610,9 @@ fn handle_client(
     };
     let expected_scope = match decoded.as_ref() {
         Ok(
-            Request::ScopedAsk { brain, epoch, .. } | Request::ScopedAskStream { brain, epoch, .. },
+            Request::ScopedAsk { brain, epoch, .. }
+            | Request::ScopedAskStream { brain, epoch, .. }
+            | Request::ScreenMonitorSet { brain, epoch, .. },
         ) => Some((brain, *epoch)),
         _ => None,
     };
@@ -769,7 +771,6 @@ fn handle_client(
             // A registered project explicitly owns durable memory even when
             // General was configured as transient.
             selected_config.memory_enabled = true;
-            selected_config.screen_monitor_enabled = false;
         }
     }
     let config = Arc::new(selected_config);
@@ -802,6 +803,18 @@ fn handle_client(
                     message: "Observation state unavailable".into(),
                 },
             },
+
+            Ok(Request::ScreenMonitorSet { enabled, .. }) => {
+                let result = AgentPaths::new()
+                    .map_err(io::Error::other)
+                    .and_then(|paths| set_screen_monitor(&config, &paths, enabled));
+                match result {
+                    Ok(status) => Response::ObservationStatus { status },
+                    Err(error) => Response::Error {
+                        message: error.to_string(),
+                    },
+                }
+            }
 
             Ok(Request::Models) => Response::Models {
                 configured: config.model.clone(),
@@ -1934,6 +1947,42 @@ fn stream_ask(
     }
 }
 
+/// Persist and apply the owner's full-display permission in the running daemon.
+/// Keeping this live preserves the selected project and its separate read grant.
+fn set_screen_monitor(
+    config: &AgentConfig,
+    paths: &AgentPaths,
+    enabled: bool,
+) -> io::Result<crate::protocol::ObservationStatus> {
+    let current = config.screen_monitor_enabled.load(Ordering::Acquire);
+    let identity = if enabled && !current {
+        Some(config.screen_source.identify(0, &[])?)
+    } else {
+        None
+    };
+    let (mut draft, original) = SettingsDraft::load(paths)?;
+    if draft.screen_monitor_enabled != enabled {
+        draft.screen_monitor_enabled = enabled;
+        draft.save(paths, &original)?;
+    }
+    let mut policy = config
+        .observation
+        .lock()
+        .map_err(|_| io::Error::other("Observation state unavailable"))?;
+    if let Some(identity) = identity {
+        // A project always has its own persistent store. General with memory
+        // disabled still receives no writes through its scoped config.
+        policy.enable_screen_monitor(identity, true)?;
+    } else if !enabled && current {
+        let epoch = policy.status()?.epoch;
+        policy.change(epoch, ObservationAction::Revoke)?;
+    }
+    config
+        .screen_monitor_enabled
+        .store(enabled, Ordering::Release);
+    policy.status()
+}
+
 /// A checked Screen monitor setting is the display capture permission. Legacy
 /// window requests retain their per-turn approval. Stage events contain no pixels.
 fn stream_grounded(
@@ -1952,7 +2001,7 @@ fn stream_grounded(
     let scope_text = scope
         .as_ref()
         .map_or("none".to_owned(), |scope| format!("{scope:?}"));
-    let settings_enabled = config.screen_monitor_enabled
+    let settings_enabled = config.screen_monitor_enabled.load(Ordering::Acquire)
         && matches!(scope.as_ref(), Some(crate::protocol::ObservationScope::Display { name }) if name == "all");
     if !settings_enabled
         && !approval(
@@ -2449,9 +2498,10 @@ mod tests {
     use super::{
         IpcServer, MAX_FRAME_BYTES, MAX_WORKERS, approval_for, format_uptime, read_frame,
         request_at, request_at_with_approval, request_stream_at_with_approval,
-        request_stream_at_with_status, stream_chunks, stream_event, write_response,
+        request_stream_at_with_status, set_screen_monitor, stream_chunks, stream_event,
+        write_response,
     };
-    use crate::config::AgentConfig;
+    use crate::config::{AgentConfig, AgentPaths, SettingsDraft};
     use crate::context::context_budget::ContextBudget;
     use crate::context::engine::ContextEngine;
     use crate::projects::Registry;
@@ -2792,7 +2842,7 @@ mod tests {
             stream_reasoning_effort: None,
             budget: ContextBudget::new(8192, 512, 512),
             memory_enabled: false,
-            screen_monitor_enabled: false,
+            screen_monitor_enabled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             screen_capture_interval_secs: 15,
             context_compaction_interval_secs: 300,
             memory_path: std::path::PathBuf::from("/nonexistent/unused-memory.db"),
@@ -2810,6 +2860,70 @@ mod tests {
             )),
             context_started: true,
         })
+    }
+
+    #[test]
+    fn screen_toggle_keeps_selected_project_and_persists_permission() {
+        struct FullDisplay;
+        impl crate::screen_capture::ScreenSource for FullDisplay {
+            fn identify(
+                &self,
+                _: u32,
+                _: &[String],
+            ) -> io::Result<crate::screen_capture::WindowIdentity> {
+                Ok(crate::screen_capture::FixtureSource::identity(1))
+            }
+
+            fn capture(
+                &self,
+                _: &crate::screen_capture::WindowIdentity,
+                _: &[String],
+            ) -> io::Result<crate::screen_capture::Frame> {
+                panic!("Changing a permission must not capture pixels")
+            }
+        }
+
+        let home = tempfile::tempdir().unwrap();
+        let private = home.path().join(".config");
+        fs::create_dir(&private).unwrap();
+        fs::set_permissions(&private, fs::Permissions::from_mode(0o700)).unwrap();
+        let paths = AgentPaths::test_home(home.path());
+        let registry = Registry::new(private.join("dope-agent"));
+        let workspace = home.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        let project = registry.create_existing("Lessons", &workspace).unwrap();
+        let mut config = Arc::try_unwrap(test_config()).ok().unwrap();
+        config.screen_source = Arc::new(FullDisplay);
+        let epoch = config
+            .brains
+            .select_project(&registry, &project.id)
+            .unwrap();
+
+        let on = set_screen_monitor(&config, &paths, true).unwrap();
+        assert_eq!(on.phase, crate::protocol::ObservationPhase::Armed);
+        assert!(config.screen_monitor_enabled.load(Ordering::Acquire));
+        assert!(
+            SettingsDraft::load(&paths)
+                .unwrap()
+                .0
+                .screen_monitor_enabled
+        );
+        assert_eq!(config.brains.status().unwrap().2, epoch);
+        assert_eq!(
+            config.brains.status().unwrap().0,
+            BrainId::Project(project.id.clone())
+        );
+
+        let off = set_screen_monitor(&config, &paths, false).unwrap();
+        assert_eq!(off.phase, crate::protocol::ObservationPhase::Off);
+        assert!(
+            !SettingsDraft::load(&paths)
+                .unwrap()
+                .0
+                .screen_monitor_enabled
+        );
+        assert_eq!(config.brains.status().unwrap().2, epoch);
+        assert!(!paths.memory_db().exists());
     }
 
     #[test]

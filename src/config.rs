@@ -4,6 +4,7 @@ use std::io::{self, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -22,7 +23,9 @@ pub(crate) struct AgentConfig {
     pub(crate) stream_reasoning_effort: Option<String>,
     pub(crate) budget: ContextBudget,
     pub(crate) memory_enabled: bool,
-    pub(crate) screen_monitor_enabled: bool,
+    /// Saved full-display permission mirrored in RAM so the desktop can
+    /// change it without restarting and losing the selected project grant.
+    pub(crate) screen_monitor_enabled: Arc<AtomicBool>,
     /// Seconds between full-display samples; a running question skips a sample.
     pub(crate) screen_capture_interval_secs: u32,
     /// Seconds between idle context compaction attempts.
@@ -216,7 +219,7 @@ impl AgentConfig {
             stream_reasoning_effort,
             budget,
             memory_enabled,
-            screen_monitor_enabled,
+            screen_monitor_enabled: Arc::new(AtomicBool::new(screen_monitor_enabled)),
             screen_capture_interval_secs,
             context_compaction_interval_secs,
             memory_path: paths.memory_db().to_path_buf(),
@@ -548,14 +551,23 @@ pub(crate) struct AgentPaths {
 impl AgentPaths {
     pub(crate) fn new() -> Result<Self, &'static str> {
         let home = env::var_os("HOME").ok_or("HOME environment variable not found")?;
-        let root = PathBuf::from(home).join(".config").join("dope-agent");
+        Ok(Self::for_home(Path::new(&home)))
+    }
 
-        Ok(Self {
+    fn for_home(home: &Path) -> Self {
+        let root = home.join(".config").join("dope-agent");
+
+        Self {
             config: root.join("config.env"),
             memory: root.join("memory.db"),
             logs: root.join("logs"),
             root,
-        })
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_home(home: &Path) -> Self {
+        Self::for_home(home)
     }
 
     pub(crate) fn read_config(&self) -> io::Result<String> {
@@ -670,13 +682,22 @@ mod tests {
     fn screen_monitor_defaults_off_and_settings_persist_its_choice() {
         let (_dir, paths) = isolated_paths();
         let config = AgentConfig::load(&paths).unwrap();
-        assert!(!config.screen_monitor_enabled);
+        assert!(
+            !config
+                .screen_monitor_enabled
+                .load(std::sync::atomic::Ordering::Acquire)
+        );
         let (mut draft, baseline) = SettingsDraft::load(&paths).unwrap();
         assert!(!draft.screen_monitor_enabled);
         draft.screen_monitor_enabled = true;
         let saved = draft.save(&paths, &baseline).unwrap();
         assert!(saved.contains("DOPE_SCREEN_MONITOR_ENABLED=true"));
-        assert!(AgentConfig::load(&paths).unwrap().screen_monitor_enabled);
+        assert!(
+            AgentConfig::load(&paths)
+                .unwrap()
+                .screen_monitor_enabled
+                .load(std::sync::atomic::Ordering::Acquire)
+        );
     }
 
     #[test]

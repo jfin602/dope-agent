@@ -138,6 +138,7 @@ impl TerminalGrant {
 pub(crate) struct BrainLease {
     router: Arc<BrainRouter>,
     pub(crate) id: BrainId,
+    pub(crate) name: String,
     pub(crate) epoch: u64,
     pub(crate) engine: Arc<Mutex<ContextEngine>>,
     pub(crate) root_grant: Option<Arc<RootGrant>>,
@@ -215,6 +216,7 @@ impl BrainRouter {
         Ok(BrainLease {
             router: Arc::clone(self),
             id: state.active.clone(),
+            name: state.name.clone(),
             epoch: state.epoch,
             engine,
             root_grant: state.root_grant.clone(),

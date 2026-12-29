@@ -15,6 +15,7 @@ use crate::inference::observation_worker::{ObservationResult, ObservationWorker}
 use crate::ipc::IpcServer;
 use crate::observation::ObservationPolicy;
 use crate::observation_events::ObservationEvent;
+use crate::projects::selection::BrainLease;
 use crate::protocol::BrainId;
 use crate::protocol::ObservationScope;
 
@@ -29,16 +30,12 @@ struct ScreenMonitor {
 impl ScreenMonitor {
     fn start(config: Arc<AgentConfig>, background: Arc<AgentConfig>) -> io::Result<Self> {
         let stop = Arc::new(AtomicBool::new(false));
-        let worker = if config.screen_monitor_enabled {
-            let worker_stop = Arc::clone(&stop);
-            Some(
-                thread::Builder::new()
-                    .name(String::from("dope-screen-monitor"))
-                    .spawn(move || run_screen_monitor(config, background, worker_stop))?,
-            )
-        } else {
-            None
-        };
+        let worker_stop = Arc::clone(&stop);
+        let worker = Some(
+            thread::Builder::new()
+                .name(String::from("dope-screen-monitor"))
+                .spawn(move || run_screen_monitor(config, background, worker_stop))?,
+        );
         Ok(Self { stop, worker })
     }
 
@@ -60,7 +57,9 @@ impl Drop for ScreenMonitor {
 
 /// A single capture unit also gives fixture tests an exact, device-free seam.
 fn sample_screen_once(config: &AgentConfig) -> io::Result<Option<bool>> {
-    if !config.screen_monitor_enabled || !config.reasoning.idle_for(Duration::ZERO)? {
+    if !config.screen_monitor_enabled.load(Ordering::Acquire)
+        || !config.reasoning.idle_for(Duration::ZERO)?
+    {
         return Ok(None);
     }
     let scope = ObservationScope::Display {
@@ -75,6 +74,24 @@ fn sample_screen_once(config: &AgentConfig) -> io::Result<Option<bool>> {
     .map(Some)
 }
 
+/// A monitor unit keeps the selected brain lease until its model request and
+/// possible database write have settled. The same capture grant can then
+/// follow the selected brain without sharing either brain's stored context.
+fn selected_background_config(base: &AgentConfig, lease: &BrainLease) -> AgentConfig {
+    let mut selected = base.clone();
+    selected.engine = Arc::clone(&lease.engine);
+    if matches!(lease.id, BrainId::Project(_)) {
+        selected.memory_enabled = true;
+    }
+    selected
+}
+
+fn project_reference(lease: &BrainLease) -> Option<(String, String)> {
+    let root = lease.root_grant.as_ref()?;
+    let folder = root.root.file_name()?.to_str()?.to_owned();
+    Some((lease.name.clone(), folder))
+}
+
 fn run_screen_monitor(
     config: Arc<AgentConfig>,
     background: Arc<AgentConfig>,
@@ -86,38 +103,61 @@ fn run_screen_monitor(
     let mut next_sample = Instant::now() + cadence;
     let mut last_error = None;
     let mut last_activity_error = None;
+    let mut last_brain_epoch = config.brains.status().ok().map(|(_, _, epoch, _)| epoch);
     while !stop.load(Ordering::Acquire) {
         if Instant::now() < next_sample {
             thread::sleep(Duration::from_millis(100));
             continue;
         }
         next_sample = Instant::now() + cadence;
-        // Background observation always belongs to General. Holding the
-        // admission lease through capture and interpretation prevents a
-        // project switch from racing a late General result into its interval.
-        let _brain_lease = match config.brains.admit() {
-            Ok(lease) if lease.id == BrainId::General => lease,
-            Ok(_) => continue,
+        if !config.screen_monitor_enabled.load(Ordering::Acquire) {
+            continue;
+        }
+        // The lease pins both the target database and the project reference.
+        // A switch waits for the whole capture/model/commit unit to settle.
+        let brain_lease = match config.brains.admit() {
+            Ok(lease) => lease,
             Err(error) => {
                 warn!(%error, "Screen monitor cannot check active brain");
                 continue;
             }
         };
+        if last_brain_epoch.is_some_and(|previous| previous != brain_lease.epoch) {
+            // A fresh brain must not reuse a cached frame, pixel digest or
+            // queued hint from the prior selection, even if pixels match.
+            if let Err(error) = config
+                .observation
+                .lock()
+                .map_err(|_| io::Error::other("Observation state unavailable"))
+                .and_then(|mut policy| policy.invalidate_work())
+            {
+                warn!(%error, "Screen monitor could not reset after project switch");
+                continue;
+            }
+            observation = ObservationWorker::new();
+            revision = 0;
+        }
+        last_brain_epoch = Some(brain_lease.epoch);
+        let selected = selected_background_config(&background, &brain_lease);
+        let project = project_reference(&brain_lease);
         match sample_screen_once(&config) {
             Ok(Some(duplicate)) => {
                 last_error = None;
                 if !duplicate {
                     debug!("Screen changed");
-                    if background.memory_enabled
-                        && crate::inference::background_parallel_ready(&background)
+                    if selected.memory_enabled
+                        && crate::inference::background_parallel_ready(&selected)
                     {
                         revision = revision.saturating_add(1);
                         match process_screen_change(
                             &config,
-                            &background,
+                            &selected,
                             &stop,
                             &mut observation,
                             revision,
+                            project
+                                .as_ref()
+                                .map(|(name, folder)| (name.as_str(), folder.as_str())),
                         ) {
                             Ok(()) => last_activity_error = None,
                             Err(error) if last_activity_error != Some(error.kind()) => {
@@ -154,6 +194,7 @@ fn process_screen_change(
     stop: &AtomicBool,
     worker: &mut ObservationWorker,
     revision: u64,
+    project: Option<(&str, &str)>,
 ) -> io::Result<()> {
     let generation = foreground.reasoning.foreground_generation()?;
     let mut active = || {
@@ -185,9 +226,10 @@ fn process_screen_change(
         observed_at: Instant::now(),
     };
     if worker.offer(background, event, false, &mut active)? {
-        match worker.run_next(
+        match worker.run_next_with_project(
             background,
             background.screen_source.as_ref(),
+            project,
             &mut active,
             &mut |_| Ok(()),
         ) {
@@ -203,7 +245,7 @@ fn compact_activity_once(
     config: &AgentConfig,
     foreground: &ReasoningCoordinator,
 ) -> io::Result<Option<i64>> {
-    if !config.screen_monitor_enabled
+    if !config.screen_monitor_enabled.load(Ordering::Acquire)
         || !config.memory_enabled
         || !foreground.idle_for(Duration::ZERO)?
     {
@@ -260,7 +302,7 @@ impl MaintenanceScheduler {
         require_parallel: bool,
     ) -> io::Result<Self> {
         let stop = Arc::new(AtomicBool::new(false));
-        let worker = if config.memory_enabled && allow_background {
+        let worker = if allow_background {
             let worker_stop = Arc::clone(&stop);
             Some(
                 thread::Builder::new()
@@ -312,21 +354,37 @@ fn run_maintenance(
         }
         next_scan = Instant::now() + cadence;
 
-        // Maintenance uses the General engine in this worker. An admitted
-        // project suspends it; an in-flight General unit holds the switch
-        // fence until its provider and short commit have actually settled.
-        let _brain_lease = match config.brains.admit() {
-            Ok(lease) if lease.id == BrainId::General => lease,
-            Ok(_) => {
-                worker.discard_pending();
-                continue;
-            }
+        let brain_lease = match config.brains.admit() {
+            Ok(lease) => lease,
             Err(error) => {
                 warn!(%error, "Maintenance cannot check active brain");
                 worker.discard_pending();
                 continue;
             }
         };
+        let selected = selected_background_config(&config, &brain_lease);
+        if matches!(brain_lease.id, BrainId::Project(_)) {
+            // Project display episodes use that project's engine. General's
+            // pending text consolidation must never follow the switch.
+            worker.discard_pending();
+            if foreground_reasoning.idle_for(cadence).unwrap_or(false) {
+                for _ in 0..4 {
+                    match compact_activity_once(&selected, &foreground_reasoning) {
+                        Ok(Some(id)) => debug!(id, "Project display activity compacted"),
+                        Ok(None) => break,
+                        Err(error) => {
+                            warn!(%error, "Project display compaction failed");
+                            break;
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        if !selected.memory_enabled {
+            worker.discard_pending();
+            continue;
+        }
 
         // Every owner mutation, consent change and foreground arrival drops a
         // queued snapshot. The worker independently revalidates just before a
@@ -436,7 +494,7 @@ impl Agent {
         let paths = AgentPaths::new().map_err(io::Error::other)?;
         let mut settings = AgentConfig::load(&paths)?;
         settings.start_memory(&paths)?;
-        if settings.screen_monitor_enabled {
+        if settings.screen_monitor_enabled.load(Ordering::Acquire) {
             // Screen errors disable observation for this run without disabling
             // ordinary text or voice requests.
             match settings.screen_source.identify(0, &[]) {
@@ -445,7 +503,7 @@ impl Agent {
                         .observation
                         .lock()
                         .map_err(|_| io::Error::other("Observation state unavailable"))?
-                        .enable_screen_monitor(identity, settings.memory_enabled)?;
+                        .enable_screen_monitor(identity, true)?;
                 }
                 Err(error) => warn!(%error, "Screen monitor unavailable"),
             }
@@ -563,7 +621,9 @@ mod tests {
         let (_home, mut config) = fixture_config(&listener, false);
         assert_eq!(sample_screen_once(&config).unwrap(), None);
         let mutable = Arc::get_mut(&mut config).unwrap();
-        mutable.screen_monitor_enabled = true;
+        mutable
+            .screen_monitor_enabled
+            .store(true, Ordering::Release);
         mutable.screen_source = Arc::new(SampleDisplay);
         mutable
             .observation
@@ -616,7 +676,7 @@ mod tests {
             stream_reasoning_effort: None,
             budget: ContextBudget::new(8192, 512, 512),
             memory_enabled: persistent,
-            screen_monitor_enabled: false,
+            screen_monitor_enabled: Arc::new(AtomicBool::new(false)),
             screen_capture_interval_secs: 15,
             context_compaction_interval_secs: 1,
             memory_path: path,
@@ -632,6 +692,52 @@ mod tests {
             voice: VoiceConfig::default(),
         };
         (home, Arc::new(config))
+    }
+
+    #[test]
+    fn background_observation_uses_selected_project_engine_and_reference() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let (home, config) = fixture_config(&listener, false);
+        let private_home = home.path().join(".config");
+        std::fs::create_dir(&private_home).unwrap();
+        std::fs::set_permissions(&private_home, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let registry = crate::projects::Registry::new(private_home.join("dope-agent"));
+        let root = home.path().join("workspace");
+        std::fs::create_dir(&root).unwrap();
+        let project = registry.create_existing("My Project", &root).unwrap();
+        config
+            .brains
+            .select_project(&registry, &project.id)
+            .unwrap();
+
+        let lease = config.brains.admit().unwrap();
+        let selected = selected_background_config(&config, &lease);
+        assert!(selected.memory_enabled);
+        assert!(Arc::ptr_eq(&selected.engine, &lease.engine));
+        assert!(!Arc::ptr_eq(&selected.engine, &config.engine));
+        assert_eq!(
+            project_reference(&lease),
+            Some(("My Project".into(), "workspace".into()))
+        );
+        selected
+            .engine
+            .lock()
+            .unwrap()
+            .commit_exchange("project only", "noted", false)
+            .unwrap();
+        assert!(
+            config
+                .engine
+                .lock()
+                .unwrap()
+                .list_page(None)
+                .unwrap()
+                .0
+                .is_empty()
+        );
+        drop(lease);
+        config.brains.select_general().unwrap();
+        assert!(project_reference(&config.brains.admit().unwrap()).is_none());
     }
 
     fn receive_request(wire: &mut TcpStream) -> serde_json::Value {
@@ -667,7 +773,7 @@ mod tests {
     }
 
     #[test]
-    fn daemon_maintenance_is_off_without_persistence_and_ask_still_works() {
+    fn daemon_maintenance_skips_general_without_persistence_and_ask_still_works() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let (_home, config) = fixture_config(&listener, false);
         config
@@ -683,7 +789,7 @@ mod tests {
             false,
         )
         .unwrap();
-        assert!(maintenance.worker.is_none());
+        assert!(maintenance.worker.is_some());
         assert_eq!(config.reasoning.status().unwrap().consolidation_waiting, 0);
         let model = thread::spawn(move || {
             let (mut wire, _) = listener.accept().unwrap();
