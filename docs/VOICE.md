@@ -2,6 +2,8 @@
 
 Status: P1–P6 are committed. P5 exact-turn cooperative cancellation, settlement status and local playback stop passed isolated live checks; see the [P5 receipt](tasks/mvp4/qualification/P5-interruption-and-settlement.md). P6 adds an optional X11 hotkey and explicit audio device checks; its gate is recorded in the [P6 receipt](tasks/mvp4/qualification/P6-hotkey-and-runtime-lifecycle.md). The [P7 source and selected live CLI checks passed, but the first native speaker-monitor turn failed](tasks/mvp4/qualification/P7-full-voice-experience.md) with an empty transcript. No P7 cold/warm end-to-end samples were collected. Baseline MVP 3 basic gate was qualified at 562ff83332aff197eba29ded25f4e6bffdeb251a. [PRINCIPLES.md](PRINCIPLES.md) governs product tradeoffs.
 
+The Mentor integration branch's [clean-profile packaged speech probe](tasks/mentor-mode/qualification/10-native-speech-probe-2026-12-28.md) observed both managed workers Ready and one prerecorded Moonshine-to-Pocket probe succeed. It does not change the P7 physical microphone/speaker or live reasoning-model status.
+
 ## Reuse the Dope speech stack
 
 Initial preference: existing Voice Lab Moonshine English Small Streaming for STT and Pocket TTS for synthesis, CPU-preferred; LM Studio remains the configurable reasoning backend. Reuse installed model assets and runtimes via a local service boundary, independently of Dope IDE. Do not bring in a new speech-model stack unless measured compatibility or performance requires a reviewed change. Alternative lightweight Moonshine/Kitten configurations are candidates only; verify installation, supported IDs and compatibility before advertising them.
