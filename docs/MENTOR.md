@@ -28,4 +28,4 @@ Obey repository AGENTS.md and documentation as *project context*, not as a sourc
 
 ### Terminal execution: directory is NOT a sandbox
 
-See [the implementation plan](tasks/mentor-mode/README.md) and its qualification receipts. The source and disposable multi-DB fixtures pass; the tested native desktop project flows pass in a temporary profile. Live model/voice and installed behavior remain unverified.
+See [the implementation plan](tasks/mentor-mode/README.md) and its qualification receipts. The source and disposable multi-DB fixtures pass; the tested native desktop project flows and clean-profile package/restart checks pass in temporary profiles. Live model/voice and owner-installed behavior remain unverified.
