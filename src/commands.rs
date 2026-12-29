@@ -484,6 +484,7 @@ pub fn help() {
         concat!(
             "Dope Agent Commands:\n\n",
             "run      Run the agent in the foreground\n",
+            "desktop  Open the Slint desktop client\n",
             "ask      Ask the agent a question\n",
             "ask --file <path> <message>  Ask about a selected file\n",
             "ask --private <message>      Ask one isolated private turn\n",
@@ -496,6 +497,10 @@ pub fn help() {
             "memory delete-all      Delete all documents and indexes in the active store\n",
             "memory reuse <id> <revision>  Explicitly select one prior uncertain observation under current grants\n",
             "memory dormant list|search|inspect|delete|delete-all  Inspect or delete an existing memory.db while persistence is off\n",
+            "project status|list|create|create-new|select|general  Manage the active project brain\n",
+            "project rename|relink|unregister|restore|delete-brain  Manage registered projects\n",
+            "project memory|learn  Inspect private memory and record owner learning notes\n",
+            "project terminal status|enable|revoke  Manage separate sandbox diagnostic permission\n",
             "voice status            Show configured local speech capability\n",
             "voice probe <wav>       Probe STT/TTS without microphone or playback\n",
             "observe status         Show live screen permission\n",
