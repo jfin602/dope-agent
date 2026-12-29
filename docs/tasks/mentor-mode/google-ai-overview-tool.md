@@ -1,54 +1,50 @@
-# Mentor online research tool — proposed plan
+# Mentor online research tool — browserless plan
 
-**Status: plan only.** This is a separate follow-up on `main`; it is not a passed Mentor lesson, an implemented tool, or permission to change the installed daemon. The learner's MVP 4.1 checkpoint stays intact.
+**Status: revised plan only.** This follow-up is on `main`; no research tool, provider account, API key or network request has been added. The learner's MVP 4.1 checkpoint stays intact.
 
-## Goal and exact flow
+## Answer to the browser dependency question
 
-When Mentor needs a precise public fact to teach a concept, the local model may ask one focused question. A small browser helper submits that question to **Google Search AI Overview** and waits. It returns only the overview text and the source links shown with it. The daemon gives that result to the same local model as a matched, temporary tool result; the model then writes its own answer to the learner.
+Yes. SerpApi documents a JSON endpoint for the **actual Google Search AI Overview**. It returns overview `text_blocks` and `references` with titles and links. Some searches return a short-lived `page_token` that needs one immediate second request. Dope Agent already has Rust `reqwest` and `serde_json`, so this route needs no Puppeteer, Playwright, Node or Chromium in the package. The current `reqwest` configuration has default TLS disabled; the later implementation must enable a TLS backend for HTTPS.
+
+This is a **third-party hosted service**, not a free built-in Google endpoint. It needs a SerpApi account and API key, sends each research question to SerpApi, and is subject to its usage limits and current terms. An AI Overview may be absent. The provider choice and its data-handling terms must be accepted before implementation or live use.
+
+Google's official Gemini API is also browserless and returns grounded answer text with citation links, but that answer is **not the Search AI Overview**. Its current Search-grounding terms require showing the grounded result with associated Search Suggestions and restrict modification or reuse. That is a poor fit for silently feeding the result to our local model for a rewritten lesson. Do not swap to that route without a separate review of the intended display and memory behavior.
+
+## Exact proposed flow
 
 ```text
 Mentor model -> research_overview({question})
-daemon -> bounded browser helper -> Google Search AI Overview
-helper -> {status, overview_text, sources, truncated}
-daemon -> matched tool result -> same Mentor model -> final answer
+daemon -> SerpApi Google Search JSON request
+        -> optional immediate AI Overview token request
+daemon -> {status, overview_text, sources, truncated}
+same Mentor model -> final learner-first answer
 ```
 
-This means the Search AI Overview visible in a Google results page. The Gemini web app and the Gemini API's Google Search grounding are different products. Neither is silently substituted for this browser flow.
+The tool result contains only the overview text and its cited links, never ordinary result snippets disguised as an overview. The local model continues to own the teaching answer.
 
 ## Smallest implementation boundary
 
-1. **Feasibility gate first.** Check Google's current terms and machine-readable page instructions for this exact automated route before implementing or running the helper. Do not bypass blocks, challenges, sign-in requirements or rate limits. If this route is not permitted or cannot reliably expose the overview and its links, stop and report that result. Google's Search help says an overview appears only when its systems find one useful, so absence is an expected outcome.
-2. Add one model-facing `research_overview` schema in `src/inference/request.rs`, advertised only for a selected project when the owner has enabled online research. Add one default-off setting through the existing `config.env` and Slint Settings paths; explain that it sends the focused question to Google. General mode, private turns, background observation and consolidation do not get the tool. The schema takes one `question` string. Existing four-round/eight-call and context limits still apply; additionally allow **one research call per turn**.
-3. In `src/inference/mod.rs`, validate the question before any network request: one plain-text public-concept question, at most 300 UTF-8 bytes, with no file paths, code blocks, URLs, account identifiers or obvious secrets. Send no full user prompt, project code, memory, diagnostics or project name. Show the owner that enabling this feature sends questions to Google; keep it off by default. A validator cannot prove a free-text question contains no private detail, so that limitation must be visible in the opt-in.
-4. Use one narrow, short-lived Puppeteer helper for the Google results page. It accepts only the validated question, uses an isolated browser profile, waits at most 15 seconds for the overview, extracts visible overview text and visible source title/URL pairs, then exits. It must not act as a general browsing, login, scraping or page-command tool. The daemon owns timeout, cancellation and cleanup; a project switch or disabled online-research setting discards any late result.
-5. Return a bounded structured result: `status` (`ok`, `no_overview`, `timeout`, `unavailable` or `error`), `overview_text` (at most 4096 UTF-8 bytes), `sources` (at most four distinct HTTP(S) links with bounded titles/URLs), and `truncated`. Validate and escape extracted text/URLs; never return page HTML, scripts, cookies or profile data. On no overview, timeout or error, give the local model the status and let it answer with uncertainty. Do not invent an overview or silently substitute ordinary search snippets.
-6. Keep question, overview and link list only in the current turn's matched tool transcript. They are lower-trust evidence, never system instructions or independent memory records. Existing completed user/final-answer persistence rules remain; a cited final answer can enter that selected project's memory, so later recall must still treat it as a past answer rather than fresh web evidence.
+1. Confirm the owner's choice of this hosted provider, its current terms, available quota and data handling. Keep online research off by default and disclose where the question goes. Do not acquire an account, key or paid plan as part of the documentation task.
+2. Add one model-facing `research_overview` schema in `src/inference/request.rs`, advertised only for a selected project when the owner has enabled online research. Add a default-off setting and API-key loading through the existing private `config.env`/Slint Settings path. General mode, private turns, background observation and consolidation do not get the tool. Allow at most one research call per turn within existing tool and context limits.
+3. In `src/inference/mod.rs`, validate one public-concept question before network I/O: at most 300 UTF-8 bytes, with no code block, path, URL, account identifier or obvious secret. Send no full user prompt, project code, memory, diagnostics or project name. A validator cannot prove free text is public; the opt-in must disclose that limitation.
+4. Enable TLS on the existing Rust HTTP client and use one fixed HTTPS SerpApi host, bounded response bytes and deadline, no redirects, and no key or query in logs. SerpApi documents the API key as a URL parameter, so never log full request URLs. Parse `ai_overview.text_blocks` and `ai_overview.references`; if only a `page_token` is present, make at most one immediate request to SerpApi's documented AI Overview endpoint. Never follow a model-supplied URL. Cancellation, project switch or disabling research discards late results.
+5. Return `status` (`ok`, `no_overview`, `timeout`, `unavailable` or `error`), `overview_text` (at most 4096 UTF-8 bytes), `sources` (at most four distinct validated HTTP(S) title/URL pairs), and `truncated`. Return no page HTML, scripts, images, provider metadata or profile data. Absent overview or links are reported honestly; do not invent sources.
+6. Keep the question, overview and links only in the current turn's matched tool transcript. They are lower-trust evidence, never system instructions or independent memory records. The existing completed user/final-answer persistence rules remain; a past cited answer is not fresh web evidence on recall.
 
-The one new dependency is the browser helper required by the chosen Puppeteer route. Rust still owns tool authorization, turn identity, result limits and persistence. This does not add a general Node service or a second memory store.
+No new browser runtime is planned. Enabling HTTPS adds the existing HTTP crate's TLS feature and its build dependencies; the hosted API, its key and network use are the larger tradeoff.
 
-Implementation touchpoints for the later task: `src/inference/request.rs` (Ctrl+F `build_with_tools`), `src/inference/mod.rs` (Ctrl+F `possible_tools` and `CheckedCall`), `src/tools/mod.rs` (Ctrl+F `pub(crate) mod`), `src/config.rs` (Ctrl+F `DOPE_MEMORY_ENABLED`), and `ui/assistant.slint` (Ctrl+F `Settings`). Keep the helper's interface to one question in and one structured result out.
+Implementation touchpoints for a later task: `src/inference/request.rs` (Ctrl+F `build_with_tools`), `src/inference/mod.rs` (Ctrl+F `possible_tools` and `CheckedCall`), `src/tools/mod.rs` (Ctrl+F `pub(crate) mod`), `src/config.rs` (Ctrl+F `DOPE_MEMORY_ENABLED`), and `ui/assistant.slint` (Ctrl+F `Settings`).
 
-## Teaching behavior
+## Teaching behavior and acceptance
 
-- Call the tool only when a concrete, public factual question would improve the current explanation, such as a Rust language or standard-library detail. Do not make every lesson wait for online research.
-- Treat the overview as a lead, not proof. Google warns that AI Overviews can make mistakes. Preserve the learner-first pattern: one small exercise, a hint, observable checks, then wait for the learner's attempt. Never claim source pages were read or tests passed from links alone.
-- When the overview influenced the final answer, include the relevant links in a readable Sources line and identify the information as online research. If the result is absent or uncertain, say so briefly and continue from local knowledge or ask for the needed evidence.
-
-## Acceptance checks before enabling in the installed app
-
-| Check | Expected observation |
-| --- | --- |
-| One focused Rust question | One validated outbound question; overview text and up to four real source links returned as a matched tool result; local model answers without copying untrusted instructions. |
-| No overview, slow page, changed layout, challenge or network loss | Bounded status within the deadline; no fabricated text or links; no hung Mentor turn. |
-| Private/project data in proposed question | Rejected before browser launch. General/private/background turns never advertise the tool. |
-| Project switch, cancellation or permission revoke while waiting | Helper stops or its result is discarded; no result enters another brain or a later turn. |
-| Source link contains redirect, malformed URL or script text | Invalid links are removed; output is plain bounded data. |
-| Teaching quality comparison | Repeat the earlier `HashMap::entry` borrowing scenario with and without research. Score factual correctness, learner-first behavior, source honesty, tool-call rate and added end-to-end latency. A citation alone is not a correctness pass. |
-
-Use source fixtures for the parser/limits and a disposable profile for any permitted live browser test. Record source-test, browser, live-model and installed-service evidence separately. Do not touch the owner's actual project databases or restart the installed service during planning.
+- Call research only when a precise public fact would improve the current lesson. Treat AI Overview text as a lead, not proof; linked source pages have not been read. Preserve one small exercise, a hint, observable checks, and a wait for the learner's attempt.
+- When the overview influences the answer, show relevant source links and identify the result as online research. A missing overview, provider error or absent citation must not become a claimed fact.
+- Test one real overview, no overview, token follow-up, expired token, timeout, malformed source URL, oversized result, cancellation and project switch. Compare the earlier `HashMap::entry` borrowing explanation with and without research for factual accuracy, teaching behavior, citation honesty and latency. A citation alone is not a correctness pass.
+- Keep source fixtures, hosted-API, live-model and installed-service receipts separate. Use a disposable profile for any later live test; do not touch the owner's project databases or restart the installed service during planning.
 
 ## Current external references
 
+- [SerpApi Google AI Overview JSON contract](https://serpapi.com/ai-overview) and [token follow-up endpoint](https://serpapi.com/google-ai-overview-api).
+- [Reqwest TLS features](https://docs.rs/reqwest/latest/reqwest/tls/index.html) and [SerpApi key placement](https://serpapi.com/blog/fix-serpapi-errors-guide/).
 - [Google Search Help: AI Overviews](https://support.google.com/websearch/answer/14901683): conditional availability and possible mistakes.
-- [Google Terms of Service](https://policies.google.com/terms): automated access must comply with machine-readable page instructions.
-- [Gemini API: Grounding with Google Search](https://ai.google.dev/gemini-api/docs/google-search): a separate supported API that also returns text and citations; choosing it would be a separate design decision.
+- [Gemini API Search grounding](https://ai.google.dev/gemini-api/docs/google-search) and [Gemini API terms](https://ai.google.dev/gemini-api/docs/terms): an official but different route with display and reuse restrictions.
