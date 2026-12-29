@@ -1,5 +1,53 @@
 import { ScrollView, Button, CheckBox, ComboBox, LineEdit } from "std-widgets.slint";
 
+// Keep changing button names as literal text in a small, readable hover label.
+component TooltipLabel inherits Rectangle {
+    in property <string> label;
+    width: min(label-text.preferred-width + 16px, 320px);
+    height: label-text.preferred-height + 10px;
+    background: #383838;
+    border-color: #777777;
+    border-width: 1px;
+    border-radius: 3px;
+    label-text := Text {
+        x: 8px;
+        y: 5px;
+        width: parent.width - 16px;
+        text: root.label;
+        color: #efefec;
+        font-size: 11px;
+        wrap: word-wrap;
+    }
+}
+
+// The hover tracker wraps the standard widget so its click and keyboard
+// behavior remain in the widget while the label follows its visible text.
+component NamedButton inherits TouchArea {
+    in property <string> text;
+    in property <bool> tooltip-above: false;
+    private property <bool> disabled-hovered: false;
+    min-width: button.min-width;
+    min-height: button.min-height;
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+    button := Button {
+        width: parent.width;
+        height: parent.height;
+        text: root.text;
+        enabled: root.enabled;
+        clicked => { root.clicked(); }
+    }
+    // A disabled button has no click target, but its name remains inspectable.
+    if !root.enabled: TouchArea {
+        changed has-hover => { root.disabled-hovered = self.has-hover; }
+    }
+    if root.has-hover || (!root.enabled && root.disabled-hovered): TooltipLabel {
+        x: 0px;
+        y: root.tooltip-above ? -self.height - 4px : root.height + 4px;
+        label: root.text;
+    }
+}
+
 component SettingsTextField inherits VerticalLayout {
     in property <string> label;
     in-out property <string> value;
@@ -74,7 +122,55 @@ export component AssistantWindow inherits Window {
     callback project-cancel();
     callback quick-screen-monitor(bool);
     callback settings-restart-finished(bool, string);
+    callback tooltip-hover(string, bool, length, length);
+    callback hide-tooltip(string);
+    tooltip-hover(owner, hovered, x, y) => {
+        if (hovered) {
+            root.tooltip-owner = owner;
+            root.tooltip-x = x;
+            root.tooltip-y = y;
+        } else {
+            root.hide-tooltip(owner);
+        }
+    }
+    hide-tooltip(owner) => {
+        if (root.tooltip-owner == owner) { root.tooltip-owner = ""; }
+    }
     focus-input => { input.focus(); }
+    private property <string> tooltip-owner: "";
+    private property <length> tooltip-x: 0px;
+    private property <length> tooltip-y: 0px;
+    private property <string> voice-button-name: !root.voice-available ? "Voice Unavailable" :
+        (root.voice-state == "listening" ? "Release to Send" :
+        (root.voice-state == "transcribing" || root.voice-state == "thinking" || root.voice-state == "synthesizing" || root.voice-state == "speaking" ? "Stop Voice" :
+        (root.voice-state == "settling" ? "Check Agent Settlement" : "Push to Talk")));
+    private property <string> send-button-name:
+        root.inference-state == "processing" || root.inference-state == "approval" || root.inference-state == "settling" ? "Waiting for Response" : "Send Message";
+    private property <string> tooltip-name:
+        root.tooltip-owner == "projects" ? (root.projects-open ? "Close Projects" : "Open Projects") :
+        root.tooltip-owner == "sticky" ? (root.sticky ? "Show on Current Workspace" : "Show on All Workspaces") :
+        root.tooltip-owner == "settings" ? (root.settings-open ? "Close Settings" : "Open Settings") :
+        root.tooltip-owner == "memory" ? (root.memory-open ? "Close Context" : "Inspect Context") :
+        root.tooltip-owner == "pin" ? (root.pinned ? "Unpin Window" : "Pin Window") :
+        root.tooltip-owner == "mute" ? (root.voice-muted ? "Unmute Voice" : "Mute Voice") :
+        root.tooltip-owner == "window-mode" ? (root.window-extended ? "Mini Window" : "Extended Window") :
+        root.tooltip-owner == "close" ? "Close Dope Agent" :
+        root.tooltip-owner == "scroll-bottom" ? "Scroll to Bottom" :
+        root.tooltip-owner == "remove-attachment" && root.attachment-name != "" ? "Remove Attached File" :
+        root.tooltip-owner == "attachment" ? (root.picking-attachment ? "File Picker Open" : "Attach File or Image") :
+        root.tooltip-owner == "voice" && !root.voice-muted ? root.voice-button-name :
+        root.tooltip-owner == "send" ? root.send-button-name :
+        "";
+    // Conditional hover targets can disappear when an action becomes busy or
+    // the selected brain changes. Clear their label at that transition.
+    changed projects-busy => { root.tooltip-owner = ""; }
+    changed settings-busy => { root.tooltip-owner = ""; }
+    changed inference-state => { root.tooltip-owner = ""; }
+    changed voice-available => { root.tooltip-owner = ""; }
+    changed sticky-pending => { root.tooltip-owner = ""; }
+    changed memory-open => { root.tooltip-owner = ""; }
+    changed picking-attachment => { root.tooltip-owner = ""; }
+    changed active-brain-id => { root.tooltip-owner = ""; }
     in-out property <bool> pinned: false;
     in-out property <bool> sticky: false;
     in-out property <bool> sticky-available: false;
@@ -247,7 +343,11 @@ export component AssistantWindow inherits Window {
         Text { text: "Projects"; color: root.projects-open ? #1f1f1f : #efefec; font-size: 10px; horizontal-alignment: center; vertical-alignment: center; }
         projects-touch := TouchArea {
             enabled: root.inference-state != "approval" && !root.projects-busy;
+            changed has-hover => {
+                root.tooltip-hover("projects", self.has-hover, root.width - 312px, 42px);
+            }
             clicked => {
+                root.hide-tooltip("projects");
                 root.projects-open = !root.projects-open;
                 if (root.projects-open) {
                     root.memory-open = false;
@@ -255,6 +355,12 @@ export component AssistantWindow inherits Window {
                     root.project-form = "list";
                     root.load-projects();
                 }
+            }
+        }
+        // A separate hover target names disabled controls without enabling clicks.
+        if !projects-touch.enabled: TouchArea {
+            changed has-hover => {
+                root.tooltip-hover("projects", self.has-hover, root.width - 312px, 42px);
             }
         }
     }
@@ -274,7 +380,15 @@ export component AssistantWindow inherits Window {
         Text { text: "▦"; color: root.sticky ? #1f1f1f : #efefec; font-size: 18px; horizontal-alignment: center; vertical-alignment: center; }
         sticky-touch := TouchArea {
             enabled: root.sticky-available && !root.sticky-pending;
+            changed has-hover => {
+                root.tooltip-hover("sticky", self.has-hover, root.width - 256px, 42px);
+            }
             clicked => { root.toggle-sticky(); }
+        }
+        if !sticky-touch.enabled: TouchArea {
+            changed has-hover => {
+                root.tooltip-hover("sticky", self.has-hover, root.width - 256px, 42px);
+            }
         }
     }
 
@@ -296,9 +410,18 @@ export component AssistantWindow inherits Window {
         Text { text: "⚙"; color: root.settings-open ? #1f1f1f : #efefec; font-size: 17px; horizontal-alignment: center; vertical-alignment: center; }
         settings-touch := TouchArea {
             enabled: root.inference-state != "approval" && !root.settings-busy && !root.projects-busy;
+            changed has-hover => {
+                root.tooltip-hover("settings", self.has-hover, root.width - 220px, 42px);
+            }
             clicked => {
+                root.hide-tooltip("settings");
                 root.settings-open = !root.settings-open;
                 if (root.settings-open) { root.memory-open = false; root.projects-open = false; root.open-settings(); }
+            }
+        }
+        if !settings-touch.enabled: TouchArea {
+            changed has-hover => {
+                root.tooltip-hover("settings", self.has-hover, root.width - 220px, 42px);
             }
         }
     }
@@ -335,7 +458,11 @@ export component AssistantWindow inherits Window {
 
         memory-touch := TouchArea {
             enabled: root.inference-state != "approval" && !root.projects-busy;
+            changed has-hover => {
+                root.tooltip-hover("memory", self.has-hover, root.width - 184px, 42px);
+            }
             clicked => {
+                root.hide-tooltip("memory");
                 root.memory-open = !root.memory-open;
                 root.memory-confirming = false;
                 if (root.memory-open) {
@@ -344,6 +471,11 @@ export component AssistantWindow inherits Window {
                     if (!root.window-extended) { root.toggle-window-mode(); }
                     root.load-memory();
                 }
+            }
+        }
+        if !memory-touch.enabled: TouchArea {
+            changed has-hover => {
+                root.tooltip-hover("memory", self.has-hover, root.width - 184px, 42px);
             }
         }
     }
@@ -368,6 +500,9 @@ export component AssistantWindow inherits Window {
         }
 
         pin-touch := TouchArea {
+            changed has-hover => {
+                root.tooltip-hover("pin", self.has-hover, root.width - 148px, 42px);
+            }
             clicked => { root.pinned = !root.pinned; }
         }
     }
@@ -392,6 +527,9 @@ export component AssistantWindow inherits Window {
         }
 
         mute-touch := TouchArea {
+            changed has-hover => {
+                root.tooltip-hover("mute", self.has-hover, root.width - 112px, 42px);
+            }
             clicked => { root.toggle-voice-mute(); }
         }
     }
@@ -417,7 +555,15 @@ export component AssistantWindow inherits Window {
 
         window-mode-touch := TouchArea {
             enabled: !root.memory-open;
+            changed has-hover => {
+                root.tooltip-hover("window-mode", self.has-hover, root.width - 76px, 42px);
+            }
             clicked => { root.toggle-window-mode(); }
+        }
+        if !window-mode-touch.enabled: TouchArea {
+            changed has-hover => {
+                root.tooltip-hover("window-mode", self.has-hover, root.width - 76px, 42px);
+            }
         }
     }
 
@@ -440,6 +586,9 @@ export component AssistantWindow inherits Window {
         }
 
         close-touch := TouchArea {
+            changed has-hover => {
+                root.tooltip-hover("close", self.has-hover, root.width - 44px, 42px);
+            }
             clicked => { root.close-window(); }
         }
     }
@@ -515,10 +664,16 @@ export component AssistantWindow inherits Window {
                 response-scroll.content-y = min(0px, response-scroll.visible-height - response-scroll.content-height);
             }
             Text { text: "↓"; color: #efefec; font-size: 18px; horizontal-alignment: center; vertical-alignment: center; }
-            TouchArea { clicked => {
-                root.follow-transcript = true;
-                response-scroll.content-y = min(0px, response-scroll.visible-height - response-scroll.content-height);
-            } }
+            scroll-bottom-touch := TouchArea {
+                changed has-hover => {
+                    root.tooltip-hover("scroll-bottom", self.has-hover, root.width - 155px, root.height - root.composer-height - 125px);
+                }
+                clicked => {
+                    root.hide-tooltip("scroll-bottom");
+                    root.follow-transcript = true;
+                    response-scroll.content-y = min(0px, response-scroll.visible-height - response-scroll.content-height);
+                }
+            }
         }
     }
 
@@ -528,8 +683,8 @@ export component AssistantWindow inherits Window {
         width: root.width - 20px;
         height: 60px;
         spacing: 8px;
-        Button { text: "Deny"; clicked => { root.deny-action(); } }
-        Button { text: "Approve once"; clicked => { root.approve-action(); } }
+        NamedButton { text: "Deny"; clicked => { root.deny-action(); } }
+        NamedButton { text: "Approve once"; clicked => { root.approve-action(); } }
     }
 
     if root.memory-open: Rectangle {
@@ -549,9 +704,9 @@ export component AssistantWindow inherits Window {
             width: parent.width - 16px;
             height: 30px;
             spacing: 5px;
-            Button { text: "Refresh"; enabled: !root.memory-busy; clicked => { root.load-memory(); } }
-            Button { text: "Older"; enabled: !root.memory-busy && root.memory-next-before != ""; clicked => { root.more-memory(); } }
-            Button {
+            NamedButton { text: "Refresh"; enabled: !root.memory-busy; clicked => { root.load-memory(); } }
+            NamedButton { text: "Older"; enabled: !root.memory-busy && root.memory-next-before != ""; clicked => { root.more-memory(); } }
+            NamedButton {
                 text: "Forget";
                 enabled: !root.memory-busy && root.memory-selected-id != "" && root.inference-state != "processing" && root.inference-state != "approval";
                 clicked => { root.memory-confirm-action = "forget"; root.memory-confirming = true; }
@@ -569,7 +724,7 @@ export component AssistantWindow inherits Window {
             }
         }
 
-        if root.active-brain-id == "": Button {
+        if root.active-brain-id == "": NamedButton {
             x: 8px; y: 42px; width: parent.width - 16px; height: 27px;
             text: root.memory-dormant ? "Viewing saved memory file (click for current)" : "Dope Agent memory · view saved file";
             clicked => { root.memory-dormant = !root.memory-dormant; root.memory-confirming = false; root.memory-selected-id = ""; root.memory-detail = ""; root.load-memory(); }
@@ -577,17 +732,17 @@ export component AssistantWindow inherits Window {
 
         if root.active-brain-id == "": HorizontalLayout {
             x: 8px; y: 147px; width: parent.width - 16px; height: 30px; spacing: 5px;
-            Button {
+            NamedButton {
                 text: "Clear working context";
                 enabled: root.active-brain-id == "" && !root.memory-dormant && !root.memory-busy && root.inference-state != "processing" && root.inference-state != "approval";
                 clicked => { root.memory-confirm-action = "clear"; root.memory-confirming = true; }
             }
-            Button {
+            NamedButton {
                 text: root.memory-dormant ? "Delete dormant file contents" : "Delete all context";
                 enabled: root.active-brain-id == "" && !root.memory-busy && root.inference-state != "processing" && root.inference-state != "approval";
                 clicked => { root.memory-confirm-action = "delete-all"; root.memory-confirming = true; }
             }
-            Button {
+            NamedButton {
                 text: "Select prior";
                 enabled: root.active-brain-id == "" && !root.memory-dormant && root.settings-memory-enabled && root.storage-phase == "armed" && root.observation-phase == "armed" && root.memory-selected-kind == "observation" && !root.memory-busy;
                 clicked => { root.memory-confirm-action = "reuse"; root.memory-confirming = true; }
@@ -602,7 +757,7 @@ export component AssistantWindow inherits Window {
                 current-value <=> root.learning-kind;
             }
             LineEdit { text <=> root.learning-note; placeholder-text: "Your note (checkpoints are user-reported)"; }
-            Button {
+            NamedButton {
                 text: "Record";
                 enabled: !root.memory-busy && root.learning-note != "" && root.memory-selected-id != ""
                     && (root.memory-selected-kind == "exchange" || root.memory-selected-kind == "correction")
@@ -624,8 +779,8 @@ export component AssistantWindow inherits Window {
                     (root.memory-dormant ? "Delete all dormant file contents?" : "Delete all active context?")));
                 color: #f2f4f8; font-size: 11px; vertical-alignment: center;
             }
-            Button { text: "Cancel"; clicked => { root.memory-confirming = false; } }
-            Button {
+            NamedButton { text: "Cancel"; clicked => { root.memory-confirming = false; } }
+            NamedButton {
                 text: "Confirm";
                 enabled: !root.memory-busy && root.inference-state != "processing" && root.inference-state != "approval";
                 clicked => {
@@ -641,12 +796,12 @@ export component AssistantWindow inherits Window {
         HorizontalLayout {
             x: 8px; y: 77px; width: parent.width - 16px; height: 30px; spacing: 5px;
             LineEdit { text <=> root.memory-query; placeholder-text: "Search this store, including uncertain records"; }
-            Button { text: "Search"; enabled: !root.memory-busy; clicked => { root.search-memory(); } }
+            NamedButton { text: "Search"; enabled: !root.memory-busy; clicked => { root.search-memory(); } }
         }
         HorizontalLayout {
             x: 8px; y: 112px; width: parent.width - 16px; height: 30px; spacing: 5px;
             LineEdit { text <=> root.memory-claim; placeholder-text: "Replacement claim"; }
-            Button {
+            NamedButton {
                 text: "Correct #" + root.memory-selected-id;
                 enabled: !root.memory-dormant && !root.memory-busy && root.memory-selected-kind != "observation" && root.memory-selected-id != "" && root.memory-claim != "" && root.inference-state != "processing" && root.inference-state != "approval";
                 clicked => { root.correct-memory(); }
@@ -770,7 +925,12 @@ export component AssistantWindow inherits Window {
         accessible-label: "Remove attached file";
         accessible-action-default => { root.clear-attachment(); }
         Text { text: "×"; color: #efefec; font-size: 14px; horizontal-alignment: center; vertical-alignment: center; }
-        TouchArea { clicked => { root.clear-attachment(); } }
+        remove-attachment-touch := TouchArea {
+            changed has-hover => {
+                root.tooltip-hover("remove-attachment", self.has-hover, root.width - 170px, root.height - root.composer-height - 83px);
+            }
+            clicked => { root.hide-tooltip("remove-attachment"); root.clear-attachment(); }
+        }
     }
 
     Rectangle {
@@ -835,7 +995,15 @@ export component AssistantWindow inherits Window {
             Text { text: "+"; color: root.attachment-name != "" ? #1f1f1f : #efefec; font-size: 18px; horizontal-alignment: center; vertical-alignment: center; }
             attachment-touch := TouchArea {
                 enabled: !root.picking-attachment && root.active-brain-id == "";
+                changed has-hover => {
+                    root.tooltip-hover("attachment", self.has-hover, 18px, root.height - root.composer-height - 40px);
+                }
                 clicked => { root.pick-attachment(); }
+            }
+            if !attachment-touch.enabled: TouchArea {
+                changed has-hover => {
+                    root.tooltip-hover("attachment", self.has-hover, 18px, root.height - root.composer-height - 40px);
+                }
             }
         }
 
@@ -858,35 +1026,7 @@ export component AssistantWindow inherits Window {
             border-radius: 5px;
             background: root.voice-state == "starting" || root.voice-state == "listening" ? #c75100 : (voice-touch.has-hover && root.voice-available ? #ffb15c : #484848);
             accessible-role: button;
-            accessible-label: root.picking-attachment ? "File picker open" : "Attach a file or image";
-            accessible-action-default => { if (!root.picking-attachment) { root.pick-attachment(); } }
-            Text { text: "+"; color: root.attachment-name != "" ? #1f1f1f : #efefec; font-size: 18px; horizontal-alignment: center; vertical-alignment: center; }
-            attachment-touch := TouchArea {
-                enabled: !root.picking-attachment;
-                clicked => { root.pick-attachment(); }
-            }
-        }
-
-        ComboBox {
-            x: 40px;
-            y: parent.height - 30px;
-            width: parent.width - (root.voice-muted ? 78px : 110px);
-            height: 24px;
-            model: root.model-options;
-            current-value <=> root.selected-model;
-            enabled: root.model-options.length > 0 && root.inference-state != "processing" && root.inference-state != "approval" && root.inference-state != "settling";
-            accessible-label: "Model for next response";
-        }
-
-        if !root.voice-muted: Rectangle {
-            x: parent.width - 62px;
-            y: parent.height - 30px;
-            width: 24px;
-            height: 24px;
-            border-radius: 5px;
-            background: root.voice-state == "starting" || root.voice-state == "listening" ? #c75100 : (voice-touch.has-hover && root.voice-available ? #ffb15c : #484848);
-            accessible-role: button;
-            accessible-label: !root.voice-available ? "Voice unavailable" : (root.voice-state == "starting" ? "Release voice control" : (root.voice-state == "listening" ? "Finish recording" : (root.voice-state == "transcribing" || root.voice-state == "thinking" || root.voice-state == "synthesizing" || root.voice-state == "speaking" ? "Stop voice" : (root.voice-state == "settling" ? "Check agent settlement" : "Start listening"))));
+            accessible-label: root.voice-button-name;
             accessible-action-default => {
                 if (voice-touch.enabled) {
                     if (root.voice-state == "starting" || root.voice-state == "listening") { root.voice-release(); }
@@ -905,6 +1045,9 @@ export component AssistantWindow inherits Window {
 
             voice-touch := TouchArea {
                 enabled: root.brain-known && root.voice-available && !root.voice-muted && ((root.inference-state != "processing" && root.inference-state != "approval" && root.inference-state != "settling") || root.voice-state == "thinking" || root.voice-state == "synthesizing" || root.voice-state == "speaking" || root.voice-state == "settling");
+                changed has-hover => {
+                    root.tooltip-hover("voice", self.has-hover, root.width - 145px, root.height - root.composer-height - 40px);
+                }
                 pointer-event(event) => {
                     if (event.kind == PointerEventKind.down) {
                         if (root.voice-state == "transcribing" || root.voice-state == "thinking" || root.voice-state == "synthesizing" || root.voice-state == "speaking" || root.voice-state == "settling") { root.voice-cancel(); }
@@ -914,6 +1057,11 @@ export component AssistantWindow inherits Window {
                     } else if (event.kind == PointerEventKind.cancel) {
                         root.voice-cancel();
                     }
+                }
+            }
+            if !voice-touch.enabled: TouchArea {
+                changed has-hover => {
+                    root.tooltip-hover("voice", self.has-hover, root.width - 145px, root.height - root.composer-height - 40px);
                 }
             }
         }
@@ -926,7 +1074,7 @@ export component AssistantWindow inherits Window {
             border-radius: 5px;
             background: root.inference-state == "processing" || root.inference-state == "settling" ? #484848 : (send-touch.has-hover ? #ffb15c : #ff7a1a);
             accessible-role: button;
-            accessible-label: root.inference-state == "processing" || root.inference-state == "approval" || root.inference-state == "settling" ? "Waiting for response" : "Send message";
+            accessible-label: root.send-button-name;
 
             Text {
                 text: "↑";
@@ -938,11 +1086,19 @@ export component AssistantWindow inherits Window {
 
             send-touch := TouchArea {
                 enabled: root.brain-known && root.inference-state != "processing" && root.inference-state != "approval" && root.inference-state != "settling";
+                changed has-hover => {
+                    root.tooltip-hover("send", self.has-hover, root.width - 125px, root.height - root.composer-height - 40px);
+                }
                 clicked => {
                     if (input.text != "") {
                         root.submit(input.text);
                         input.text = "";
                     }
+                }
+            }
+            if !send-touch.enabled: TouchArea {
+                changed has-hover => {
+                    root.tooltip-hover("send", self.has-hover, root.width - 125px, root.height - root.composer-height - 40px);
                 }
             }
         }
@@ -965,8 +1121,8 @@ export component AssistantWindow inherits Window {
             HorizontalLayout {
                 height: 30px; spacing: 5px;
                 Text { text: "Projects"; color: #efefec; font-size: 15px; font-weight: 700; vertical-alignment: center; }
-                Button { text: "Refresh"; enabled: !root.projects-busy; clicked => { root.load-projects(); } }
-                Button { text: "Back"; enabled: !root.projects-busy; clicked => { root.projects-open = false; } }
+                NamedButton { text: "Refresh"; enabled: !root.projects-busy; clicked => { root.load-projects(); } }
+                NamedButton { text: "Back"; enabled: !root.projects-busy; clicked => { root.projects-open = false; } }
             }
             Text {
                 height: 31px;
@@ -1009,20 +1165,20 @@ export component AssistantWindow inherits Window {
             }
             HorizontalLayout {
                 height: 28px; spacing: 4px;
-                Button { text: "Create"; enabled: !root.projects-busy; clicked => { root.project-form = "existing"; root.project-name-input = ""; root.project-root-input = ""; root.project-folder-input = ""; } }
-                Button { text: "Select"; enabled: root.project-switch-ready && root.project-selected-id != "" && root.project-selected-active; clicked => { root.project-action("select"); } }
-                Button { text: "General assistant"; enabled: !root.projects-busy && !root.memory-busy && root.active-brain-id != "" && (root.voice-state == "idle" || root.voice-state == "error") && root.inference-state != "processing" && root.inference-state != "approval" && root.inference-state != "settling"; clicked => { root.project-action("general"); } }
+                NamedButton { text: "Create"; enabled: !root.projects-busy; clicked => { root.project-form = "existing"; root.project-name-input = ""; root.project-root-input = ""; root.project-folder-input = ""; } }
+                NamedButton { text: "Select"; enabled: root.project-switch-ready && root.project-selected-id != "" && root.project-selected-active; clicked => { root.project-action("select"); } }
+                NamedButton { text: "General assistant"; enabled: !root.projects-busy && !root.memory-busy && root.active-brain-id != "" && (root.voice-state == "idle" || root.voice-state == "error") && root.inference-state != "processing" && root.inference-state != "approval" && root.inference-state != "settling"; clicked => { root.project-action("general"); } }
             }
             HorizontalLayout {
                 height: 28px; spacing: 4px;
-                Button { text: "Rename"; enabled: !root.projects-busy && root.project-selected-id != ""; clicked => { root.project-form = "rename"; root.project-name-input = root.project-selected-name; } }
-                Button { text: "Re-link"; enabled: !root.projects-busy && root.project-selected-id != ""; clicked => { root.project-form = "relink"; root.project-root-input = root.project-selected-root; } }
-                Button { text: root.project-selected-active ? "Unregister" : "Restore"; enabled: !root.projects-busy && root.project-selected-id != ""; clicked => { root.project-action(root.project-selected-active ? "unregister" : "restore"); } }
-                Button { text: "Delete brain"; enabled: !root.projects-busy && root.project-selected-id != "" && !root.project-selected-active; clicked => { root.project-action("delete"); } }
+                NamedButton { text: "Rename"; enabled: !root.projects-busy && root.project-selected-id != ""; clicked => { root.project-form = "rename"; root.project-name-input = root.project-selected-name; } }
+                NamedButton { text: "Re-link"; enabled: !root.projects-busy && root.project-selected-id != ""; clicked => { root.project-form = "relink"; root.project-root-input = root.project-selected-root; } }
+                NamedButton { text: root.project-selected-active ? "Unregister" : "Restore"; enabled: !root.projects-busy && root.project-selected-id != ""; clicked => { root.project-action(root.project-selected-active ? "unregister" : "restore"); } }
+                NamedButton { text: "Delete brain"; enabled: !root.projects-busy && root.project-selected-id != "" && !root.project-selected-active; clicked => { root.project-action("delete"); } }
             }
             HorizontalLayout {
                 height: 30px; spacing: 6px;
-                Button {
+                NamedButton {
                     text: root.project-terminal-enabled ? "Revoke Terminal Diagnostics" : "Enable Terminal Diagnostics";
                     enabled: root.brain-known && root.active-brain-id != "" && !root.projects-busy
                         && (root.project-terminal-enabled || root.project-switch-ready);
@@ -1047,12 +1203,12 @@ export component AssistantWindow inherits Window {
             HorizontalLayout {
                 height: 30px; spacing: 5px;
                 Text { text: root.project-form == "existing" || root.project-form == "new" ? "Create Project" : (root.project-form == "rename" ? "Rename Project" : "Re-link Project"); color: #efefec; font-size: 15px; font-weight: 700; vertical-alignment: center; }
-                Button { text: "Back"; enabled: !root.projects-busy; clicked => { root.project-form = "list"; } }
+                NamedButton { text: "Back"; enabled: !root.projects-busy; clicked => { root.project-form = "list"; } }
             }
             if root.project-form == "existing" || root.project-form == "new": HorizontalLayout {
                 height: 29px; spacing: 5px;
-                Button { text: "Existing folder"; enabled: !root.projects-busy; clicked => { root.project-form = "existing"; root.project-root-input = ""; } }
-                Button { text: "New folder"; enabled: !root.projects-busy; clicked => { root.project-form = "new"; root.project-root-input = ""; } }
+                NamedButton { text: "Existing folder"; enabled: !root.projects-busy; clicked => { root.project-form = "existing"; root.project-root-input = ""; } }
+                NamedButton { text: "New folder"; enabled: !root.projects-busy; clicked => { root.project-form = "new"; root.project-root-input = ""; } }
             }
             if root.project-form != "relink": Text { height: 15px; text: "Display name"; color: #efefec; font-size: 11px; }
             if root.project-form != "relink": LineEdit { height: 27px; text <=> root.project-name-input; enabled: !root.projects-busy; }
@@ -1060,7 +1216,7 @@ export component AssistantWindow inherits Window {
             if root.project-form != "rename": HorizontalLayout {
                 height: 29px; spacing: 5px;
                 LineEdit { text <=> root.project-root-input; enabled: !root.projects-busy; horizontal-stretch: 1; }
-                Button { text: root.projects-picking ? "Picking..." : "Browse"; enabled: !root.projects-busy && !root.projects-picking; clicked => { root.pick-project-folder(); } }
+                NamedButton { text: root.projects-picking ? "Picking..." : "Browse"; enabled: !root.projects-busy && !root.projects-picking; clicked => { root.pick-project-folder(); } }
             }
             if root.project-form == "new": Text { height: 15px; text: "New folder name"; color: #efefec; font-size: 11px; }
             if root.project-form == "new": LineEdit { height: 27px; text <=> root.project-folder-input; enabled: !root.projects-busy; }
@@ -1071,8 +1227,9 @@ export component AssistantWindow inherits Window {
                     "Creating a project stores a separate persistent SQLite brain under ~/.config/dope-agent/projects/<id>/memory.db, even when general memory is off. Selection later permits bounded reads under the confirmed folder. It never permits terminal or screen access.");
             }
             Text { height: 24px; text: root.projects-status; color: #f1a5a5; font-size: 10px; wrap: word-wrap; }
-            Button {
+            NamedButton {
                 height: 30px;
+                tooltip-above: true;
                 text: root.project-form == "existing" || root.project-form == "new" ? "Create Project" : (root.project-form == "rename" ? "Save name" : "Confirm re-link");
                 enabled: !root.projects-busy && (root.project-form == "relink" || root.project-name-input != "") && (root.project-form == "rename" || root.project-root-input != "") && (root.project-form != "new" || root.project-folder-input != "");
                 clicked => { root.project-action(root.project-form); }
@@ -1087,8 +1244,8 @@ export component AssistantWindow inherits Window {
                 Text { vertical-stretch: 1; text: root.project-confirmation; color: #efefec; font-size: 12px; wrap: word-wrap; }
                 HorizontalLayout {
                     height: 32px; spacing: 8px;
-                    Button { text: "Cancel"; clicked => { root.project-cancel(); } }
-                    Button { text: "Confirm once"; clicked => { root.project-confirm(); } }
+                    NamedButton { text: "Cancel"; tooltip-above: true; clicked => { root.project-cancel(); } }
+                    NamedButton { text: "Confirm once"; tooltip-above: true; clicked => { root.project-confirm(); } }
                 }
             }
         }
@@ -1124,7 +1281,7 @@ export component AssistantWindow inherits Window {
                 Text { text: "Watches the entire screen for changes between questions. Screen questions use a fresh screenshot. Images are temporary."; color: #b4b4ae; font-size: 11px; height: 36px; wrap: word-wrap; }
                 if root.settings-screen-enabled && !root.observation-display-enabled: Text { text: "Screen capture will start after Save, or is unavailable in this session."; color: #e2b078; font-size: 11px; height: 30px; wrap: word-wrap; }
                 Text { text: "Desktop"; color: #efefec; font-size: 13px; font-weight: 600; height: 22px; }
-                Button {
+                NamedButton {
                     text: root.sticky ? "All workspaces: on" : "All workspaces: off";
                     enabled: root.sticky-available && !root.sticky-pending;
                     clicked => { root.toggle-sticky(); }
@@ -1170,13 +1327,22 @@ export component AssistantWindow inherits Window {
             text: root.settings-status;
             color: #efefec; font-size: 11px; wrap: word-wrap; vertical-alignment: center;
         }
-        Button {
+        NamedButton {
             x: parent.width - 101px; y: parent.height - 49px; width: 88px; height: 32px;
+            tooltip-above: true;
             text: root.settings-busy ? "Applying" : "Save";
             enabled: !root.settings-busy
                 && root.inference-state != "processing" && root.inference-state != "approval" && root.inference-state != "settling"
                 && (root.voice-state == "idle" || root.voice-state == "error" || root.voice-state == "preview");
             clicked => { root.save-settings(); }
         }
+    }
+
+    // Draw icon names last so transcript and page panels cannot cover them.
+    // This label has no input handler, so hovering never changes a button's click target.
+    if root.tooltip-name != "": TooltipLabel {
+        x: min(max(4px, root.tooltip-x), root.width - self.width - 4px);
+        y: root.tooltip-y;
+        label: root.tooltip-name;
     }
 }
