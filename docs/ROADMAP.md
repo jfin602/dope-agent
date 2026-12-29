@@ -20,7 +20,7 @@ Build one local-first, general-purpose personal assistant for Linux Mint/Cinnamo
 | Still awaiting acceptance | A live local-model response in this desktop build, slow-request and failure interactions, installed-binary requalification, and the user's actual Cinnamon shortcut with this build |
 | Deferred from MVP 1 | Voice, topic routing, summaries, embeddings, environment observation and speculative GUI frameworks; memory controls were added in MVP 3 |
 
-## Project-based Mentor Mode (source integrated; native and live gates open)
+## Project-based Mentor Mode (source integrated; native project flows tested)
 
 The integrated source follows [PROJECTS.md](PROJECTS.md) as the authority for a **top-row Projects button**, in-window project list/create page, selected project name in the header, and automatic Mentor behavior when a project is selected. General mode is unchanged when no project is selected. A project has a private on-disk SQLite memory brain under the same user agent home, separate from the existing general `memory.db` and all other projects, while reusing the same context-engine implementation. Do not share the legacy five-exchange context across brains. Project folder reads require explicit user confirmation; terminal diagnostics require separate opt-in **and OS-enforced sandbox**. The [staged implementation stack](tasks/mentor-mode/README.md) uses the real MVP 5 context substrate without a second memory engine. The source implementation is on `codex/mentor-integration`; it is not an installed-service or native desktop acceptance claim.
 

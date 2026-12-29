@@ -558,11 +558,21 @@ export component AssistantWindow inherits Window {
             }
         }
 
-        Button {
+        if root.active-brain-id != "": Rectangle {
+            x: 8px; y: 42px; width: parent.width - 16px; height: 30px;
+            background: #303030;
+            border-radius: 3px;
+            Text {
+                x: 6px; width: parent.width - 12px; height: parent.height;
+                text: "Project memory: " + root.active-brain-name;
+                color: #efefec; font-size: 11px; wrap: word-wrap; vertical-alignment: center;
+            }
+        }
+
+        if root.active-brain-id == "": Button {
             x: 8px; y: 42px; width: parent.width - 16px; height: 27px;
-            text: root.active-brain-id != "" ? root.active-brain-name + " · private project memory" : (root.memory-dormant ? "Viewing saved memory file (click for current)" : "Dope Agent memory · view saved file");
-            enabled: root.active-brain-id == "";
-            clicked => { if (root.active-brain-id == "") { root.memory-dormant = !root.memory-dormant; root.memory-confirming = false; root.memory-selected-id = ""; root.memory-detail = ""; root.load-memory(); } }
+            text: root.memory-dormant ? "Viewing saved memory file (click for current)" : "Dope Agent memory · view saved file";
+            clicked => { root.memory-dormant = !root.memory-dormant; root.memory-confirming = false; root.memory-selected-id = ""; root.memory-detail = ""; root.load-memory(); }
         }
 
         if root.active-brain-id == "": HorizontalLayout {

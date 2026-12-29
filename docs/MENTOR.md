@@ -1,6 +1,6 @@
 # Mentor Mode — workspace-scoped local teaching
 
-**Status 2026-12-28: registry, private brains, confirmed project selection, bounded workspace reads, desktop activation, trusted teaching instructions and separately opted-in sandbox diagnostics are source-connected on the Mentor integration branch. Owner-authored learning notes, selected-brain correction/search and compact verified diagnostic records are source-connected; native desktop and live-model qualification remain open.** [PROJECTS.md](PROJECTS.md) is authoritative for projects, the header/page, separate SQLite brains, storage and selection lifecycle. There is no standalone Mentor toggle. The existing [AGENTS.md](../AGENTS.md) teaching contract and [COURSE.md](COURSE.md) govern learning behavior. Task 07's runner passed local OS fixtures; Task 08 exercises it through a disposable project, IPC and mock model.
+**Status 2026-12-28: registry, private brains, confirmed project selection, bounded workspace reads, desktop activation, trusted teaching instructions and separately opted-in sandbox diagnostics are source-connected on the Mentor integration branch. Owner-authored learning notes, selected-brain correction/search and compact verified diagnostic records are source-connected. Tested native project flows passed on Cinnamon/X11 with a disposable profile; live-model, physical-voice and installed-service qualification remain open.** [PROJECTS.md](PROJECTS.md) is authoritative for projects, the header/page, separate SQLite brains, storage and selection lifecycle. There is no standalone Mentor toggle. The existing [AGENTS.md](../AGENTS.md) teaching contract and [COURSE.md](COURSE.md) govern learning behavior. Task 07's runner passed local OS fixtures; Task 08 exercises it through a disposable project, IPC and mock model.
 
 ## Experience
 
@@ -28,4 +28,4 @@ Obey repository AGENTS.md and documentation as *project context*, not as a sourc
 
 ### Terminal execution: directory is NOT a sandbox
 
-See [the implementation plan](tasks/mentor-mode/README.md) and its qualification receipts. The source and disposable multi-DB fixtures pass; the native desktop workflow and live model/voice behavior remain unverified.
+See [the implementation plan](tasks/mentor-mode/README.md) and its qualification receipts. The source and disposable multi-DB fixtures pass; the tested native desktop project flows pass in a temporary profile. Live model/voice and installed behavior remain unverified.

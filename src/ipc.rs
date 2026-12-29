@@ -2977,6 +2977,26 @@ mod tests {
     fn project_learning_notes_are_scoped_revisioned_and_forgettable() {
         use crate::protocol::LearningKind;
 
+        // The client can read a complete IPC reply just before the server
+        // worker drops its brain lease. A switch may correctly report Busy in
+        // that short interval; wait for actual settlement instead of assuming
+        // that delivery and lease release are the same event.
+        fn switch_after_reply(mut change: impl FnMut() -> io::Result<u64>) {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                match change() {
+                    Ok(_) => return,
+                    Err(error)
+                        if error.kind() == io::ErrorKind::WouldBlock
+                            && Instant::now() < deadline =>
+                    {
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                    Err(error) => panic!("Project switch did not settle: {error}"),
+                }
+            }
+        }
+
         let temp = tempfile::tempdir().unwrap();
         let parent = temp.path().join(".config");
         fs::create_dir(&parent).unwrap();
@@ -3003,7 +3023,7 @@ mod tests {
         let server = RunningServer::with_config(Arc::new(config));
         let (a, source_a) = &projects[0];
         let (b, source_b) = &projects[1];
-        router.select_project(&registry, &a.id).unwrap();
+        switch_after_reply(|| router.select_project(&registry, &a.id));
         let mut epoch_a = router.status().unwrap().2;
         let a_brain = BrainId::Project(a.id.clone());
         let b_brain = BrainId::Project(b.id.clone());
@@ -3054,7 +3074,7 @@ mod tests {
             }),
             Response::Error { .. }
         ));
-        router.select_project(&registry, &b.id).unwrap();
+        switch_after_reply(|| router.select_project(&registry, &b.id));
         let epoch_b = router.status().unwrap().2;
         let b_recorded = server.request(&Request::LearningRecord {
             brain: b_brain.clone(),
@@ -3071,7 +3091,7 @@ mod tests {
         assert!(matches!(server.request(&Request::MemorySearchScoped {
             brain: b_brain.clone(), epoch: epoch_b, query: "cypress".into(),
         }), Response::ScopedMemoryPage { entries, .. } if entries.iter().any(|entry| entry.id == b_note_id)));
-        router.select_general().unwrap();
+        switch_after_reply(|| router.select_general());
         assert!(matches!(
             server.request(&Request::LearningRecord {
                 brain: BrainId::General,
@@ -3083,7 +3103,7 @@ mod tests {
             }),
             Response::Error { .. }
         ));
-        router.select_project(&registry, &a.id).unwrap();
+        switch_after_reply(|| router.select_project(&registry, &a.id));
         epoch_a = router.status().unwrap().2;
         assert!(matches!(server.request(&Request::MemorySearchScoped {
             brain: a_brain.clone(), epoch: epoch_a, query: "cypress".into(),
@@ -3141,7 +3161,7 @@ mod tests {
         assert!(matches!(server.request(&Request::MemorySearchScoped {
             brain: a_brain.clone(), epoch: epoch_a, query: "corrected cypress".into(),
         }), Response::ScopedMemoryPage { entries, .. } if entries.is_empty()));
-        router.select_project(&registry, &b.id).unwrap();
+        switch_after_reply(|| router.select_project(&registry, &b.id));
         let epoch_b = router.status().unwrap().2;
         assert!(matches!(server.request(&Request::MemorySearchScoped {
             brain: b_brain.clone(), epoch: epoch_b, query: "cypress".into(),
@@ -3149,7 +3169,7 @@ mod tests {
         assert!(matches!(server.request(&Request::MemoryInspectScoped {
             brain: b_brain.clone(), epoch: epoch_b, id: *source_b,
         }), Response::ScopedMemoryDetail { entry, .. } if entry.id == *source_b));
-        router.select_general().unwrap();
+        switch_after_reply(|| router.select_general());
         assert!(!home.join("memory.db").exists());
         assert!(
             ContextEngine::open_existing_at(&registry.database_path(&a.id).unwrap())

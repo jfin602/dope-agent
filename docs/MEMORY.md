@@ -4,7 +4,7 @@
 
 **Historical MVP 3:** basic local transcript persistence saved successful user/assistant pairs at `~/.config/dope-agent/memory.db` with a five-pair working buffer. Its original gates and receipts remain historical evidence; the owner released that schema and data as disposable placeholders for Stack 1.
 
-**MVP 5 — unified context engine:** the integrated source provides one SQLite hybrid document-relational implementation for general-assistant context, observations and derived records. Mentor project brains reuse that implementation with separate physical databases and working contexts. Public selection and selected-brain Memory controls are source-connected; native and installed acceptance remain open. The [context contract](CONTEXT.md) defines ingestion, retrieval, prompt assembly, scheduling and screen grounding; this document governs storage and memory lifecycle. MVP 4 voice and text continue to share the existing daemon. Embeddings remain optional pending measured benefit; no separate memory database.
+**MVP 5 — unified context engine:** the integrated source provides one SQLite hybrid document-relational implementation for general-assistant context, observations and derived records. Mentor project brains reuse that implementation with separate physical databases and working contexts. Public selection and selected-brain Memory controls are source-connected; their tested native UI flows passed with a disposable profile, while installed and live-model acceptance remain open. The [context contract](CONTEXT.md) defines ingestion, retrieval, prompt assembly, scheduling and screen grounding; this document governs storage and memory lifecycle. MVP 4 voice and text continue to share the existing daemon. Embeddings remain optional pending measured benefit; no separate memory database.
 
 ## User experience and invariants
 
@@ -41,7 +41,7 @@ Deletion prevents a record from returning through live context or normal restart
 
 MVP 3 persistence used SQLite through `rusqlite`, transactions and the smallest schema needed for successful exchanges and deletion. MVP 5 Stacks 1–2 replaced that dual authority with a fresh unified document engine and added indexed lookup and SQLite FTS5 because relevance-based recall is a core requirement. V1 data and its retention rule were not imported as product requirements; the historical checks and receipts still describe v1. Local embeddings are optional only after benchmark evidence. Derived indexes are rebuildable and not authoritative memory. No remote vector DB is needed.
 
-## Selected project-brain isolation contract (source implementation; native qualification open)
+## Selected project-brain isolation contract (source implementation; tested native UI flow)
 
 Per [PROJECTS.md](PROJECTS.md), the general brain retains `~/.config/dope-agent/memory.db` (or `:memory:` when general persistence disabled); creating a named project deliberately allocates `~/.config/dope-agent/projects/<stable-id>/memory.db` with the **same schema and lifecycle**. Each project has its own durable exchanges, FTS, lessons, episodes, summaries, sources, revisions and retention. No project record is automatically copied to global, another project, or a common transcript. The same configured model, speech and daemon serve every brain; selected brain ID is part of trusted Rust state, not a model tool argument. Memory inspect/delete/correct/forget commands must identify the active brain in the UI and bind both brain ID and record ID.
 
