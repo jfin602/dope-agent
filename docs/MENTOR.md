@@ -29,3 +29,5 @@ Obey repository AGENTS.md and documentation as *project context*, not as a sourc
 ### Terminal execution: directory is NOT a sandbox
 
 See [the implementation plan](tasks/mentor-mode/README.md) and its qualification receipts. The source and disposable multi-DB fixtures pass; the tested native desktop project flows and clean-profile package/restart checks pass in temporary profiles. The owner-installed core project lifecycle and General-store migration passed; live model/voice and installed diagnostics remain unverified.
+
+**Proposed follow-up:** [Mentor online research](tasks/mentor-mode/google-ai-overview-tool.md) would let an opted-in selected project ask one public concept question through Google Search AI Overview and return bounded overview text and source links to the same local model. It is a plan only; no online research tool or consent control is implemented.

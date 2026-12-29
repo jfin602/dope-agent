@@ -35,6 +35,8 @@ The app may report to the systemd user journal as it does today; the `logs/` dir
 
 ## Configuration contract
 
+The proposed [Mentor online research tool](tasks/mentor-mode/google-ai-overview-tool.md) requires an explicit, default-off owner opt-in before any question is sent to Google. No online-research key or UI setting exists in the current parser; the plan does not make `config.env` enable network access today.
+
 The current loader reads a plain `KEY=VALUE` file named `config.env` **as data**, without shell execution or interpolation. Supported keys (illustrative values, not a claim about any loaded model):
 
 ```dotenv

@@ -6,6 +6,8 @@
 
 **MVP 5 — unified context engine:** the integrated source provides one SQLite hybrid document-relational implementation for general-assistant context, observations and derived records. Mentor project brains reuse that implementation with separate physical databases and working contexts. Public selection and selected-brain Memory controls are source-connected; their tested native UI flows passed with a disposable profile, while the owner-installed core project path passed and live-model acceptance remains open. The [context contract](CONTEXT.md) defines ingestion, retrieval, prompt assembly, scheduling and screen grounding; this document governs storage and memory lifecycle. MVP 4 voice and text continue to share the existing daemon. Embeddings remain optional pending measured benefit; no separate memory database.
 
+The proposed [Mentor online research tool](tasks/mentor-mode/google-ai-overview-tool.md) keeps the outgoing question, overview and links in the current turn's transient tool transcript. It adds no research database or automatic source-page ingestion. Only the completed user/final-answer pair follows the existing selected-brain memory rules; a past cited answer is not fresh evidence on recall.
+
 ## User experience and invariants
 
 The assistant is one continuous experience, not a list of chats. Summoning or dismissing the popup never selects, creates or destroys a context. Normal context now comes from the daemon-owned engine; enabled exchanges survive restart. Later, topic and episode IDs may allow unrelated discussions to be suspended and resumed without a user-facing chat selector. Fresh context is not deletion; forgetting is a distinct operation.

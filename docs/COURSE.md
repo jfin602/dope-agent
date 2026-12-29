@@ -70,6 +70,8 @@ MVP 2 rows record source work completed under the user's explicit Task 2 authori
 
 ## MVP 5 — unified context engine lessons (historical course map)
 
+The separate [Mentor online research plan](tasks/mentor-mode/google-ai-overview-tool.md) does not add a learner exercise or change the current MVP 4.1 checkpoint. Its implementation and qualification require a later, explicit task.
+
 Preserve historical accepted lesson checkpoints without treating them as a stop on a separately authorized MVP 5 stack run. Each exercise has a runnable acceptance check. Stacks 1–4 have accepted source boundaries; the invoked [Stack 5 orchestrator](tasks/mvp5/stacks/05-integrated-qualification/ORCHESTRATOR.md) grants one P1–P10 sequence when invoked, with external evidence kept separate. See [the task stack](tasks/mvp5/README.md).
 
 | Lesson | Rust concept | Observable check |
