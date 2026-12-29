@@ -2,6 +2,8 @@
 
 **Status: prompts only.** The owner selected `playwright-core` and matching Chrome Headless Shell for the browser path. This stack does not install a browser, enable online research, change the learner's MVP 4.1 checkpoint, or qualify Google Search automation. Run the prompts in order on `main` only when the owner separately asks for implementation.
 
+Use the [orchestrator prompt](ORCHESTRATOR.md) when the owner asks to run the whole stack. Its access check governs whether any implementation can begin.
+
 ## Fixed flow
 
 ```text
