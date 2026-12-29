@@ -12,7 +12,7 @@ use serde::Deserialize;
 
 const MAX_ITEM_BYTES: usize = 120;
 const MAX_HTML_BYTES: u64 = 2 * 1024 * 1024;
-const MAX_EXCERPT_CHARS: usize = 600;
+const MAX_EXCERPT_CHARS: usize = 360;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -331,10 +331,8 @@ fn plain_excerpt(html: &str, limit: usize) -> (String, bool) {
     let normalized = text.split_whitespace().collect::<Vec<_>>().join(" ");
     let mut excerpt: String = normalized.chars().take(limit).collect();
     let truncated = normalized.chars().count() > limit;
-    if truncated {
-        if let Some(last_space) = excerpt.rfind(' ') {
-            excerpt.truncate(last_space);
-        }
+    if truncated && let Some(last_space) = excerpt.rfind(' ') {
+        excerpt.truncate(last_space);
     }
     (excerpt, truncated)
 }
@@ -369,8 +367,8 @@ pub(crate) fn lookup(items: &[String], project_root: &Path) -> io::Result<serde_
 }
 
 fn lookup_in_root(item: &str, root: &Path, excerpt_limit: usize) -> io::Result<serde_json::Value> {
-    let (file, method) = item_file(&root, item)?;
-    let html = read_document(&root, &file)?;
+    let (file, method) = item_file(root, item)?;
+    let html = read_document(root, &file)?;
     let title = html
         .split("<title>")
         .nth(1)
@@ -392,9 +390,7 @@ fn lookup_in_root(item: &str, root: &Path, excerpt_limit: usize) -> io::Result<s
         "item": item,
         "title": title,
         "section": method.as_deref().unwrap_or(item),
-        "rustdoc_version": html.split("data-rustdoc-version=\"").nth(1)
-            .and_then(|value| value.split('"').next()),
-        "source": format!("{}{}", file.strip_prefix(&root).unwrap_or(&file).display(),
+        "source": format!("{}{}", file.strip_prefix(root).unwrap_or(&file).display(),
             method.as_ref().map(|name| format!("#method.{name}")).unwrap_or_default()),
         "excerpt": text,
         "truncated": truncated
@@ -472,6 +468,29 @@ mod tests {
         let root = root.canonicalize().unwrap();
         let error = lookup_in_root("std::collections::HashMap", &root, 600).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    fn missing_item_and_method_section_report_not_found() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let item = "std::collections::HashMap::entry";
+        assert_eq!(
+            lookup_in_root(item, &root, 120).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+
+        let module = root.join("std/collections");
+        fs::create_dir_all(&module).unwrap();
+        fs::write(
+            module.join("struct.HashMap.html"),
+            "<main><div class=\"docblock\">Map</div></main>",
+        )
+        .unwrap();
+        assert_eq!(
+            lookup_in_root(item, &root, 120).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
     }
 
     #[test]

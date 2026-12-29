@@ -1071,8 +1071,10 @@ fn ask_selected_inner(
         ));
     }
     let (inspect_enabled, open_enabled) = tool_relevance(prompt);
-    let workspace_enabled = config.workspace_grant.is_some() && !local_capabilities;
-    let terminal_enabled = workspace_enabled && config.terminal_grant.is_some();
+    let workspace_enabled =
+        config.workspace_grant.is_some() && !local_capabilities && workspace_relevant(prompt);
+    let terminal_enabled =
+        config.workspace_grant.is_some() && !local_capabilities && config.terminal_grant.is_some();
     if terminal_enabled {
         config
             .terminal_grant
@@ -1346,6 +1348,33 @@ fn rust_doc_relevant(prompt: &str) -> bool {
     .any(|term| lower.contains(term))
 }
 
+/// Project selection grants access, but a memory or teaching turn should not
+/// list files merely because the grant exists. Offer file tools when the user
+/// actually asks about source, a path, or the project layout.
+fn workspace_relevant(prompt: &str) -> bool {
+    let lower = prompt.to_ascii_lowercase();
+    [
+        "my code",
+        "this code",
+        "source code",
+        "project code",
+        "project files",
+        "project structure",
+        "project root",
+        "workspace",
+        "repository",
+        "src/",
+        ".rs",
+        ".toml",
+        ".md",
+    ]
+    .iter()
+    .any(|term| lower.contains(term))
+        || lower
+            .split(|character: char| !character.is_ascii_alphanumeric())
+            .any(|word| matches!(word, "repo" | "file" | "files" | "folder" | "directory"))
+}
+
 /// An API question can be answered from the installed reference without
 /// spending a model round listing an unrelated project directory. Explicit
 /// requests about the learner's files keep both project tools available.
@@ -1590,6 +1619,7 @@ fn run_agent_with_status(
     let mut write_attempted = false;
     let mut diagnostic_attempted = false;
     let mut workspace_operations = 0;
+    let mut workspace_file_read = false;
     let mut rust_doc_lookups = 0;
     let mut workspace_time_remaining = crate::tools::workspace_read::MAX_TIME;
     let mut action_outcomes = Vec::new();
@@ -1614,10 +1644,15 @@ fn run_agent_with_status(
                 enabled.push("read");
             }
             if config.workspace_grant.is_some()
+                && workspace_relevant(prompt)
                 && !rust_doc_reference_only(prompt)
                 && workspace_operations < crate::tools::workspace_read::MAX_OPERATIONS
+                && !(workspace_file_read && rust_doc_relevant(prompt))
             {
-                enabled.extend(["workspace_read", "workspace_list"]);
+                enabled.push("workspace_read");
+                if workspace_operations == 0 || !rust_doc_relevant(prompt) {
+                    enabled.push("workspace_list");
+                }
             }
             if config.workspace_grant.is_some()
                 && rust_doc_lookups == 0
@@ -1649,12 +1684,28 @@ fn run_agent_with_status(
                 enabled.push("write");
             }
             let mut body = loop {
+                // A successful reference lookup adds one paired tool result
+                // to the next request. Mentor's short final answer needs less
+                // output reserve than the first model round, so give those
+                // verified bytes room without weakening the safety headroom.
+                let output_reserve = if rust_doc_lookups > 0 && workspace_file_read {
+                    // A list, file read and reference can leave three paired
+                    // results in this request. A short Mentor answer still
+                    // fits, while the request keeps its safety headroom.
+                    config.budget.reserved_output.min(1024)
+                } else if rust_doc_lookups > 0 || (workspace_file_read && rust_doc_relevant(prompt))
+                {
+                    config.budget.reserved_output.min(1536)
+                } else {
+                    config.budget.reserved_output
+                };
                 let mut candidate = request::build_with_tools(
                     model,
                     &active_messages,
-                    config.budget.reserved_output,
+                    output_reserve,
                     &enabled,
-                    grant.is_some() && !read_succeeded,
+                    (grant.is_some() && !read_succeeded)
+                        || (enabled == ["rust_docs"] && rust_doc_lookups == 0),
                     &transcript,
                 );
                 if let Some(data_url) = image {
@@ -1876,6 +1927,7 @@ fn run_agent_with_status(
                             }
                             CheckedCall::WorkspaceRead(path) => {
                                 workspace_operations += 1;
+                                workspace_file_read = true;
                                 if let Some(used) = options.workspace_used.as_deref_mut() {
                                     *used = true;
                                 }
@@ -3864,6 +3916,14 @@ mod tests {
         ));
         assert!(!tool_relevance("Give a small Rust program, not a finished solution").0);
         assert!(tool_relevance("How much RAM is free?").0);
+        assert!(!workspace_relevant(
+            "My study cue is amber-lark-731 in this project"
+        ));
+        assert!(!workspace_relevant(
+            "I report a Rust borrowing compiler error"
+        ));
+        assert!(workspace_relevant("Check my code in src/main.rs"));
+        assert!(workspace_relevant("Read the project files"));
     }
 
     #[test]
@@ -3895,18 +3955,17 @@ mod tests {
                 let (mut wire, _) = listener.accept().unwrap();
                 let body = mock_request(&mut wire);
                 let reply = if round == 0 {
-                    assert!(
-                        body["tools"]
-                            .as_array()
-                            .unwrap()
-                            .iter()
-                            .any(|tool| { tool["function"]["name"] == "rust_docs" })
-                    );
+                    let tools = body["tools"].as_array().unwrap();
+                    assert_eq!(tools.len(), 1);
+                    assert_eq!(tools[0]["function"]["name"], "rust_docs");
+                    assert_eq!(body["tool_choice"], "required");
                     tool_call(
                         "rust_docs",
                         r#"{"item":"std::collections::HashMap::entry"}"#,
                     )
                 } else {
+                    assert_eq!(body["max_tokens"], 1536);
+                    assert!(body.get("tools").is_none());
                     let result: serde_json::Value = serde_json::from_str(
                         body["messages"].as_array().unwrap().last().unwrap()["content"]
                             .as_str()
@@ -3935,7 +3994,89 @@ mod tests {
     }
 
     #[test]
-    fn selected_project_recall_keeps_a_turn_that_did_not_use_advertised_tools() {
+    fn project_file_then_rust_reference_stays_within_context_budget() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let parent = temp.path().join(".config");
+        fs::create_dir(&parent).unwrap();
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+        let root = temp.path().join("source");
+        fs::create_dir(&root).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(root.join("main.rs"), "use std::collections::HashMap;\n").unwrap();
+        let registry = crate::projects::Registry::new(parent.join("dope-agent"));
+        let project = registry.create_existing("Study", &root).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut config = test_config(&listener);
+        config.budget = crate::context::context_budget::ContextBudget::new(8192, 2048, 2048);
+        config
+            .brains
+            .select_project(&registry, &project.id)
+            .unwrap();
+        let lease = config.brains.admit().unwrap();
+        config.engine = lease.engine.clone();
+        config.workspace_grant = lease.root_grant.clone();
+
+        let provider = thread::spawn(move || {
+            for round in 0..4 {
+                let (mut wire, _) = listener.accept().unwrap();
+                let body = mock_request(&mut wire);
+                let reply = match round {
+                    0 => {
+                        let names = body["tools"].as_array().unwrap();
+                        assert!(
+                            names
+                                .iter()
+                                .any(|tool| tool["function"]["name"] == "workspace_list")
+                        );
+                        tool_call("workspace_list", r#"{"path":"."}"#)
+                    }
+                    1 => {
+                        let names = body["tools"].as_array().unwrap();
+                        assert!(
+                            names
+                                .iter()
+                                .any(|tool| tool["function"]["name"] == "workspace_read")
+                        );
+                        let mut call = tool_call("workspace_read", r#"{"path":"main.rs"}"#);
+                        call["choices"][0]["message"]["tool_calls"][0]["id"] = "call_002".into();
+                        call
+                    }
+                    2 => {
+                        assert_eq!(body["max_tokens"], 1536);
+                        assert_eq!(body["tools"].as_array().unwrap().len(), 1);
+                        assert_eq!(body["tools"][0]["function"]["name"], "rust_docs");
+                        assert_eq!(body["tool_choice"], "required");
+                        let mut call = tool_call(
+                            "rust_docs",
+                            r#"{"item":"std::collections::HashMap::entry"}"#,
+                        );
+                        call["choices"][0]["message"]["tool_calls"][0]["id"] = "call_003".into();
+                        call
+                    }
+                    _ => {
+                        assert_eq!(body["max_tokens"], 1024);
+                        assert!(body.get("tools").is_none());
+                        text_reply("The file calls entry with an owned key.")
+                    }
+                };
+                mock_response(&mut wire, "200 OK", &reply.to_string());
+            }
+        });
+        let answer = ask_selected_context_outcome(
+            &config,
+            "Check my code in main.rs: read the file, then explain what key HashMap::entry needs.",
+            TurnSelection::default(),
+            &mut |_| Ok(false),
+        )
+        .unwrap();
+        assert!(answer.text.contains("owned key"));
+        provider.join().unwrap();
+    }
+
+    #[test]
+    fn selected_project_study_cue_recall_does_not_offer_file_tools() {
         use std::os::unix::fs::PermissionsExt;
 
         let temp = tempfile::tempdir().unwrap();
@@ -3962,6 +4103,7 @@ mod tests {
             for round in 0..2 {
                 let (mut wire, _) = listener.accept().unwrap();
                 let body = mock_request(&mut wire);
+                assert!(body.get("tools").is_none());
                 if round == 1 {
                     assert!(body.to_string().contains(cue), "{body}");
                 }
