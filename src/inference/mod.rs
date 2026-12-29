@@ -35,6 +35,19 @@ use coordinator::{ReasoningLease, WorkKind};
 
 type AgentResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
 
+/// Spend the five-second workspace budget on file work, not on the model's
+/// thinking time between tool rounds. The operation still receives a hard
+/// deadline, and all reads/lists in one turn share the remaining budget.
+fn run_workspace_operation<T>(
+    remaining: &mut std::time::Duration,
+    operation: impl FnOnce(std::time::Instant) -> io::Result<T>,
+) -> io::Result<T> {
+    let started = std::time::Instant::now();
+    let result = operation(started + *remaining);
+    *remaining = remaining.saturating_sub(started.elapsed());
+    result
+}
+
 /// Explicit selections apply only to the current interactive turn.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct TurnSelection<'a> {
@@ -1534,7 +1547,7 @@ fn run_agent_with_status(
     let mut write_attempted = false;
     let mut diagnostic_attempted = false;
     let mut workspace_operations = 0;
-    let mut workspace_deadline = None;
+    let mut workspace_time_remaining = crate::tools::workspace_read::MAX_TIME;
     let mut action_outcomes = Vec::new();
     let mut action_failed = false;
     let deadline = std::time::Instant::now() + recovery::TURN_TIMEOUT;
@@ -1785,16 +1798,18 @@ fn run_agent_with_status(
                                 if let Some(used) = options.workspace_used.as_deref_mut() {
                                     *used = true;
                                 }
-                                let (content, truncated) = crate::tools::workspace_read::read(
-                                    config
-                                        .workspace_grant
-                                        .as_deref()
-                                        .expect("workspace read enabled"),
-                                    &path,
-                                    *workspace_deadline.get_or_insert_with(|| {
-                                        std::time::Instant::now()
-                                            + crate::tools::workspace_read::MAX_TIME
-                                    }),
+                                let (content, truncated) = run_workspace_operation(
+                                    &mut workspace_time_remaining,
+                                    |deadline| {
+                                        crate::tools::workspace_read::read(
+                                            config
+                                                .workspace_grant
+                                                .as_deref()
+                                                .expect("workspace read enabled"),
+                                            &path,
+                                            deadline,
+                                        )
+                                    },
                                 )?;
                                 serde_json::json!({"ok":true,"path":path,"text":content,"truncated":truncated})
                             }
@@ -1803,16 +1818,18 @@ fn run_agent_with_status(
                                 if let Some(used) = options.workspace_used.as_deref_mut() {
                                     *used = true;
                                 }
-                                let (entries, truncated) = crate::tools::workspace_read::list(
-                                    config
-                                        .workspace_grant
-                                        .as_deref()
-                                        .expect("workspace list enabled"),
-                                    &path,
-                                    *workspace_deadline.get_or_insert_with(|| {
-                                        std::time::Instant::now()
-                                            + crate::tools::workspace_read::MAX_TIME
-                                    }),
+                                let (entries, truncated) = run_workspace_operation(
+                                    &mut workspace_time_remaining,
+                                    |deadline| {
+                                        crate::tools::workspace_read::list(
+                                            config
+                                                .workspace_grant
+                                                .as_deref()
+                                                .expect("workspace list enabled"),
+                                            &path,
+                                            deadline,
+                                        )
+                                    },
                                 )?;
                                 serde_json::json!({"ok":true,"path":path,"entries":entries,"truncated":truncated})
                             }
@@ -2171,6 +2188,26 @@ mod tests {
     include!("recovery_tests.rs");
     include!("grounded_tests.rs");
     use super::*;
+
+    #[test]
+    fn workspace_budget_excludes_model_wait_between_reads() {
+        let mut remaining = std::time::Duration::from_millis(300);
+        run_workspace_operation(&mut remaining, |deadline| {
+            assert!(deadline > std::time::Instant::now());
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            Ok(())
+        })
+        .unwrap();
+        assert!(remaining < std::time::Duration::from_millis(300));
+
+        // A slow provider continuation must not exhaust the file-I/O budget.
+        std::thread::sleep(std::time::Duration::from_millis(350));
+        run_workspace_operation(&mut remaining, |deadline| {
+            assert!(deadline > std::time::Instant::now());
+            Ok(())
+        })
+        .unwrap();
+    }
 
     #[test]
     fn memory_preview_stays_within_utf8_byte_limit() {

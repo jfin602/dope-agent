@@ -23,8 +23,8 @@ pub(crate) struct AgentConfig {
     pub(crate) stream_reasoning_effort: Option<String>,
     pub(crate) budget: ContextBudget,
     pub(crate) memory_enabled: bool,
-    /// Saved full-display permission mirrored in RAM so the desktop can
-    /// change it without restarting and losing the selected project grant.
+    /// Session-only full-display permission. The desktop can change it
+    /// without restarting and losing the selected project grant.
     pub(crate) screen_monitor_enabled: Arc<AtomicBool>,
     /// Seconds between full-display samples; a running question skips a sample.
     pub(crate) screen_capture_interval_secs: u32,

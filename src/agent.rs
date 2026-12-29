@@ -88,8 +88,7 @@ fn selected_background_config(base: &AgentConfig, lease: &BrainLease) -> AgentCo
 
 fn project_reference(lease: &BrainLease) -> Option<(String, String)> {
     let root = lease.root_grant.as_ref()?;
-    let folder = root.root.file_name()?.to_str()?.to_owned();
-    Some((lease.name.clone(), folder))
+    Some((lease.name.clone(), root.root.to_string_lossy().into_owned()))
 }
 
 fn run_screen_monitor(
@@ -723,7 +722,7 @@ mod tests {
         assert!(!Arc::ptr_eq(&selected.engine, &config.engine));
         assert_eq!(
             project_reference(&lease),
-            Some(("My Project".into(), "workspace".into()))
+            Some(("My Project".into(), root.to_string_lossy().into_owned()))
         );
         selected
             .engine
