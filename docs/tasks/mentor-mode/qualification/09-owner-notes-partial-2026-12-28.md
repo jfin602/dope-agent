@@ -1,0 +1,9 @@
+# Mentor 09 — owner learning notes partial receipt
+
+Date: 2026-12-28. Branch: `codex/mentor-integration`. Status: **PARTIAL**.
+
+The selected project's sole `ContextEngine` now accepts short, explicit owner notes labeled objective, exercise, hint, attempt, unresolved question, preference or user-reported checkpoint. Each note cites an eligible exchange or correction ID and revision. The existing derived-document transaction, FTS index, retention and provenance checks apply; stale or forgotten sources fail. Project Memory search, inspection, correction and forget are brain/epoch scoped in IPC, desktop and CLI. The project Memory page can record a note from a selected source row. General mode has no learning-record action, and a user-reported checkpoint carries no claim of verified mastery.
+
+`CARGO_TARGET_DIR=/dev/shm/dope-agent-mentor-sandbox-target make verify` completed formatting, all-target check, strict Clippy and 340 passing tests with 8 ignored. A two-project fixture uses the same source text and duplicate numeric IDs in separate databases. It tests wrong-brain denial, each brain's own FTS, A→B→General→A continuity, stale source revision, scoped inspection/correction/forget and General denial. A mock-provider request verifies a project objective reaches that project's prompt without the other project's note. The shared engine's existing tests cover retention, private-turn nonpersistence and stale derived source invalidation; this receipt does not claim a native desktop run.
+
+Verified diagnostic records and the Task 08 terminal execution path remain **OPEN**. So do native Slint interaction, installed service, live local-model teaching and real learner exercise acceptance. No schema version change was needed: these owner notes use the existing revisioned task/knowledge documents and source edges.

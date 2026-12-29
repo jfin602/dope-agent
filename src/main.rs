@@ -347,6 +347,117 @@ fn main() -> ExitCode {
         Some("project") => {
             let args = env::args().skip(2).collect::<Vec<_>>();
             match args.as_slice() {
+                [area, action] if area == "memory" && action == "list" => {
+                    commands::project_scoped_action(|brain, epoch| Request::MemoryListScoped {
+                        brain,
+                        epoch,
+                        before_id: None,
+                    })
+                }
+                [area, action, raw_id] if area == "memory" && action == "list" => {
+                    match raw_id.parse::<i64>() {
+                        Ok(before_id) if before_id > 0 => {
+                            commands::project_scoped_action(|brain, epoch| {
+                                Request::MemoryListScoped {
+                                    brain,
+                                    epoch,
+                                    before_id: Some(before_id),
+                                }
+                            })
+                        }
+                        _ => {
+                            eprintln!("Memory ID must be a positive integer.");
+                            ExitCode::FAILURE
+                        }
+                    }
+                }
+                [area, action, words @ ..]
+                    if area == "memory" && action == "search" && !words.is_empty() =>
+                {
+                    let query = words.join(" ");
+                    commands::project_scoped_action(|brain, epoch| Request::MemorySearchScoped {
+                        brain,
+                        epoch,
+                        query,
+                    })
+                }
+                [area, action, raw_id]
+                    if area == "memory" && matches!(action.as_str(), "inspect" | "delete") =>
+                {
+                    match raw_id.parse::<i64>() {
+                        Ok(id) if id > 0 && action == "inspect" => {
+                            commands::project_scoped_action(|brain, epoch| {
+                                Request::MemoryInspectScoped { brain, epoch, id }
+                            })
+                        }
+                        Ok(id) if id > 0 => commands::project_scoped_action(|brain, epoch| {
+                            Request::MemoryDeleteScoped { brain, epoch, id }
+                        }),
+                        _ => {
+                            eprintln!("Memory ID must be a positive integer.");
+                            ExitCode::FAILURE
+                        }
+                    }
+                }
+                [area, action, raw_id, raw_revision, words @ ..]
+                    if area == "memory" && action == "correct" && !words.is_empty() =>
+                {
+                    match (raw_id.parse::<i64>(), raw_revision.parse::<i64>()) {
+                        (Ok(source_id), Ok(expected_revision))
+                            if source_id > 0 && expected_revision > 0 =>
+                        {
+                            let claim = words.join(" ");
+                            commands::project_scoped_action(|brain, epoch| {
+                                Request::MemoryCorrectScoped {
+                                    brain,
+                                    epoch,
+                                    source_id,
+                                    expected_revision,
+                                    claim,
+                                }
+                            })
+                        }
+                        _ => {
+                            eprintln!("Source ID and revision must be positive integers.");
+                            ExitCode::FAILURE
+                        }
+                    }
+                }
+                [area, label, raw_id, raw_revision, words @ ..]
+                    if area == "learn" && !words.is_empty() =>
+                {
+                    let kind = match label.as_str() {
+                        "objective" => Some(crate::protocol::LearningKind::Objective),
+                        "exercise" => Some(crate::protocol::LearningKind::Exercise),
+                        "hint" => Some(crate::protocol::LearningKind::Hint),
+                        "attempt" => Some(crate::protocol::LearningKind::Attempt),
+                        "unresolved" => Some(crate::protocol::LearningKind::Unresolved),
+                        "preference" => Some(crate::protocol::LearningKind::Preference),
+                        "checkpoint" => Some(crate::protocol::LearningKind::Checkpoint),
+                        _ => None,
+                    };
+                    match (kind, raw_id.parse::<i64>(), raw_revision.parse::<i64>()) {
+                        (Some(kind), Ok(source_id), Ok(source_revision))
+                            if source_id > 0 && source_revision > 0 =>
+                        {
+                            let text = words.join(" ");
+                            commands::project_scoped_action(|brain, epoch| {
+                                Request::LearningRecord {
+                                    brain,
+                                    epoch,
+                                    kind,
+                                    source_id,
+                                    source_revision,
+                                    text,
+                                }
+                            })
+                        }
+                        _ => {
+                            eprintln!("Use a learning kind and a positive source ID and revision.");
+                            ExitCode::FAILURE
+                        }
+                    }
+                }
                 [action] if action == "status" => commands::ipc_action(Request::BrainStatus),
                 [action, id] if action == "select" => {
                     commands::ipc_action(Request::ProjectSelect { id: id.clone() })
@@ -396,7 +507,7 @@ fn main() -> ExitCode {
                 }
                 _ => {
                     eprintln!(
-                        "Usage: dope-agent project status | list [after-id] | select <id> | general | create <name> <absolute-root> | create-new <name> <absolute-parent> <folder> | rename <id> <name> | relink <id> <absolute-root> | unregister <id> | restore <id> | delete-brain <inactive-id>"
+                        "Usage: dope-agent project status | list [after-id] | select <id> | general | create <name> <absolute-root> | create-new <name> <absolute-parent> <folder> | rename <id> <name> | relink <id> <absolute-root> | unregister <id> | restore <id> | delete-brain <inactive-id> | memory list|search|inspect|correct|delete ... | learn <objective|exercise|hint|attempt|unresolved|preference|checkpoint> <source-id> <revision> <note>"
                     );
                     ExitCode::FAILURE
                 }

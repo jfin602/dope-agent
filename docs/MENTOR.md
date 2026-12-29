@@ -1,6 +1,6 @@
 # Mentor Mode — workspace-scoped local teaching
 
-**Status 2026-12-28: registry, private brains, confirmed project selection, bounded workspace reads, desktop activation and trusted teaching instructions are implemented in source on the Mentor integration branch. Learning records, terminal wiring and native/live qualification remain pending.** [PROJECTS.md](PROJECTS.md) is authoritative for projects, the header/page, separate SQLite brains, storage and selection lifecycle. This replaces the obsolete idea of a standalone Mentor Mode toggle. The existing [AGENTS.md](../AGENTS.md) teaching contract and [COURSE.md](COURSE.md) govern learning behavior. Task 07 has an internal sandbox runner in this integration branch; it has no user or model activation.
+**Status 2026-12-28: registry, private brains, confirmed project selection, bounded workspace reads, desktop activation and trusted teaching instructions are implemented in source on the Mentor integration branch. Owner-authored learning notes and selected-brain correction/search are source-connected; verified diagnostic records, terminal wiring and native/live qualification remain pending.** [PROJECTS.md](PROJECTS.md) is authoritative for projects, the header/page, separate SQLite brains, storage and selection lifecycle. This replaces the obsolete idea of a standalone Mentor Mode toggle. The existing [AGENTS.md](../AGENTS.md) teaching contract and [COURSE.md](COURSE.md) govern learning behavior. Task 07 has an internal sandbox runner in this integration branch; it has no user or model activation.
 
 ## Experience
 
@@ -14,7 +14,9 @@ In the current source, the daemon adds Mentor teaching instructions to the syste
 
 Each project brain may store eligible project objectives, lessons, prior hints, learner attempts, checked tests, unresolved errors, preferences and provenance. When returning to the project, retrieve from **that** database only. Voice and text use identical brain routing. The global brain and other projects never supply silent background memories.
 
-### Workspace identity and file access
+The current source lets an owner record a short objective, exercise, hint, attempt, unresolved question, preference or user-reported checkpoint against one eligible project exchange revision. These are direct owner notes in the same context engine, with source edges, indexed recall, bounded retention, correction and forget. The selected project Memory page and CLI expose scoped search, inspection, correction and deletion. A user-reported checkpoint is not a verified test result; verified diagnostic records await terminal integration.
+
+## File scope and terminal tools
 
 A grant is daemon-authorized on the authenticated local IPC connection, not derived from prompt text, working-directory environment variables, project documentation or model-generated arguments. The service records a canonical existing directory and a scope identity/epoch; reject missing, non-directory, unsafe and overly broad roots (at minimum the filesystem root). No implicit home/global read.
 

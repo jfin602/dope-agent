@@ -9,6 +9,20 @@ pub enum BrainId {
     Project(String),
 }
 
+/// Owner-authored learning notes. These labels never assert that a model
+/// response or a file change proved mastery.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LearningKind {
+    Objective,
+    Exercise,
+    Hint,
+    Attempt,
+    Unresolved,
+    Preference,
+    Checkpoint,
+}
+
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case")]
 pub enum Request {
@@ -125,6 +139,31 @@ pub enum Request {
         brain: BrainId,
         epoch: u64,
         before_id: Option<i64>,
+    },
+    MemorySearchScoped {
+        brain: BrainId,
+        epoch: u64,
+        query: String,
+    },
+    MemoryInspectScoped {
+        brain: BrainId,
+        epoch: u64,
+        id: i64,
+    },
+    MemoryCorrectScoped {
+        brain: BrainId,
+        epoch: u64,
+        source_id: i64,
+        expected_revision: i64,
+        claim: String,
+    },
+    LearningRecord {
+        brain: BrainId,
+        epoch: u64,
+        kind: LearningKind,
+        source_id: i64,
+        source_revision: i64,
+        text: String,
     },
     MemoryDormantList {
         before_id: Option<i64>,
@@ -313,6 +352,11 @@ pub enum Response {
         entries: Vec<MemoryEntry>,
         next_before_id: Option<i64>,
     },
+    ScopedMemoryDetail {
+        brain: BrainId,
+        epoch: u64,
+        entry: MemoryEntry,
+    },
     MemoryDetail {
         entry: MemoryEntry,
     },
@@ -328,6 +372,18 @@ pub enum Response {
         source_id: i64,
         id: i64,
         revision: i64,
+    },
+    ScopedMemoryCorrected {
+        brain: BrainId,
+        epoch: u64,
+        source_id: i64,
+        id: i64,
+        revision: i64,
+    },
+    LearningRecorded {
+        brain: BrainId,
+        epoch: u64,
+        id: i64,
     },
     MemoryCleared,
     MemoryAllDeleted {

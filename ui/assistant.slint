@@ -56,6 +56,7 @@ export component AssistantWindow inherits Window {
     callback more-memory();
     callback search-memory();
     callback correct-memory();
+    callback record-learning();
     callback delete-memory();
     callback inspect-memory();
     callback clear-memory();
@@ -164,6 +165,8 @@ export component AssistantWindow inherits Window {
     in-out property <string> memory-selected-revision: "";
     in-out property <string> memory-query: "";
     in-out property <string> memory-claim: "";
+    in-out property <string> learning-kind: "Objective";
+    in-out property <string> learning-note: "";
     in-out property <string> memory-next-before: "";
     in-out property <bool> voice-available: false;
     in-out property <string> voice-state: "idle";
@@ -560,7 +563,7 @@ export component AssistantWindow inherits Window {
             clicked => { if (root.active-brain-id == "") { root.memory-dormant = !root.memory-dormant; root.memory-confirming = false; root.memory-selected-id = ""; root.memory-detail = ""; root.load-memory(); } }
         }
 
-        HorizontalLayout {
+        if root.active-brain-id == "": HorizontalLayout {
             x: 8px; y: 147px; width: parent.width - 16px; height: 30px; spacing: 5px;
             Button {
                 text: "Clear working context";
@@ -576,6 +579,23 @@ export component AssistantWindow inherits Window {
                 text: "Select prior";
                 enabled: root.active-brain-id == "" && !root.memory-dormant && root.settings-memory-enabled && root.storage-phase == "armed" && root.observation-phase == "armed" && root.memory-selected-kind == "observation" && !root.memory-busy;
                 clicked => { root.memory-confirm-action = "reuse"; root.memory-confirming = true; }
+            }
+        }
+
+        if root.active-brain-id != "": HorizontalLayout {
+            x: 8px; y: 147px; width: parent.width - 16px; height: 30px; spacing: 5px;
+            ComboBox {
+                width: 110px;
+                model: ["Objective", "Exercise", "Hint", "Attempt", "Unresolved", "Preference", "Checkpoint"];
+                current-value <=> root.learning-kind;
+            }
+            LineEdit { text <=> root.learning-note; placeholder-text: "Your note (checkpoints are user-reported)"; }
+            Button {
+                text: "Record";
+                enabled: !root.memory-busy && root.learning-note != "" && root.memory-selected-id != ""
+                    && (root.memory-selected-kind == "exchange" || root.memory-selected-kind == "correction")
+                    && root.inference-state != "processing" && root.inference-state != "approval";
+                clicked => { root.record-learning(); }
             }
         }
 
@@ -608,15 +628,15 @@ export component AssistantWindow inherits Window {
 
         HorizontalLayout {
             x: 8px; y: 77px; width: parent.width - 16px; height: 30px; spacing: 5px;
-            LineEdit { text <=> root.memory-query; placeholder-text: "Search this store, including uncertain records"; enabled: root.active-brain-id == ""; }
-            Button { text: "Search"; enabled: root.active-brain-id == "" && !root.memory-busy; clicked => { root.search-memory(); } }
+            LineEdit { text <=> root.memory-query; placeholder-text: "Search this store, including uncertain records"; }
+            Button { text: "Search"; enabled: !root.memory-busy; clicked => { root.search-memory(); } }
         }
         HorizontalLayout {
             x: 8px; y: 112px; width: parent.width - 16px; height: 30px; spacing: 5px;
-            LineEdit { text <=> root.memory-claim; placeholder-text: "Replacement claim"; enabled: root.active-brain-id == ""; }
+            LineEdit { text <=> root.memory-claim; placeholder-text: "Replacement claim"; }
             Button {
                 text: "Correct #" + root.memory-selected-id;
-                enabled: root.active-brain-id == "" && !root.memory-dormant && !root.memory-busy && root.memory-selected-kind != "observation" && root.memory-selected-id != "" && root.memory-claim != "" && root.inference-state != "processing" && root.inference-state != "approval";
+                enabled: !root.memory-dormant && !root.memory-busy && root.memory-selected-kind != "observation" && root.memory-selected-id != "" && root.memory-claim != "" && root.inference-state != "processing" && root.inference-state != "approval";
                 clicked => { root.correct-memory(); }
             }
         }
@@ -669,7 +689,7 @@ export component AssistantWindow inherits Window {
                         clicked => {
                             root.memory-selected-id = row.id; root.memory-selected-revision = row.revision;
                             root.memory-selected-kind = row.kind; root.memory-selected-uncertainty = row.uncertainty;
-                            root.memory-detail = row.provenance; root.memory-confirming = false; if (root.active-brain-id == "") { root.inspect-memory(); }
+                            root.memory-detail = row.provenance; root.memory-confirming = false; root.inspect-memory();
                         }
                     }
                 }

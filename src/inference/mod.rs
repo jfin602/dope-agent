@@ -23,9 +23,13 @@ use std::{error::Error, io};
 
 use crate::config::AgentConfig;
 use crate::context::agent_context::{AgentContext, ChatMessage};
-use crate::context::engine::{ContextEngine, MemoryDocument};
+use crate::context::engine::{
+    Attribution, ContextEngine, DerivedCandidate, DerivedKind, MemoryDocument,
+};
 use crate::observation::{ObservationLease, ObservationPolicy};
-use crate::protocol::{BrainId, ObservationPhase, ObservationScope, Response, TurnState};
+use crate::protocol::{
+    BrainId, LearningKind, ObservationPhase, ObservationScope, Response, TurnState,
+};
 use crate::tools::read::ReadGrant;
 use coordinator::{ReasoningLease, WorkKind};
 
@@ -304,6 +308,64 @@ pub(crate) fn memory_correct(
         id,
         revision: expected_revision + 1,
     })
+}
+
+/// Store an explicit owner note under one current project exchange revision.
+/// The source edge is checked inside the engine transaction, so an obsolete
+/// or forgotten attempt cannot be revived by a late record request.
+pub(crate) fn learning_record(
+    config: &AgentConfig,
+    kind: LearningKind,
+    source_id: i64,
+    source_revision: i64,
+    text: &str,
+) -> io::Result<i64> {
+    if !matches!(config.brains.status()?.0, BrainId::Project(_)) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Learning records require a selected project",
+        ));
+    }
+    let label = match kind {
+        LearningKind::Objective => "Objective",
+        LearningKind::Exercise => "Exercise",
+        LearningKind::Hint => "Hint",
+        LearningKind::Attempt => "Learner attempt",
+        LearningKind::Unresolved => "Unresolved question",
+        LearningKind::Preference => "Learning preference",
+        LearningKind::Checkpoint => "User-reported checkpoint",
+    };
+    let note = text.trim();
+    if note.is_empty() || note.contains('\n') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Learning note must be one non-empty line",
+        ));
+    }
+    let candidate = DerivedCandidate {
+        kind: if kind == LearningKind::Objective {
+            DerivedKind::Task
+        } else {
+            DerivedKind::Knowledge
+        },
+        text: format!("{label}: {note}"),
+        attribution: if kind == LearningKind::Objective {
+            Attribution::ExplicitObjective
+        } else {
+            Attribution::DirectUser
+        },
+        origin: None,
+        sources: vec![(source_id, source_revision)],
+    };
+    let _emission = config
+        .emission_fence
+        .lock()
+        .map_err(|_| io::Error::other("Answer emission state poisoned"))?;
+    config
+        .engine
+        .lock()
+        .map_err(|_| io::Error::other("Context engine lock poisoned"))?
+        .insert_derived(&candidate, None)
 }
 
 pub(crate) fn memory_delete_at(

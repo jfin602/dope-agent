@@ -136,12 +136,6 @@ fn load_memory_page(
         }
         return;
     };
-    if matches!(scope.id, BrainId::Project(_)) && query.is_some() {
-        if let Some(ui) = window.upgrade() {
-            ui.set_memory_status("Project memory search is not available yet.".into());
-        }
-        return;
-    }
     let request_id = generation.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
     let dormant = matches!(scope.id, BrainId::General)
         && window.upgrade().is_some_and(|ui| ui.get_memory_dormant());
@@ -156,7 +150,6 @@ fn load_memory_page(
     }
     let result_window = window.clone();
     let result_generation = generation.clone();
-    let was_search = query.is_some();
     let spawn = std::thread::Builder::new()
         .name("desktop-memory-list".into())
         .spawn(move || {
@@ -167,7 +160,11 @@ fn load_memory_page(
                     before_id,
                 },
                 (true, None) => Request::MemoryDormantList { before_id },
-                (false, Some(query)) => Request::MemorySearch { query },
+                (false, Some(query)) => Request::MemorySearchScoped {
+                    brain: scope.id.clone(),
+                    epoch: scope.epoch,
+                    query,
+                },
                 (true, Some(query)) => Request::MemoryDormantSearch { query },
             };
             let result = crate::ipc::request_with_approval(&request, &mut |_, _| Ok(false));
@@ -183,7 +180,7 @@ fn load_memory_page(
                     Ok(Response::MemoryPage {
                         entries,
                         next_before_id,
-                    }) if dormant || was_search => {
+                    }) if dormant => {
                         let empty = entries.is_empty();
                         ui.set_memory_rows(memory_rows(entries));
                         ui.set_memory_next_before(
@@ -369,6 +366,12 @@ fn correct_memory_row(
     expected_revision: i64,
     claim: String,
 ) {
+    let Some(scope) = window.upgrade().and_then(|ui| projects::scope(&ui)) else {
+        if let Some(ui) = window.upgrade() {
+            ui.set_memory_status("Agent brain status is unavailable.".into());
+        }
+        return;
+    };
     let request_id = generation.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
     if let Some(ui) = window.upgrade() {
         ui.set_memory_busy(true);
@@ -380,38 +383,56 @@ fn correct_memory_row(
         .name("desktop-memory-correct".into())
         .spawn(move || {
             let corrected = crate::ipc::request_with_approval(
-                &Request::MemoryCorrect {
+                &Request::MemoryCorrectScoped {
+                    brain: scope.id.clone(),
+                    epoch: scope.epoch,
                     source_id,
                     expected_revision,
                     claim,
                 },
                 &mut |_, _| Ok(false),
             );
-            let refreshed = if matches!(corrected, Ok(Response::MemoryCorrected { .. })) {
+            let refreshed = if matches!(corrected, Ok(Response::ScopedMemoryCorrected { .. })) {
                 Some(crate::ipc::request_with_approval(
-                    &Request::MemoryList { before_id: None },
+                    &Request::MemoryListScoped {
+                        brain: scope.id.clone(),
+                        epoch: scope.epoch,
+                        before_id: None,
+                    },
                     &mut |_, _| Ok(false),
                 ))
             } else {
                 None
             };
             let _ = result_window.upgrade_in_event_loop(move |ui| {
-                if result_generation.load(Ordering::Relaxed) != request_id || !ui.get_memory_open()
+                if result_generation.load(Ordering::Relaxed) != request_id
+                    || !ui.get_memory_open()
+                    || !projects::same_scope(&ui, &scope)
                 {
                     return;
                 }
                 ui.set_memory_busy(false);
                 match corrected {
-                    Ok(Response::MemoryCorrected { id, revision, .. }) => {
+                    Ok(Response::ScopedMemoryCorrected {
+                        brain,
+                        epoch,
+                        id,
+                        revision,
+                        ..
+                    }) if brain == scope.id && epoch == scope.epoch => {
                         ui.set_memory_selected_id("".into());
                         ui.set_memory_selected_revision("".into());
                         ui.set_memory_selected_kind("".into());
                         ui.set_memory_detail("".into());
                         ui.set_memory_claim("".into());
-                        if let Some(Ok(Response::MemoryPage {
+                        if let Some(Ok(Response::ScopedMemoryPage {
+                            brain,
+                            epoch,
                             entries,
                             next_before_id,
                         })) = refreshed
+                            && brain == scope.id
+                            && epoch == scope.epoch
                         {
                             ui.set_memory_rows(memory_rows(entries));
                             ui.set_memory_next_before(
@@ -445,9 +466,111 @@ fn correct_memory_row(
     }
 }
 
-fn inspect_memory_row(window: slint::Weak<AssistantWindow>, generation: Arc<AtomicU64>, id: i64) {
+/// A selected source row is only provenance for an explicit owner note. The
+/// daemon still checks the project, epoch and source revision before storing.
+fn record_learning_note(
+    window: slint::Weak<AssistantWindow>,
+    generation: Arc<AtomicU64>,
+    source_id: i64,
+    source_revision: i64,
+    kind: crate::protocol::LearningKind,
+    text: String,
+) {
+    let Some(scope) = window.upgrade().and_then(|ui| projects::scope(&ui)) else {
+        return;
+    };
+    if !matches!(scope.id, BrainId::Project(_)) {
+        return;
+    }
     let request_id = generation.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
-    let dormant = window.upgrade().is_some_and(|ui| ui.get_memory_dormant());
+    if let Some(ui) = window.upgrade() {
+        ui.set_memory_busy(true);
+        ui.set_memory_status("".into());
+    }
+    let result_window = window.clone();
+    let result_generation = generation.clone();
+    let spawn = std::thread::Builder::new()
+        .name("desktop-learning-record".into())
+        .spawn(move || {
+            let recorded = crate::ipc::request_with_approval(
+                &Request::LearningRecord {
+                    brain: scope.id.clone(),
+                    epoch: scope.epoch,
+                    kind,
+                    source_id,
+                    source_revision,
+                    text,
+                },
+                &mut |_, _| Ok(false),
+            );
+            let refreshed = if matches!(recorded, Ok(Response::LearningRecorded { .. })) {
+                Some(crate::ipc::request_with_approval(
+                    &Request::MemoryListScoped {
+                        brain: scope.id.clone(),
+                        epoch: scope.epoch,
+                        before_id: None,
+                    },
+                    &mut |_, _| Ok(false),
+                ))
+            } else {
+                None
+            };
+            let _ = result_window.upgrade_in_event_loop(move |ui| {
+                if result_generation.load(Ordering::Relaxed) != request_id
+                    || !ui.get_memory_open()
+                    || !projects::same_scope(&ui, &scope)
+                {
+                    return;
+                }
+                ui.set_memory_busy(false);
+                match recorded {
+                    Ok(Response::LearningRecorded { brain, epoch, id })
+                        if brain == scope.id && epoch == scope.epoch =>
+                    {
+                        ui.set_learning_note("".into());
+                        ui.set_memory_status(
+                            format!("Learning note #{id} saved in this project.").into(),
+                        );
+                        if let Some(Ok(Response::ScopedMemoryPage {
+                            brain,
+                            epoch,
+                            entries,
+                            next_before_id,
+                        })) = refreshed
+                            && brain == scope.id
+                            && epoch == scope.epoch
+                        {
+                            ui.set_memory_rows(memory_rows(entries));
+                            ui.set_memory_next_before(
+                                next_before_id
+                                    .map_or_else(String::new, |next| next.to_string())
+                                    .into(),
+                            );
+                        }
+                    }
+                    Ok(Response::Error { message }) => ui.set_memory_status(message.into()),
+                    Ok(_) => ui.set_memory_status("Unexpected learning response".into()),
+                    Err(error) => {
+                        ui.set_memory_status(format!("Learning note unavailable: {error}").into())
+                    }
+                }
+            });
+        });
+    if let Err(error) = spawn
+        && let Some(ui) = window.upgrade()
+    {
+        ui.set_memory_busy(false);
+        ui.set_memory_status(format!("Could not start learning note: {error}").into());
+    }
+}
+
+fn inspect_memory_row(window: slint::Weak<AssistantWindow>, generation: Arc<AtomicU64>, id: i64) {
+    let Some(scope) = window.upgrade().and_then(|ui| projects::scope(&ui)) else {
+        return;
+    };
+    let request_id = generation.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+    let dormant = matches!(scope.id, BrainId::General)
+        && window.upgrade().is_some_and(|ui| ui.get_memory_dormant());
     let result_window = window.clone();
     let _ = std::thread::Builder::new()
         .name("desktop-memory-inspect".into())
@@ -457,20 +580,42 @@ fn inspect_memory_row(window: slint::Weak<AssistantWindow>, generation: Arc<Atom
             } else {
                 MemoryTarget::Active
             };
-            let result = crate::ipc::request_with_approval(
-                &Request::MemoryInspect { id, target },
-                &mut |_, _| Ok(false),
-            );
+            let request = if dormant {
+                Request::MemoryInspect { id, target }
+            } else {
+                Request::MemoryInspectScoped {
+                    brain: scope.id.clone(),
+                    epoch: scope.epoch,
+                    id,
+                }
+            };
+            let result = crate::ipc::request_with_approval(&request, &mut |_, _| Ok(false));
             let _ = result_window.upgrade_in_event_loop(move |ui| {
                 if generation.load(Ordering::Relaxed) != request_id
                     || !ui.get_memory_open()
                     || ui.get_memory_selected_id().as_str().parse::<i64>() != Ok(id)
                     || ui.get_memory_dormant() != dormant
+                    || !projects::same_scope(&ui, &scope)
                 {
                     return;
                 }
                 match result {
-                    Ok(Response::MemoryDetail { entry }) => ui.set_memory_detail(
+                    Ok(Response::MemoryDetail { entry }) if dormant => ui.set_memory_detail(
+                        format!(
+                            "{} · {} · {} · {} · {}",
+                            entry.kind,
+                            entry.uncertainty,
+                            entry.user_preview,
+                            entry.storage_consent,
+                            entry.provenance
+                        )
+                        .into(),
+                    ),
+                    Ok(Response::ScopedMemoryDetail {
+                        brain,
+                        epoch,
+                        entry,
+                    }) if brain == scope.id && epoch == scope.epoch => ui.set_memory_detail(
                         format!(
                             "{} · {} · {} · {} · {}",
                             entry.kind,
@@ -1285,6 +1430,37 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
                 source_id,
                 expected_revision,
                 ui.get_memory_claim().to_string(),
+            );
+        }
+    });
+    let learning_window = window.as_weak();
+    let learning_generation = memory_generation.clone();
+    window.on_record_learning(move || {
+        if let Some(ui) = learning_window.upgrade()
+            && matches!(projects::scope(&ui), Some(scope) if matches!(scope.id, BrainId::Project(_)))
+            && matches!(ui.get_memory_selected_kind().as_str(), "exchange" | "correction")
+            && let (Ok(source_id), Ok(source_revision)) = (
+                ui.get_memory_selected_id().to_string().parse::<i64>(),
+                ui.get_memory_selected_revision().to_string().parse::<i64>(),
+            )
+        {
+            let kind = match ui.get_learning_kind().as_str() {
+                "Objective" => crate::protocol::LearningKind::Objective,
+                "Exercise" => crate::protocol::LearningKind::Exercise,
+                "Hint" => crate::protocol::LearningKind::Hint,
+                "Attempt" => crate::protocol::LearningKind::Attempt,
+                "Unresolved" => crate::protocol::LearningKind::Unresolved,
+                "Preference" => crate::protocol::LearningKind::Preference,
+                "Checkpoint" => crate::protocol::LearningKind::Checkpoint,
+                _ => return,
+            };
+            record_learning_note(
+                learning_window.clone(),
+                learning_generation.clone(),
+                source_id,
+                source_revision,
+                kind,
+                ui.get_learning_note().to_string(),
             );
         }
     });

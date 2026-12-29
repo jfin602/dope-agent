@@ -317,6 +317,38 @@ pub fn ipc_action(request: Request) -> ExitCode {
             ExitCode::SUCCESS
         }
 
+        Ok(Response::ScopedMemoryDetail {
+            brain,
+            epoch,
+            entry,
+        }) => {
+            println!("Memory for {brain:?} at epoch {epoch}:");
+            println!(
+                "#{}, revision {}, {}: {}",
+                entry.id, entry.revision, entry.kind, entry.user_preview
+            );
+            println!("Provenance: {}", entry.provenance);
+            ExitCode::SUCCESS
+        }
+
+        Ok(Response::ScopedMemoryCorrected {
+            brain,
+            epoch,
+            source_id,
+            id,
+            revision,
+        }) => {
+            println!(
+                "Correction #{id} (revision {revision}) supersedes #{source_id} in {brain:?} at epoch {epoch}."
+            );
+            ExitCode::SUCCESS
+        }
+
+        Ok(Response::LearningRecorded { brain, epoch, id }) => {
+            println!("Saved owner learning note #{id} in {brain:?} at epoch {epoch}.");
+            ExitCode::SUCCESS
+        }
+
         Ok(
             Response::Approval { .. }
             | Response::Stream { .. }
@@ -390,6 +422,24 @@ pub(crate) fn observation_action(action: ObservationAction) -> ExitCode {
 
 pub fn memory_delete(id: i64) -> ExitCode {
     ipc_action(Request::MemoryDelete { id })
+}
+
+/// Capture one visible project scope for a CLI operation. The daemon checks
+/// this ID and epoch again after admission, so a concurrent switch fails.
+pub(crate) fn project_scoped_action(
+    request: impl FnOnce(crate::protocol::BrainId, u64) -> Request,
+) -> ExitCode {
+    let status = crate::ipc::request_with_approval(&Request::BrainStatus, &mut |_, _| Ok(false));
+    let Ok(Response::BrainStatus {
+        brain: crate::protocol::BrainId::Project(id),
+        epoch,
+        ..
+    }) = status
+    else {
+        eprintln!("Select a project before using project learning memory.");
+        return ExitCode::FAILURE;
+    };
+    ipc_action(request(crate::protocol::BrainId::Project(id), epoch))
 }
 
 pub fn memory_reuse(id: i64, expected_revision: i64) -> ExitCode {

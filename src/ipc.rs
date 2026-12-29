@@ -1338,6 +1338,137 @@ fn handle_client(
                 }
             }
 
+            Ok(Request::MemorySearchScoped {
+                brain,
+                epoch,
+                query,
+            }) => {
+                if !brain_lease
+                    .as_ref()
+                    .is_some_and(|lease| lease.id == brain && lease.epoch == epoch)
+                {
+                    Response::Error {
+                        message: "Memory scope changed; refresh the selected brain".into(),
+                    }
+                } else {
+                    match crate::inference::memory_search(&config, &query) {
+                        Ok(Response::MemoryPage { entries, .. }) => {
+                            match scoped_memory_page(brain, epoch, entries, None) {
+                                Ok(page) => page,
+                                Err(error) => Response::Error {
+                                    message: error.to_string(),
+                                },
+                            }
+                        }
+                        Ok(_) => Response::Error {
+                            message: "Unexpected memory search response".into(),
+                        },
+                        Err(error) => Response::Error {
+                            message: format!("Memory search failed: {error}"),
+                        },
+                    }
+                }
+            }
+
+            Ok(Request::MemoryInspectScoped { brain, epoch, id }) => {
+                if !brain_lease
+                    .as_ref()
+                    .is_some_and(|lease| lease.id == brain && lease.epoch == epoch)
+                {
+                    Response::Error {
+                        message: "Memory scope changed; refresh the selected brain".into(),
+                    }
+                } else {
+                    match crate::inference::memory_inspect(&config, id, false) {
+                        Ok(Response::MemoryDetail { entry }) => Response::ScopedMemoryDetail {
+                            brain,
+                            epoch,
+                            entry,
+                        },
+                        Ok(_) => Response::Error {
+                            message: "Unexpected memory detail".into(),
+                        },
+                        Err(error) => Response::Error {
+                            message: format!("Memory inspection failed: {error}"),
+                        },
+                    }
+                }
+            }
+
+            Ok(Request::MemoryCorrectScoped {
+                brain,
+                epoch,
+                source_id,
+                expected_revision,
+                claim,
+            }) => {
+                if !brain_lease
+                    .as_ref()
+                    .is_some_and(|lease| lease.id == brain && lease.epoch == epoch)
+                {
+                    Response::Error {
+                        message: "Memory scope changed; refresh the selected brain".into(),
+                    }
+                } else {
+                    match crate::inference::memory_correct(
+                        &config,
+                        source_id,
+                        expected_revision,
+                        &claim,
+                    ) {
+                        Ok(Response::MemoryCorrected {
+                            source_id,
+                            id,
+                            revision,
+                        }) => Response::ScopedMemoryCorrected {
+                            brain,
+                            epoch,
+                            source_id,
+                            id,
+                            revision,
+                        },
+                        Ok(_) => Response::Error {
+                            message: "Unexpected memory correction response".into(),
+                        },
+                        Err(error) => Response::Error {
+                            message: format!("Memory correction failed: {error}"),
+                        },
+                    }
+                }
+            }
+
+            Ok(Request::LearningRecord {
+                brain,
+                epoch,
+                kind,
+                source_id,
+                source_revision,
+                text,
+            }) => {
+                if !matches!(brain, BrainId::Project(_))
+                    || !brain_lease
+                        .as_ref()
+                        .is_some_and(|lease| lease.id == brain && lease.epoch == epoch)
+                {
+                    Response::Error {
+                        message: "Learning scope changed; select the project again".into(),
+                    }
+                } else {
+                    match crate::inference::learning_record(
+                        &config,
+                        kind,
+                        source_id,
+                        source_revision,
+                        &text,
+                    ) {
+                        Ok(id) => Response::LearningRecorded { brain, epoch, id },
+                        Err(error) => Response::Error {
+                            message: format!("Learning record failed: {error}"),
+                        },
+                    }
+                }
+            }
+
             Ok(Request::MemoryDormantList { before_id }) => {
                 match crate::inference::memory_list_at(&config, before_id, true) {
                     Ok(response) => response,
@@ -2730,6 +2861,193 @@ mod tests {
     }
 
     #[test]
+    fn project_learning_notes_are_scoped_revisioned_and_forgettable() {
+        use crate::protocol::LearningKind;
+
+        let temp = tempfile::tempdir().unwrap();
+        let parent = temp.path().join(".config");
+        fs::create_dir(&parent).unwrap();
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+        let home = parent.join("dope-agent");
+        let registry = Registry::new(home.clone());
+        let mut projects = Vec::new();
+        for name in ["A", "B"] {
+            let root = temp.path().join(name);
+            fs::create_dir(&root).unwrap();
+            fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+            let project = registry.create_existing(name, &root).unwrap();
+            let source_id =
+                ContextEngine::open_existing_at(&registry.database_path(&project.id).unwrap())
+                    .unwrap()
+                    .commit_exchange("I want to finish the lesson", "I can help", false)
+                    .unwrap();
+            projects.push((project, source_id));
+        }
+        assert_eq!(projects[0].1, projects[1].1);
+        let mut config = Arc::try_unwrap(test_config()).ok().unwrap();
+        config.memory_path = home.join("memory.db");
+        let router = config.brains.clone();
+        let server = RunningServer::with_config(Arc::new(config));
+        let (a, source_a) = &projects[0];
+        let (b, source_b) = &projects[1];
+        router.select_project(&registry, &a.id).unwrap();
+        let mut epoch_a = router.status().unwrap().2;
+        let a_brain = BrainId::Project(a.id.clone());
+        let b_brain = BrainId::Project(b.id.clone());
+        assert!(matches!(
+            server.request(&Request::LearningRecord {
+                brain: b_brain.clone(),
+                epoch: epoch_a,
+                kind: LearningKind::Objective,
+                source_id: *source_a,
+                source_revision: 1,
+                text: "mauve cypress".into(),
+            }),
+            Response::Error { .. }
+        ));
+        let recorded = server.request(&Request::LearningRecord {
+            brain: a_brain.clone(),
+            epoch: epoch_a,
+            kind: LearningKind::Objective,
+            source_id: *source_a,
+            source_revision: 1,
+            text: "mauve cypress".into(),
+        });
+        let Response::LearningRecorded { id: note_id, .. } = recorded else {
+            panic!("learning note failed: {recorded:?}");
+        };
+        let page = server.request(&Request::MemorySearchScoped {
+            brain: a_brain.clone(),
+            epoch: epoch_a,
+            query: "cypress".into(),
+        });
+        assert!(matches!(page, Response::ScopedMemoryPage { entries, .. }
+            if entries.iter().any(|entry| entry.id == note_id && entry.kind == "task")));
+        let detail = server.request(&Request::MemoryInspectScoped {
+            brain: a_brain.clone(),
+            epoch: epoch_a,
+            id: note_id,
+        });
+        assert!(matches!(detail, Response::ScopedMemoryDetail { entry, .. }
+            if entry.id == note_id && entry.provenance.contains(&source_a.to_string())));
+        assert!(matches!(
+            server.request(&Request::LearningRecord {
+                brain: a_brain.clone(),
+                epoch: epoch_a,
+                kind: LearningKind::Checkpoint,
+                source_id: *source_a,
+                source_revision: 2,
+                text: "unverified mastery".into(),
+            }),
+            Response::Error { .. }
+        ));
+        router.select_project(&registry, &b.id).unwrap();
+        let epoch_b = router.status().unwrap().2;
+        let b_recorded = server.request(&Request::LearningRecord {
+            brain: b_brain.clone(),
+            epoch: epoch_b,
+            kind: LearningKind::Objective,
+            source_id: *source_b,
+            source_revision: 1,
+            text: "mauve cypress".into(),
+        });
+        let Response::LearningRecorded { id: b_note_id, .. } = b_recorded else {
+            panic!("B learning note failed: {b_recorded:?}");
+        };
+        assert_eq!(note_id, b_note_id);
+        assert!(matches!(server.request(&Request::MemorySearchScoped {
+            brain: b_brain.clone(), epoch: epoch_b, query: "cypress".into(),
+        }), Response::ScopedMemoryPage { entries, .. } if entries.iter().any(|entry| entry.id == b_note_id)));
+        router.select_general().unwrap();
+        assert!(matches!(
+            server.request(&Request::LearningRecord {
+                brain: BrainId::General,
+                epoch: router.status().unwrap().2,
+                kind: LearningKind::Checkpoint,
+                source_id: *source_a,
+                source_revision: 1,
+                text: "mauve cypress".into(),
+            }),
+            Response::Error { .. }
+        ));
+        router.select_project(&registry, &a.id).unwrap();
+        epoch_a = router.status().unwrap().2;
+        assert!(matches!(server.request(&Request::MemorySearchScoped {
+            brain: a_brain.clone(), epoch: epoch_a, query: "cypress".into(),
+        }), Response::ScopedMemoryPage { entries, .. } if entries.iter().any(|entry| entry.id == note_id)));
+        assert!(matches!(
+            server.request(&Request::MemoryCorrectScoped {
+                brain: b_brain.clone(),
+                epoch: epoch_a,
+                source_id: note_id,
+                expected_revision: 1,
+                claim: "corrected cypress".into(),
+            }),
+            Response::Error { .. }
+        ));
+        let corrected = server.request(&Request::MemoryCorrectScoped {
+            brain: a_brain.clone(),
+            epoch: epoch_a,
+            source_id: note_id,
+            expected_revision: 1,
+            claim: "corrected cypress".into(),
+        });
+        let Response::ScopedMemoryCorrected {
+            id: corrected_id, ..
+        } = corrected
+        else {
+            panic!("correction failed: {corrected:?}");
+        };
+        assert!(matches!(server.request(&Request::MemorySearchScoped {
+            brain: a_brain.clone(), epoch: epoch_a, query: "mauve".into(),
+        }), Response::ScopedMemoryPage { entries, .. } if entries.is_empty()));
+        assert!(matches!(server.request(&Request::MemorySearchScoped {
+            brain: a_brain.clone(), epoch: epoch_a, query: "corrected".into(),
+        }), Response::ScopedMemoryPage { entries, .. } if entries.iter().any(|entry| entry.id == corrected_id)));
+        assert!(matches!(
+            server.request(&Request::MemoryCorrectScoped {
+                brain: a_brain.clone(),
+                epoch: epoch_a,
+                source_id: note_id,
+                expected_revision: 1,
+                claim: "stale".into(),
+            }),
+            Response::Error { .. }
+        ));
+        let forgotten = request_at_with_approval(
+            &Request::MemoryDeleteScoped {
+                brain: a_brain.clone(),
+                epoch: epoch_a,
+                id: corrected_id,
+            },
+            &server.socket.path,
+            &mut |_, _| Ok(true),
+        )
+        .unwrap();
+        assert!(matches!(forgotten, Response::ScopedMemoryDeleted { .. }));
+        assert!(matches!(server.request(&Request::MemorySearchScoped {
+            brain: a_brain.clone(), epoch: epoch_a, query: "corrected cypress".into(),
+        }), Response::ScopedMemoryPage { entries, .. } if entries.is_empty()));
+        router.select_project(&registry, &b.id).unwrap();
+        let epoch_b = router.status().unwrap().2;
+        assert!(matches!(server.request(&Request::MemorySearchScoped {
+            brain: b_brain.clone(), epoch: epoch_b, query: "cypress".into(),
+        }), Response::ScopedMemoryPage { entries, .. } if entries.iter().any(|entry| entry.id == b_note_id)));
+        assert!(matches!(server.request(&Request::MemoryInspectScoped {
+            brain: b_brain.clone(), epoch: epoch_b, id: *source_b,
+        }), Response::ScopedMemoryDetail { entry, .. } if entry.id == *source_b));
+        router.select_general().unwrap();
+        assert!(!home.join("memory.db").exists());
+        assert!(
+            ContextEngine::open_existing_at(&registry.database_path(&a.id).unwrap())
+                .unwrap()
+                .owner_search("cypress")
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
     fn project_selection_confirms_root_and_revokes_grant_on_return_to_general() {
         use std::os::unix::fs::PermissionsExt;
         let temp = tempfile::tempdir().unwrap();
@@ -2816,9 +3134,23 @@ mod tests {
             fs::create_dir(&root).unwrap();
             fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
             let project = registry.create_existing(name, &root).unwrap();
-            ContextEngine::open_existing_at(&registry.database_path(&project.id).unwrap())
-                .unwrap()
+            let mut engine =
+                ContextEngine::open_existing_at(&registry.database_path(&project.id).unwrap())
+                    .unwrap();
+            let source = engine
                 .commit_exchange(&format!("landmark {marker}"), "stored", false)
+                .unwrap();
+            engine
+                .insert_derived(
+                    &crate::context::engine::DerivedCandidate {
+                        kind: crate::context::engine::DerivedKind::Task,
+                        text: format!("landmark learning {marker}"),
+                        attribution: crate::context::engine::Attribution::ExplicitObjective,
+                        origin: None,
+                        sources: vec![(source, 1)],
+                    },
+                    None,
+                )
                 .unwrap();
             projects.push(project);
         }
@@ -2932,6 +3264,9 @@ mod tests {
                 "request {index}: {}",
                 bodies[index]
             );
+            if index < 2 {
+                assert!(bodies[index].contains(&format!("landmark learning {expected}")));
+            }
             for other in [
                 "ALPHA_CYPRESS_TOKEN",
                 "BETA_COBALT_TOKEN",
