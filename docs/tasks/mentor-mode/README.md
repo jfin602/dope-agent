@@ -1,5 +1,7 @@
 # Project Mentor Mode — implementation prompt stack
 
+The later [online research prompt stack](online-research/README.md) is a separate, unimplemented follow-up. Its Google Search access gate remains unresolved; it does not change the 01–10 Mentor qualification below.
+
 **Source implementation is isolated on `codex/mentor-integration`; `main` remains unchanged.** Tasks 01–09 and the cross-brain source and local sandbox work were accepted earlier. Task 10's [2026-12-29 follow-up](qualification/10-follow-up-2026-12-29.md) records 360 passing source tests, native project and screen-startup checks, an installed-binary diagnostic in the OS sandbox, and disposable installed switch measurements. The exact configured model gave a live lesson at a disposable 2048-token limit, and the corrected source-built app recalled a study cue. The owner's installed 512-token release remains unqualified. The owner confirms voice is working; speech interruption, same-session live screen retry, the updated owner-installed release and sustained product resources remain OPEN. Mentor Mode remains **PARTIAL** and this branch must not be integrated as complete. The owner checkout, data and learner checkpoint remain preserved. [PROJECTS.md](../../PROJECTS.md) and [MENTOR.md](../../MENTOR.md) are product authority.
 
 Use the [hands-off Task 10 closeout prompt](10-hands-off-closeout.md) for the remaining authorized qualification run. It carries the owner's local test and guarded installation authorization while preserving the existing evidence boundaries.

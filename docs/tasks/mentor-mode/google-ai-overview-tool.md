@@ -2,6 +2,8 @@
 
 **Status: packaging decision only; Google Search automation blocked.** This follow-up is on `main`. No browser, Node runtime, research tool, installed-service change or live Google query has been added. The learner's MVP 4.1 checkpoint stays intact.
 
+The [three-prompt implementation stack](online-research/README.md) covers the permitted-source gate, model-loop wiring and offline bundle. It is planning material, not implementation authorization.
+
 ## Decision for the smallest supported bundle
 
 Choose **`playwright-core` plus Chrome Headless Shell**, both pinned to one Playwright release. Do not use `@playwright/test`, the full Playwright browser set, full Chrome, ChromeDriver or FFmpeg for this single-page text task. Although `puppeteer-core` itself is smaller, its npm package lists several runtime dependencies; `playwright-core` currently lists none, making the complete JS bundle simpler to pin and audit. Playwright documents `--only-shell` for headless-only Chromium installation. Bundle the matching shell and an exact Node runtime inside the versioned offline package, with no download on the owner's machine. Rust still owns tool permission, timeout, turn identity and the result contract.
