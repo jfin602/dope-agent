@@ -90,6 +90,49 @@ fn parallel_instance_in(list: &Value, model: &str) -> bool {
     })
 }
 
+fn loaded_instance_in(list: &Value, model: &str) -> bool {
+    list["models"].as_array().is_some_and(|models| {
+        models.iter().any(|entry| {
+            entry["key"] == model
+                && entry["loaded_instances"]
+                    .as_array()
+                    .is_some_and(|instances| !instances.is_empty())
+        })
+    })
+}
+
+/// LM Studio's default local route can load an unloaded model on POST. Require
+/// an already loaded instance before this app sends a request to that route.
+fn require_loaded_default_model(endpoint: &str, body: &Value) -> io::Result<()> {
+    // shortcut: custom LM Studio ports are not detected, extend this when
+    // provider identity is available independently of the configured URL.
+    if !matches!(
+        endpoint,
+        "http://127.0.0.1:1234/v1/chat/completions" | "http://localhost:1234/v1/chat/completions"
+    ) {
+        return Ok(());
+    }
+    let model = body["model"]
+        .as_str()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Model ID is missing"))?;
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(2))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(io::Error::other)?;
+    let mut url = reqwest::Url::parse(endpoint).map_err(io::Error::other)?;
+    url.set_path("/api/v1/models");
+    let list = model_list_json(&client, &url)
+        .map_err(|error| io::Error::other(format!("Cannot verify loaded local model: {error}")))?;
+    if loaded_instance_in(&list, model) {
+        return Ok(());
+    }
+    Err(io::Error::new(
+        io::ErrorKind::NotFound,
+        format!("Configured local model '{model}' is not loaded; load it explicitly in LM Studio"),
+    ))
+}
+
 fn valid_model_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 128 && !id.chars().any(char::is_control)
 }
@@ -234,6 +277,7 @@ pub(super) fn complete(
         .redirect(reqwest::redirect::Policy::none())
         .build()?;
 
+    require_loaded_default_model(endpoint, body)?;
     *transport = TransportState::InFlight;
     let response = client.post(endpoint).json(body).send().map_err(|error| {
         if error.is_connect() {
@@ -363,6 +407,7 @@ pub(super) fn complete_stream(
         .build()?;
     let streaming_body = request_body(body, true, reasoning_effort);
     let request = client.post(endpoint).json(&streaming_body).build()?;
+    require_loaded_default_model(endpoint, &streaming_body)?;
     // The observation permission check belongs next to transport admission,
     // after JSON serialization and before the blocking HTTP call.
     if let Some(before_send) = controls.before_send.as_mut() {
@@ -687,5 +732,15 @@ mod tests {
             &serde_json::json!({"models":[]}),
             "exact"
         ));
+    }
+
+    #[test]
+    fn default_local_model_guard_requires_exact_loaded_instance() {
+        let unloaded = serde_json::json!({"models":[{"key":"configured", "loaded_instances":[]}]});
+        assert!(!loaded_instance_in(&unloaded, "configured"));
+        let loaded = serde_json::json!({"models":[{"key":"configured", "loaded_instances":[{"id":"configured"}]}]});
+        assert!(loaded_instance_in(&loaded, "configured"));
+        assert!(!loaded_instance_in(&loaded, "different"));
+        assert!(!loaded_instance_in(&serde_json::json!({}), "configured"));
     }
 }
