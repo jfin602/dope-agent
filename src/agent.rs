@@ -140,31 +140,44 @@ fn run_screen_monitor(
         last_brain_epoch = Some(brain_lease.epoch);
         let selected = selected_background_config(&background, &brain_lease);
         let project = project_reference(&brain_lease);
+        // Do not capture when no active brain can retain an observation or
+        // the exact configured model lacks a separate background slot.
+        if !selected.memory_enabled || !crate::inference::background_parallel_ready(&selected) {
+            continue;
+        }
         match sample_screen_once(&config) {
             Ok(Some(duplicate)) => {
                 last_error = None;
                 if !duplicate {
                     debug!("Screen changed");
-                    if selected.memory_enabled
-                        && crate::inference::background_parallel_ready(&selected)
-                    {
-                        revision = revision.saturating_add(1);
-                        match process_screen_change(
-                            &config,
-                            &selected,
-                            &stop,
-                            &mut observation,
-                            revision,
-                            project
-                                .as_ref()
-                                .map(|(name, folder)| (name.as_str(), folder.as_str())),
-                        ) {
-                            Ok(()) => last_activity_error = None,
-                            Err(error) if last_activity_error != Some(error.kind()) => {
+                    revision = revision.saturating_add(1);
+                    match process_screen_change(
+                        &config,
+                        &selected,
+                        &stop,
+                        &mut observation,
+                        revision,
+                        project
+                            .as_ref()
+                            .map(|(name, folder)| (name.as_str(), folder.as_str())),
+                    ) {
+                        Ok(ObservationResult::Stored(_))
+                        | Ok(ObservationResult::DuplicatePixels) => {
+                            last_activity_error = None;
+                        }
+                        result => {
+                            // A failed proof or interpretation must not mark
+                            // unchanged pixels as permanently handled.
+                            if let Ok(mut policy) = config.observation.lock() {
+                                policy.retry_background_sample();
+                            }
+                            observation.retry_unstored();
+                            if let Err(error) = result
+                                && last_activity_error != Some(error.kind())
+                            {
                                 warn!(%error, "Screen activity could not be processed");
                                 last_activity_error = Some(error.kind());
                             }
-                            Err(_) => {}
                         }
                     }
                 }
@@ -195,7 +208,7 @@ fn process_screen_change(
     worker: &mut ObservationWorker,
     revision: u64,
     project: Option<(&str, &str)>,
-) -> io::Result<()> {
+) -> io::Result<ObservationResult> {
     let generation = foreground.reasoning.foreground_generation()?;
     let mut active = || {
         if stop.load(Ordering::Acquire)
@@ -210,7 +223,7 @@ fn process_screen_change(
         Ok(())
     };
     if !worker.prepare_monitor(background, &mut active)? {
-        return Ok(());
+        return Ok(ObservationResult::NoWork);
     }
     let status = background
         .observation
@@ -226,19 +239,21 @@ fn process_screen_change(
         observed_at: Instant::now(),
     };
     if worker.offer(background, event, false, &mut active)? {
-        match worker.run_next_with_project(
-            background,
-            background.screen_source.as_ref(),
-            project,
-            &mut active,
-            &mut |_| Ok(()),
-        ) {
-            Ok(ObservationResult::Stored(id)) => debug!(id, "Screen activity stored"),
-            Ok(_) => {}
-            Err(error) => return Err(io::Error::other(error)),
+        let result = worker
+            .run_next_with_project(
+                background,
+                background.screen_source.as_ref(),
+                project,
+                &mut active,
+                &mut |_| Ok(()),
+            )
+            .map_err(io::Error::other)?;
+        if let ObservationResult::Stored(id) = result {
+            debug!(id, "Screen activity stored");
         }
+        return Ok(result);
     }
-    Ok(())
+    Ok(ObservationResult::NoWork)
 }
 
 fn compact_activity_once(
@@ -633,6 +648,8 @@ mod tests {
             .unwrap();
         assert_eq!(sample_screen_once(&config).unwrap(), Some(false));
         assert_eq!(sample_screen_once(&config).unwrap(), Some(true));
+        config.observation.lock().unwrap().retry_background_sample();
+        assert_eq!(sample_screen_once(&config).unwrap(), Some(false));
         assert_eq!(
             config.observation.lock().unwrap().frame_bytes_for_test(),
             Some(16)

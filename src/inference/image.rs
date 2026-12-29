@@ -160,7 +160,7 @@ pub(super) fn verify_provider_with_timeout(
 ) -> io::Result<VerifiedImageProvider> {
     let models = models_endpoint(&config.endpoint)?;
     let client = reqwest::blocking::Client::builder()
-        .timeout(timeout.min(PROBE_TIMEOUT))
+        .timeout(timeout)
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(io::Error::other)?;
@@ -210,22 +210,16 @@ pub(super) fn verify_provider_with_timeout(
             reasoning.provider_started();
         }
         let mut transport = provider::TransportState::NotSent;
-        let answer = provider::complete(
-            &config.endpoint,
-            &body,
-            0,
-            timeout.min(PROBE_TIMEOUT),
-            &mut transport,
-        );
+        let answer = provider::complete(&config.endpoint, &body, 0, timeout, &mut transport);
         if transport != provider::TransportState::InFlight
             && let Some(reasoning) = reasoning.as_deref_mut()
         {
             reasoning.provider_settled();
         }
-        let answer = answer.map_err(|_| {
+        let answer = answer.map_err(|error| {
             io::Error::new(
                 io::ErrorKind::Unsupported,
-                "Local model did not complete a synthetic image probe",
+                format!("Local model did not complete a synthetic image probe: {error}"),
             )
         })?;
         if !matches!(answer, ProviderReply::Text(ref text) if text.trim().eq_ignore_ascii_case(color))

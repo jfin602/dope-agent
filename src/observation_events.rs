@@ -87,6 +87,12 @@ impl ObservationInbox {
         }
     }
 
+    /// Failed interpretation has not produced a record. Its pixels may be
+    /// offered again after the monitor's next bounded sample.
+    pub(crate) fn retry_unstored(&mut self) {
+        self.last_pixels = None;
+    }
+
     /// Admission checks current policy and client visibility, then coalesces
     /// the hint. The capture path checks both again before touching pixels.
     pub(crate) fn offer(
@@ -701,6 +707,55 @@ mod tests {
             cpu_after.saturating_sub(cpu_before),
             peak_rss_kib
         );
+    }
+
+    #[test]
+    fn failed_interpretation_can_retry_the_same_pixels() {
+        let policy = armed(Vec::new(), 10);
+        let source = FakeSource::new();
+        let coordinator = ReasoningCoordinator::new();
+        let mut inbox = ObservationInbox::new();
+        for revision in 1..=2 {
+            assert!(
+                inbox
+                    .offer(&policy, event(&policy, revision), false, &mut visible)
+                    .unwrap()
+            );
+            inbox.last_capture_at = None;
+            let result = inbox
+                .capture_next(
+                    &policy,
+                    &source,
+                    &coordinator,
+                    &mut visible,
+                    &mut acknowledged,
+                )
+                .unwrap();
+            if revision == 1 {
+                assert!(matches!(result, CaptureOutcome::Captured(_)));
+            } else {
+                assert!(matches!(result, CaptureOutcome::DuplicatePixels));
+            }
+        }
+        inbox.retry_unstored();
+        assert!(
+            inbox
+                .offer(&policy, event(&policy, 3), false, &mut visible)
+                .unwrap()
+        );
+        inbox.last_capture_at = None;
+        assert!(matches!(
+            inbox
+                .capture_next(
+                    &policy,
+                    &source,
+                    &coordinator,
+                    &mut visible,
+                    &mut acknowledged
+                )
+                .unwrap(),
+            CaptureOutcome::Captured(_)
+        ));
     }
 
     #[test]

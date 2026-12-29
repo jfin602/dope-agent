@@ -21,7 +21,7 @@ use crate::screen_capture::ScreenSource;
 
 const PROOF_LIFETIME: Duration = Duration::from_secs(300);
 const FAILED_PROOF_COOLDOWN: Duration = Duration::from_secs(30);
-const BACKGROUND_PROBE_TIMEOUT: Duration = Duration::from_secs(8);
+const BACKGROUND_PROBE_TIMEOUT: Duration = Duration::from_secs(20);
 const BACKGROUND_IMAGE_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_COMMIT_FRAME_AGE: Duration = Duration::from_secs(25);
 const MAX_PROPOSAL_BYTES: usize = 1_024;
@@ -204,6 +204,9 @@ pub(crate) struct ObservationWorker {
 }
 
 impl ObservationWorker {
+    pub(crate) fn retry_unstored(&mut self) {
+        self.inbox.retry_unstored();
+    }
     pub(crate) fn new() -> Self {
         Self {
             inbox: ObservationInbox::new(),

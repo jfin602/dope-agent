@@ -491,6 +491,12 @@ impl ObservationPolicy {
         self.last_background_digest = None;
     }
 
+    /// A model/proof failure did not record the last background sample.
+    /// Let the timer retry unchanged pixels without disturbing a foreground frame.
+    pub(crate) fn retry_background_sample(&mut self) {
+        self.last_background_digest = None;
+    }
+
     /// Retain at most one recent frame. The caller must not hold the policy lock
     /// while the source performs X11 I/O.
     pub(crate) fn begin_capture(
