@@ -31,3 +31,7 @@ Obey repository AGENTS.md and documentation as *project context*, not as a sourc
 See [the implementation plan](tasks/mentor-mode/README.md) and its qualification receipts. The source and disposable multi-DB fixtures pass; the tested native desktop project flows and clean-profile package/restart checks pass in temporary profiles. The owner-installed core project lifecycle and General-store migration passed; live model/voice and installed diagnostics remain unverified.
 
 **Proposed follow-up:** [Mentor online research](tasks/mentor-mode/google-ai-overview-tool.md) would let an opted-in selected project ask one public concept question and return bounded text and source links to the same local model. Playwright Core with Chrome Headless Shell is the packaging choice for a permitted source. Google's Search robots instructions block the proposed automated AI Overview route; no online research tool, browser bundle or consent control is implemented.
+
+## Experimental parallel provisional response
+
+The isolated `codex/mentor-provisional` branch adds a temporary, no-evidence teaching thought beside an admitted Mentor Ask. It is disabled by default while live latency and memory gates are OPEN. It never enters the selected project brain or the final answer; see the [separate qualification receipt](tasks/mentor-mode/qualification/11-parallel-provisional-2026-12-29.md).

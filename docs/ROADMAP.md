@@ -93,3 +93,5 @@ Use one persistent per-user home at `~/.config/dope-agent/` for `config.env`, co
 Follow the feature-first [COURSE.md](COURSE.md) and [companion specification](COMPANIONS.md). The learner writes feature code one small exercise at a time. Source review and targeted checks establish implementation behavior; a live model/desktop acceptance run is a separate gate. Keep failures visible and avoid turning optional infrastructure into a precondition for the popup.
 
 Delayed acknowledgement maintenance keeps the existing MVP 4 scope: immediate Ask submission, a conditional two-second cue, and answer-priority speech. It does not advance the MVP 4.1 learner checkpoint or the physical voice acceptance gates; see [VOICE.md](VOICE.md).
+
+The isolated [parallel Mentor provisional experiment](tasks/mentor-mode/qualification/11-parallel-provisional-2026-12-29.md) is source/mock tested and disabled by default. Live answer-latency and memory gates remain OPEN; it does not advance the course or installed acceptance.

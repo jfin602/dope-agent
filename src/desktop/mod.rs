@@ -759,6 +759,49 @@ fn should_apply_progress(active_id: u64, result_id: u64, state: &str, cancelled:
     !cancelled && should_apply_result(active_id, result_id, state)
 }
 
+fn should_acknowledge(
+    active_id: u64,
+    request_id: u64,
+    state: &str,
+    voice_state: &str,
+    visible: bool,
+) -> bool {
+    visible && voice_state != "settling" && should_apply_result(active_id, request_id, state)
+}
+
+fn show_acknowledgement(
+    ui: &AssistantWindow,
+    generation: &AtomicU64,
+    request_id: u64,
+    acknowledgement: &acknowledgement::Acknowledgement,
+    sender: &std::sync::Weak<mpsc::SyncSender<SpeechWork>>,
+    provisional_pending: bool,
+) {
+    if provisional_pending
+        || !should_acknowledge(
+            generation.load(Ordering::Relaxed),
+            request_id,
+            &ui.get_inference_state(),
+            &ui.get_voice_state(),
+            ui.window().is_visible(),
+        )
+    {
+        return;
+    }
+    if acknowledgement.announce(std::time::Instant::now()) {
+        ui.set_request_progress(acknowledgement::TEXT.into());
+        if let Some(sender) = sender.upgrade() {
+            let _ = sender.try_send(SpeechWork::Acknowledge);
+        }
+    }
+}
+
+enum SpeechWork {
+    Acknowledge,
+    Provisional(String),
+    Answer(String),
+}
+
 fn speak_queued(
     receiver: mpsc::Receiver<SpeechWork>,
     config: crate::voice::VoiceConfig,
@@ -773,14 +816,20 @@ fn speak_queued(
         .as_ref()
         .filter(|turn| turn.request_id == request_id)
         .map(|turn| turn.acknowledgement.clone());
-    if let Some(acknowledgement) = acknowledgement {
-        acknowledgement.speak(config.output_device());
-    }
-    let mut first_error = None;
-    for (index, phrase) in receiver.into_iter().enumerate() {
-        if speech_cancelled.load(Ordering::Acquire) || first_error.is_some() {
-            continue;
-        }
+    drain_speech_queue(receiver, &speech_cancelled, |work, phrase_id| {
+        let phrase = match work {
+            SpeechWork::Acknowledge => {
+                return acknowledgement
+                    .as_ref()
+                    .map_or(Ok(()), |ack| ack.speak(config.output_device()));
+            }
+            SpeechWork::Provisional(text) => {
+                return acknowledgement
+                    .as_ref()
+                    .map_or(Ok(()), |ack| ack.speak_text(config.output_device(), &text));
+            }
+            SpeechWork::Answer(phrase) => phrase,
+        };
         let status_window = window.clone();
         let status_active = active.clone();
         let status_cancelled = speech_cancelled.clone();
@@ -1638,6 +1687,9 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
         ui.set_image_path("".into());
         ui.set_attachment_name("".into());
         let request_id = generation.fetch_add(2, Ordering::Relaxed).wrapping_add(2);
+        let mentor_provisional = crate::inference::provisional::ENABLED
+            && matches!(scope.id, BrainId::Project(_));
+        let provisional_pending = Arc::new(AtomicBool::new(mentor_provisional));
         if voice_id != 0 {
             *submit_active_voice.lock().unwrap() = Some(VoiceTurn {
                 request_id,
@@ -1667,17 +1719,26 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
         let result_pending_voice = submit_pending_voice.clone();
         let result_voice_state = submit_voice_state.clone();
         let result_voice_config = submit_voice_config.borrow().clone();
-        let spawn = spawn_ask(
-            || ui.set_request_progress(acknowledgement::TEXT.into()),
-            move || {
+        let (speech_sender, speech_receiver) = mpsc::sync_channel::<SpeechWork>(2);
+        let speech_sender = Arc::new(speech_sender);
+        // The timer holds only a weak sender, so it cannot keep a completed
+        // answer's speech worker waiting for a cue that never becomes due.
+        let timer_sender = Arc::downgrade(&speech_sender);
+        let worker_timer_sender = timer_sender.clone();
+        let worker_pending_provisional = Arc::clone(&provisional_pending);
+        let timer_acknowledgement = submit_active_voice.lock().unwrap().as_ref()
+            .filter(|turn| turn.request_id == request_id)
+            .map(|turn| turn.acknowledgement.clone());
+        let spawn = spawn_ask(move || {
                 let is_voice = voice_id != 0;
+                let stream_request = is_voice || mentor_provisional;
                 let read_path = (!read_path.trim().is_empty()).then_some(read_path);
                 let write_path = (!write_path.trim().is_empty()).then_some(write_path);
                 let image_path = (!image_path.trim().is_empty()).then_some(image_path);
                 let model = model_override.then_some(selected_model);
-                let request = if is_voice {
+                let request = if stream_request {
                     Request::ScopedAskStream {
-                        brain: scope.id,
+                        brain: scope.id.clone(),
                         epoch: scope.epoch,
                         turn_id: request_id,
                         prompt,
@@ -1689,7 +1750,7 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 } else {
                     Request::ScopedAsk {
-                        brain: scope.id,
+                        brain: scope.id.clone(),
                         epoch: scope.epoch,
                         prompt,
                         read_path,
@@ -1792,8 +1853,8 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
                 let mut speech_skipped = false;
                 let progress_window = worker_window.clone();
                 let progress_generation = result_generation.clone();
-                let result = if is_voice {
-                    crate::ipc::request_stream_with_status(&request, &mut approve, &mut |delta| {
+                let result = if stream_request {
+                    crate::ipc::request_stream_with_provisional(&request, &mut approve, &mut |delta| {
                         if cancelled
                             .as_ref()
                             .is_some_and(|flag| flag.load(Ordering::Acquire))
@@ -1802,10 +1863,9 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
                         }
                         if let Some(ack) = &acknowledgement { ack.stop(); }
                         provisional.push_str(delta);
-                        for phrase in phrases.push(delta) {
-                            acknowledgement.stop();
-                            if let Some(sender) = &speech_sender {
-                                let sent = sender.send(phrase).is_ok();
+                        if is_voice {
+                            for phrase in phrases.push(delta) {
+                                let sent = speech_sender.try_send(SpeechWork::Answer(phrase)).is_ok();
                                 queued_any |= sent;
                                 speech_skipped |= !sent;
                             }
@@ -1825,7 +1885,38 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
                             }
                         });
                         Ok(())
-                    }, &mut |_| Ok(()))
+                    }, &mut |thought| {
+                        worker_pending_provisional.store(false, Ordering::Release);
+                        let status_window = worker_window.clone();
+                        let status_generation = result_generation.clone();
+                        let status_scope = scope.clone();
+                        let status_ack = acknowledgement.clone();
+                        let status_sender = worker_timer_sender.clone();
+                        let thought = thought.map(str::to_owned);
+                        let _ = status_window.upgrade_in_event_loop(move |ui| {
+                            if !should_apply_result(status_generation.load(Ordering::Relaxed), request_id,
+                                &ui.get_inference_state()) || !projects::same_scope(&ui, &status_scope)
+                                || !ui.window().is_visible() { return; }
+                            match thought {
+                                Some(text) => {
+                                    if let Some(ack) = &status_ack {
+                                        if !ack.announce_provisional() { return; }
+                                        if let Some(sender) = status_sender.upgrade() {
+                                            let _ = sender.try_send(SpeechWork::Provisional(text.clone()));
+                                        }
+                                    }
+                                    ui.set_request_progress(format!("Temporary thought: {text}").into());
+                                }
+                                None => {
+                                    if let Some(ack) = &status_ack {
+                                        show_acknowledgement(&ui, &status_generation, request_id,
+                                            ack, &status_sender, false);
+                                    }
+                                }
+                            }
+                        });
+                        Ok(())
+                    })
                 } else {
                     crate::ipc::request_with_approval(&request, &mut approve)
                 };
@@ -1951,6 +2042,35 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
                     });
                 }
             });
+        if spawn.is_ok() && let Some(acknowledgement) = timer_acknowledgement {
+            let timer_window = weak_window.clone();
+            let timer_generation = generation.clone();
+            let timer_pending = Arc::clone(&provisional_pending);
+            let fallback_window = timer_window.clone();
+            let fallback_generation = timer_generation.clone();
+            let fallback_ack = acknowledgement.clone();
+            let fallback_sender = timer_sender.clone();
+            slint::Timer::single_shot(acknowledgement.remaining(), move || {
+                let Some(ui) = timer_window.upgrade() else {
+                    acknowledgement.stop();
+                    return;
+                };
+                show_acknowledgement(&ui, &timer_generation, request_id, &acknowledgement,
+                    &timer_sender, timer_pending.load(Ordering::Acquire));
+            });
+            if mentor_provisional {
+                slint::Timer::single_shot(crate::inference::provisional::DEADLINE
+                    + std::time::Duration::from_millis(100), move || {
+                    provisional_pending.store(false, Ordering::Release);
+                    if let Some(ui) = fallback_window.upgrade() {
+                        show_acknowledgement(&ui, &fallback_generation, request_id,
+                            &fallback_ack, &fallback_sender, false);
+                    } else {
+                        fallback_ack.stop();
+                    }
+                });
+            }
+        }
         if let Err(error) = spawn {
             if voice_id != 0 {
                 submit_active_voice.lock().unwrap().take();
@@ -2190,6 +2310,42 @@ mod tests {
         assert!(!should_apply_progress(2, 2, "approval", false));
         assert!(!should_apply_progress(2, 2, "success", false));
         assert!(!should_apply_progress(2, 2, "error", false));
+    }
+
+    #[test]
+    fn delayed_cue_requires_the_visible_active_processing_turn() {
+        assert!(should_acknowledge(2, 2, "processing", "thinking", true));
+        for state in ["approval", "error", "settling", "success", "idle"] {
+            assert!(!should_acknowledge(2, 2, state, "thinking", true));
+        }
+        assert!(!should_acknowledge(2, 2, "processing", "settling", true));
+        assert!(!should_acknowledge(2, 1, "processing", "thinking", true));
+        assert!(!should_acknowledge(2, 2, "processing", "thinking", false));
+    }
+
+    #[test]
+    fn cue_failure_does_not_poison_bounded_answer_queue() {
+        use super::{SpeechWork, drain_speech_queue};
+        use std::sync::{atomic::AtomicBool, mpsc};
+        let (sender, receiver) = mpsc::sync_channel(2);
+        sender.try_send(SpeechWork::Acknowledge).unwrap();
+        sender.try_send(SpeechWork::Answer("Four.".into())).unwrap();
+        drop(sender);
+        let mut events = Vec::new();
+        drain_speech_queue(receiver, &AtomicBool::new(false), |work, id| match work {
+            SpeechWork::Acknowledge => {
+                events.push("cue failed");
+                Err(io::Error::other("TTS unavailable"))
+            }
+            SpeechWork::Provisional(_) => unreachable!("No provisional work in this fixture"),
+            SpeechWork::Answer(text) => {
+                assert_eq!((id, text.as_str()), (1, "Four."));
+                events.push("answer played");
+                Ok(())
+            }
+        })
+        .unwrap();
+        assert_eq!(events, ["cue failed", "answer played"]);
     }
 
     #[test]

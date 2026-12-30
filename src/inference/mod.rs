@@ -5,6 +5,7 @@ mod image;
 // The screen timer and fixture path share one bounded interpretation worker.
 pub(crate) mod observation_worker;
 mod provider;
+pub(crate) mod provisional;
 mod recovery;
 mod request;
 mod stream;

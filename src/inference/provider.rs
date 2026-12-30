@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::io::{self, BufReader, Read};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub(super) fn list_models(endpoint: &str) -> io::Result<Vec<String>> {
     let mut url = reqwest::Url::parse(endpoint).map_err(io::Error::other)?;
@@ -103,7 +103,7 @@ fn loaded_instance_in(list: &Value, model: &str) -> bool {
 
 /// LM Studio's default local route can load an unloaded model on POST. Require
 /// an already loaded instance before this app sends a request to that route.
-fn require_loaded_default_model(endpoint: &str, body: &Value) -> io::Result<()> {
+fn require_loaded_default_model(endpoint: &str, body: &Value, timeout: Duration) -> io::Result<()> {
     // shortcut: custom LM Studio ports are not detected, extend this when
     // provider identity is available independently of the configured URL.
     if !matches!(
@@ -116,7 +116,7 @@ fn require_loaded_default_model(endpoint: &str, body: &Value) -> io::Result<()> 
         .as_str()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Model ID is missing"))?;
     let client = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(2))
+        .timeout(timeout.min(Duration::from_secs(2)))
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(io::Error::other)?;
@@ -272,12 +272,19 @@ pub(super) fn complete(
     timeout: Duration,
     transport: &mut TransportState,
 ) -> Result<ProviderReply, Box<dyn std::error::Error + Send + Sync>> {
+    let started = Instant::now();
+    let timeout = timeout.min(Duration::from_secs(120));
+    require_loaded_default_model(endpoint, body, timeout)?;
+    let remaining = timeout.saturating_sub(started.elapsed());
+    if remaining.is_zero() {
+        return Err(
+            io::Error::new(io::ErrorKind::TimedOut, "Model request deadline expired").into(),
+        );
+    }
     let client = reqwest::blocking::Client::builder()
-        .timeout(timeout.min(Duration::from_secs(120)))
+        .timeout(remaining)
         .redirect(reqwest::redirect::Policy::none())
         .build()?;
-
-    require_loaded_default_model(endpoint, body)?;
     *transport = TransportState::InFlight;
     let response = client.post(endpoint).json(body).send().map_err(|error| {
         if error.is_connect() {
@@ -407,7 +414,7 @@ pub(super) fn complete_stream(
         .build()?;
     let streaming_body = request_body(body, true, reasoning_effort);
     let request = client.post(endpoint).json(&streaming_body).build()?;
-    require_loaded_default_model(endpoint, &streaming_body)?;
+    require_loaded_default_model(endpoint, &streaming_body, controls.timeout)?;
     // The observation permission check belongs next to transport admission,
     // after JSON serialization and before the blocking HTTP call.
     if let Some(before_send) = controls.before_send.as_mut() {

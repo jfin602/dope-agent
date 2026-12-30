@@ -18,7 +18,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::config::AgentConfig;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use tracing::{info, warn};
 
@@ -1231,6 +1231,10 @@ fn handle_client(
                             image_path: image_path.as_deref().map(Path::new),
                         },
                         private,
+                        crate::inference::provisional::ENABLED
+                            && matches!(config.brains.status(), Ok((BrainId::Project(_), _, _, _)))
+                            && model.is_none()
+                            && image_path.is_none(),
                     );
                 }
             }
@@ -1330,6 +1334,7 @@ fn handle_client(
                             image_path: image_path.as_deref().map(Path::new),
                         },
                         false,
+                        false,
                     );
                 }
             }
@@ -1382,6 +1387,7 @@ fn handle_client(
                             ..Default::default()
                         },
                         true,
+                        false,
                     );
                 }
             }
@@ -1864,6 +1870,23 @@ fn stream_chunks(
     Ok(())
 }
 
+/// One serialized writer keeps provisional and main events in exact order.
+struct ParallelStream {
+    wire: UnixStream,
+    next: Cell<u64>,
+    turn_id: u64,
+}
+
+impl ParallelStream {
+    fn event(&mut self, event: StreamEvent) -> io::Result<()> {
+        stream_event(&mut self.wire, self.turn_id, &self.next, event)
+    }
+
+    fn chunks(&mut self, text: &str, final_text: bool) -> io::Result<()> {
+        stream_chunks(&mut self.wire, self.turn_id, &self.next, text, final_text)
+    }
+}
+
 fn stream_ask(
     stream: &mut UnixStream,
     config: &AgentConfig,
@@ -1871,13 +1894,94 @@ fn stream_ask(
     prompt: &str,
     selection: crate::inference::TurnSelection<'_>,
     private: bool,
+    provisional_enabled: bool,
 ) -> io::Result<()> {
-    let wire = RefCell::new(stream);
-    let next = Cell::new(0_u64);
+    let writer = Arc::new(Mutex::new(ParallelStream {
+        wire: stream.try_clone()?,
+        next: Cell::new(0),
+        turn_id,
+    }));
+    let closed = Arc::new(AtomicBool::new(false));
     let started = Instant::now();
     let first_answer = Cell::new(false);
-    let mut confirm = |summary: &str| approval(&mut wire.borrow_mut(), summary);
+    // Start the optional worker without awaiting capability discovery or its
+    // response. The admitted main Ask immediately takes the normal path below.
+    if provisional_enabled {
+        let config = config.clone();
+        let prompt = prompt.to_owned();
+        let writer = Arc::clone(&writer);
+        let closed = Arc::clone(&closed);
+        let _ = thread::Builder::new()
+            .name("mentor-provisional".into())
+            .spawn(move || {
+                let scope = config
+                    .brains
+                    .status()
+                    .ok()
+                    .map(|(id, _, epoch, _)| (id, epoch));
+                // Do not consume a slot while an earlier background request
+                // still owns the model. The main turn takes this lane first.
+                while !closed.load(Ordering::Acquire)
+                    && started.elapsed() < crate::inference::provisional::DEADLINE
+                    && !(crate::inference::turn_status(turn_id)
+                        == crate::protocol::TurnState::Active
+                        && config.reasoning.status().is_ok_and(|status| {
+                            status.lane == crate::inference::coordinator::LaneState::Interactive
+                        }))
+                {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                let result = if closed.load(Ordering::Acquire) {
+                    return;
+                } else {
+                    crate::inference::provisional::generate(&config, &prompt, started)
+                };
+                if closed.load(Ordering::Acquire)
+                    || crate::inference::turn_status(turn_id) != crate::protocol::TurnState::Active
+                {
+                    return;
+                }
+                let Ok((brain, epoch)) =
+                    config.brains.status().map(|(id, _, epoch, _)| (id, epoch))
+                else {
+                    return;
+                };
+                if scope.as_ref() != Some(&(brain, epoch)) {
+                    return;
+                }
+                let Ok(mut writer) = writer.lock() else {
+                    return;
+                };
+                if closed.load(Ordering::Acquire)
+                    || crate::inference::turn_status(turn_id) != crate::protocol::TurnState::Active
+                {
+                    return;
+                }
+                let event = match result {
+                    Ok(text) => {
+                        tracing::debug!(
+                            turn_id,
+                            elapsed_ms = started.elapsed().as_millis(),
+                            "First provisional text"
+                        );
+                        StreamEvent::Provisional { text }
+                    }
+                    Err(_) => StreamEvent::ProvisionalUnavailable,
+                };
+                let _ = writer.event(event);
+            });
+    }
+    let wire = RefCell::new(stream);
+    let mut confirm = |summary: &str| {
+        closed.store(true, Ordering::Release);
+        // Approval and event frames share the socket; keep each frame atomic.
+        let _writer = writer
+            .lock()
+            .map_err(|_| io::Error::other("Stream writer poisoned"))?;
+        approval(&mut wire.borrow_mut(), summary)
+    };
     let mut on_answer = |text: &str| {
+        closed.store(true, Ordering::Release);
         if !first_answer.replace(true) {
             tracing::debug!(
                 turn_id,
@@ -1885,7 +1989,10 @@ fn stream_ask(
                 "First classified answer delta"
             );
         }
-        stream_chunks(&mut wire.borrow_mut(), turn_id, &next, text, false)
+        writer
+            .lock()
+            .map_err(|_| io::Error::other("Stream writer poisoned"))?
+            .chunks(text, false)
     };
     let result = if private {
         crate::inference::ask_private_stream_outcome(
@@ -1907,52 +2014,38 @@ fn stream_ask(
             &mut on_answer,
         )
     };
+    closed.store(true, Ordering::Release);
     tracing::debug!(
         turn_id,
         elapsed_ms = started.elapsed().as_millis(),
         "Streaming agent turn settled"
     );
+    let mut writer = writer
+        .lock()
+        .map_err(|_| io::Error::other("Stream writer poisoned"))?;
     match result {
         Ok(reply) => {
             match crate::inference::deliver_ask_if_current(config, reply.authority_epoch, || {
                 if let Some(grant) = &config.terminal_grant {
                     return grant.with_current(&config.brains, || {
-                        stream_chunks(&mut wire.borrow_mut(), turn_id, &next, &reply.text, true)?;
-                        stream_event(
-                            &mut wire.borrow_mut(),
-                            turn_id,
-                            &next,
-                            StreamEvent::Complete,
-                        )
+                        writer.chunks(&reply.text, true)?;
+                        writer.event(StreamEvent::Complete)
                     });
                 }
-                stream_chunks(&mut wire.borrow_mut(), turn_id, &next, &reply.text, true)?;
-                stream_event(
-                    &mut wire.borrow_mut(),
-                    turn_id,
-                    &next,
-                    StreamEvent::Complete,
-                )
+                writer.chunks(&reply.text, true)?;
+                writer.event(StreamEvent::Complete)
             }) {
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => stream_event(
-                    &mut wire.borrow_mut(),
-                    turn_id,
-                    &next,
-                    StreamEvent::Error {
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {
+                    writer.event(StreamEvent::Error {
                         message: format!("Agent request cancelled: {error}"),
-                    },
-                ),
+                    })
+                }
                 result => result,
             }
         }
-        Err(error) => stream_event(
-            &mut wire.borrow_mut(),
-            turn_id,
-            &next,
-            StreamEvent::Error {
-                message: format!("Agent request failed: {error}"),
-            },
-        ),
+        Err(error) => writer.event(StreamEvent::Error {
+            message: format!("Agent request failed: {error}"),
+        }),
     }
 }
 
@@ -2217,13 +2310,21 @@ pub fn request_with_approval(
     request_at_with_approval(command, &socket_path()?, on_approval)
 }
 
-pub fn request_stream_with_status(
+/// Temporary Mentor events are delivered separately from answer deltas.
+pub fn request_stream_with_provisional(
     command: &Request,
     on_approval: &mut dyn FnMut(&str, &str) -> io::Result<bool>,
     on_delta: &mut dyn FnMut(&str) -> io::Result<()>,
-    on_status: &mut dyn FnMut(crate::protocol::ObservationPhase) -> io::Result<()>,
+    on_provisional: &mut dyn FnMut(Option<&str>) -> io::Result<()>,
 ) -> io::Result<Response> {
-    request_stream_at_with_status(command, &socket_path()?, on_approval, on_delta, on_status)
+    request_stream_at_with_events(
+        command,
+        &socket_path()?,
+        on_approval,
+        on_delta,
+        &mut |_| Ok(()),
+        on_provisional,
+    )
 }
 
 #[cfg(test)]
@@ -2236,12 +2337,26 @@ fn request_stream_at_with_approval(
     request_stream_at_with_status(command, path, on_approval, on_delta, &mut |_| Ok(()))
 }
 
+#[cfg(test)]
 fn request_stream_at_with_status(
     command: &Request,
     path: &Path,
     on_approval: &mut dyn FnMut(&str, &str) -> io::Result<bool>,
     on_delta: &mut dyn FnMut(&str) -> io::Result<()>,
     on_status: &mut dyn FnMut(crate::protocol::ObservationPhase) -> io::Result<()>,
+) -> io::Result<Response> {
+    request_stream_at_with_events(command, path, on_approval, on_delta, on_status, &mut |_| {
+        Ok(())
+    })
+}
+
+fn request_stream_at_with_events(
+    command: &Request,
+    path: &Path,
+    on_approval: &mut dyn FnMut(&str, &str) -> io::Result<bool>,
+    on_delta: &mut dyn FnMut(&str) -> io::Result<()>,
+    on_status: &mut dyn FnMut(crate::protocol::ObservationPhase) -> io::Result<()>,
+    on_provisional: &mut dyn FnMut(Option<&str>) -> io::Result<()>,
 ) -> io::Result<Response> {
     let turn_id = match command {
         Request::AskStream { turn_id, .. }
@@ -2299,6 +2414,8 @@ fn request_stream_at_with_status(
                 }
                 next = event_id;
                 match event {
+                    StreamEvent::Provisional { text } => on_provisional(Some(&text))?,
+                    StreamEvent::ProvisionalUnavailable => on_provisional(None)?,
                     StreamEvent::Delta { text } => on_delta(&text)?,
                     StreamEvent::Observation { phase, ack_id } => {
                         on_status(phase)?;
@@ -2550,6 +2667,374 @@ mod tests {
     fn mock_model_response(wire: &mut TcpStream, reply: serde_json::Value) {
         let reply = reply.to_string();
         write!(wire, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len()).unwrap();
+    }
+
+    // One admitted project lease feeds both requests. The provider holds each
+    // response independently so the fixture can prove actual overlap.
+    fn parallel_mentor_fixture(
+        final_first: bool,
+        main_error: bool,
+        cancel_before_provisional: bool,
+    ) {
+        use std::sync::mpsc;
+
+        let temp = tempfile::tempdir().unwrap();
+        let private = temp.path().join("private");
+        fs::create_dir(&private).unwrap();
+        fs::set_permissions(&private, fs::Permissions::from_mode(0o700)).unwrap();
+        let registry = Registry::new(private.join("dope-agent"));
+        let root = temp.path().join("workspace");
+        fs::create_dir(&root).unwrap();
+        let project = registry.create_existing("Lesson", &root).unwrap();
+        fs::write(root.join("private-note.txt"), "UNSEEN_FILE_MARKER").unwrap();
+        let other_root = temp.path().join("other-workspace");
+        fs::create_dir(&other_root).unwrap();
+        let other = registry.create_existing("Other", &other_root).unwrap();
+        ContextEngine::open_existing_at(&registry.database_path(&other.id).unwrap())
+            .unwrap()
+            .commit_exchange("OTHER_PROJECT_MARKER", "other answer", false)
+            .unwrap();
+        let model = TcpListener::bind("127.0.0.1:0").unwrap();
+        model.set_nonblocking(true).unwrap();
+        let endpoint = format!("http://{}/v1/chat/completions", model.local_addr().unwrap());
+        let main_release = Arc::new(AtomicBool::new(false));
+        let provisional_release = Arc::new(AtomicBool::new(false));
+        let (seen_tx, seen_rx) = mpsc::channel();
+        let main_gate = Arc::clone(&main_release);
+        let provisional_gate = Arc::clone(&provisional_release);
+        let provider = thread::spawn(move || {
+            let mut handlers = Vec::new();
+            let until = Instant::now() + Duration::from_secs(5);
+            while handlers.len() < 3 && Instant::now() < until {
+                let (mut wire, _) = match model.accept() {
+                    Ok(pair) => pair,
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(2));
+                        continue;
+                    }
+                    Err(error) => panic!("Mock accept: {error}"),
+                };
+                let seen = seen_tx.clone();
+                let main_gate = Arc::clone(&main_gate);
+                let provisional_gate = Arc::clone(&provisional_gate);
+                handlers.push(thread::spawn(move || {
+                    wire.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                    let mut reader = BufReader::new(wire.try_clone().unwrap());
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    let is_get = line.starts_with("GET ");
+                    let mut length = 0;
+                    loop {
+                        line.clear();
+                        reader.read_line(&mut line).unwrap();
+                        if line == "\r\n" { break; }
+                        if let Some((key, value)) = line.split_once(':')
+                            && key.eq_ignore_ascii_case("content-length") {
+                            length = value.trim().parse().unwrap();
+                        }
+                    }
+                    if is_get {
+                        // A slow capacity lookup must not hold the main POST.
+                        thread::sleep(Duration::from_millis(600));
+                        seen.send(("capacity", Instant::now(), serde_json::Value::Null)).unwrap();
+                        let body = serde_json::json!({"models":[{"key":"test-model","loaded_instances":[
+                            {"id":"test-model","config":{"parallel":2}}
+                        ]}]}).to_string();
+                        write!(wire, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+                        return;
+                    }
+                    let mut body = vec![0; length];
+                    reader.read_exact(&mut body).unwrap();
+                    let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                    let provisional = body["max_tokens"] == 80;
+                    let kind = if provisional { "provisional" } else { "main" };
+                    seen.send((kind, Instant::now(), body)).unwrap();
+                    let gate = if provisional { provisional_gate } else { main_gate };
+                    let until = Instant::now() + Duration::from_secs(5);
+                    while !gate.load(Ordering::Acquire) && Instant::now() < until {
+                        thread::sleep(Duration::from_millis(2));
+                    }
+                    assert!(gate.load(Ordering::Acquire), "Mock response was never released");
+                    if provisional {
+                        let body = serde_json::json!({"choices":[{"message":{"content":
+                            "What part of this question would you explore first?"},"finish_reason":"stop"}]}).to_string();
+                        write!(wire, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+                    } else if main_error {
+                        write!(wire, "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                    } else {
+                        let body = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Verified final.\"}}]}\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+                        write!(wire, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+                    }
+                }));
+            }
+            assert_eq!(
+                handlers.len(),
+                3,
+                "Both model calls and capacity lookup must arrive"
+            );
+            for handler in handlers {
+                handler.join().unwrap();
+            }
+        });
+        let mut config = Arc::try_unwrap(test_config()).ok().unwrap();
+        config.endpoint = endpoint;
+        config
+            .engine
+            .lock()
+            .unwrap()
+            .commit_exchange("GENERAL_BRAIN_MARKER", "general answer", false)
+            .unwrap();
+        let router = Arc::clone(&config.brains);
+        router.select_project(&registry, &project.id).unwrap();
+        let lease = router.admit().unwrap();
+        config.engine = Arc::clone(&lease.engine);
+        config
+            .engine
+            .lock()
+            .unwrap()
+            .commit_exchange("CURRENT_PROJECT_MARKER", "current answer", false)
+            .unwrap();
+        config.workspace_grant = lease.root_grant.clone();
+        config.memory_enabled = true;
+        let (mut server_wire, client_wire) = UnixStream::pair().unwrap();
+        client_wire
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let turn_id = if cancel_before_provisional {
+            86_003
+        } else if final_first {
+            86_002
+        } else if main_error {
+            86_004
+        } else {
+            86_001
+        };
+        let began = Instant::now();
+        let ask = thread::spawn(move || {
+            super::stream_ask(
+                &mut server_wire,
+                &config,
+                turn_id,
+                "How can I approach this borrowing question?",
+                crate::inference::TurnSelection::default(),
+                false,
+                true,
+            )
+        });
+        let mut bodies = Vec::new();
+        for _ in 0..3 {
+            bodies.push(seen_rx.recv_timeout(Duration::from_secs(5)).unwrap());
+        }
+        let main = bodies.iter().find(|(kind, _, _)| *kind == "main").unwrap();
+        let capacity = bodies
+            .iter()
+            .find(|(kind, _, _)| *kind == "capacity")
+            .unwrap();
+        let provisional = bodies
+            .iter()
+            .find(|(kind, _, _)| *kind == "provisional")
+            .unwrap();
+        assert!(main.1 < capacity.1, "Main POST waited for capacity lookup");
+        assert_eq!(provisional.2["messages"].as_array().unwrap().len(), 2);
+        assert!(provisional.2.get("tools").is_none());
+        assert!(
+            provisional.2["messages"][0]["content"]
+                .as_str()
+                .unwrap()
+                .contains("learner-first mentor")
+        );
+        assert!(
+            main.2.get("tools").is_some(),
+            "Main retained project permissions"
+        );
+        for marker in [
+            "GENERAL_BRAIN_MARKER",
+            "OTHER_PROJECT_MARKER",
+            "UNSEEN_FILE_MARKER",
+        ] {
+            assert!(!main.2.to_string().contains(marker));
+            assert!(!provisional.2.to_string().contains(marker));
+        }
+        assert!(!provisional.2.to_string().contains("CURRENT_PROJECT_MARKER"));
+        let mut events = Vec::new();
+        if cancel_before_provisional {
+            assert_eq!(
+                crate::inference::cancel_turn(turn_id),
+                crate::protocol::TurnState::CancelRequested
+            );
+        }
+        if final_first || cancel_before_provisional {
+            main_release.store(true, Ordering::Release);
+        } else {
+            provisional_release.store(true, Ordering::Release);
+        }
+        let client_wire = client_wire;
+        let first: Response = serde_json::from_slice(&read_frame(&client_wire).unwrap()).unwrap();
+        let first_event_ms = began.elapsed().as_millis();
+        let mut complete = matches!(
+            first,
+            Response::Stream {
+                event: StreamEvent::Complete | StreamEvent::Error { .. },
+                ..
+            }
+        );
+        events.push(first);
+        if !final_first && !cancel_before_provisional {
+            main_release.store(true, Ordering::Release);
+        }
+        while !complete {
+            let event: Response =
+                serde_json::from_slice(&read_frame(&client_wire).unwrap()).unwrap();
+            complete = matches!(
+                event,
+                Response::Stream {
+                    event: StreamEvent::Complete | StreamEvent::Error { .. },
+                    ..
+                }
+            );
+            events.push(event);
+        }
+        eprintln!(
+            "mock mentor: final_first={final_first} main_error={main_error} cancelled={cancel_before_provisional} first_event_ms={first_event_ms} terminal_ms={}",
+            began.elapsed().as_millis()
+        );
+        provisional_release.store(true, Ordering::Release);
+        ask.join().unwrap().unwrap();
+        provider.join().unwrap();
+        client_wire
+            .set_read_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
+        assert!(
+            read_frame(&client_wire).unwrap().is_empty(),
+            "Late provisional event escaped"
+        );
+        let provisional_events = events
+            .iter()
+            .filter(|event| {
+                matches!(
+                    event,
+                    Response::Stream {
+                        event: StreamEvent::Provisional { .. },
+                        ..
+                    }
+                )
+            })
+            .count();
+        assert_eq!(
+            provisional_events,
+            usize::from(!final_first && !cancel_before_provisional)
+        );
+        if main_error || cancel_before_provisional {
+            assert!(events.iter().any(|event| matches!(
+                event,
+                Response::Stream {
+                    event: StreamEvent::Error { .. },
+                    ..
+                }
+            )));
+            assert!(!events.iter().any(|event| matches!(
+                event,
+                Response::Stream {
+                    event: StreamEvent::FinalChunk { .. },
+                    ..
+                }
+            )));
+        } else {
+            assert!(events.iter().any(|event| matches!(event,
+                Response::Stream { event: StreamEvent::FinalChunk { text }, .. } if text == "Verified final.")));
+        }
+        let brain = lease.engine.lock().unwrap();
+        let exchanges = brain.recent_exchanges().unwrap();
+        assert_eq!(
+            exchanges.len(),
+            if main_error || cancel_before_provisional {
+                1
+            } else {
+                2
+            }
+        );
+        if !main_error && !cancel_before_provisional {
+            assert_eq!(exchanges.last().unwrap().answer, "Verified final.");
+        }
+    }
+
+    #[test]
+    fn mentor_provisional_and_main_overlap_with_separate_context() {
+        parallel_mentor_fixture(false, false, false);
+    }
+
+    #[test]
+    fn mentor_final_first_discards_late_provisional() {
+        parallel_mentor_fixture(true, false, false);
+    }
+
+    #[test]
+    fn mentor_main_failure_never_commits_provisional_as_an_answer() {
+        parallel_mentor_fixture(false, true, false);
+    }
+
+    #[test]
+    fn mentor_cancel_discards_late_provisional_and_final() {
+        parallel_mentor_fixture(false, false, true);
+    }
+
+    #[test]
+    fn client_keeps_provisional_status_out_of_canonical_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("provisional.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = thread::spawn(move || {
+            let (mut wire, _) = listener.accept().unwrap();
+            let _: Request = serde_json::from_slice(&read_frame(&wire).unwrap()).unwrap();
+            let next = Cell::new(0);
+            stream_event(
+                &mut wire,
+                99,
+                &next,
+                StreamEvent::Provisional {
+                    text: "What would you try?".into(),
+                },
+            )
+            .unwrap();
+            stream_event(
+                &mut wire,
+                99,
+                &next,
+                StreamEvent::FinalChunk {
+                    text: "Verified answer.".into(),
+                },
+            )
+            .unwrap();
+            stream_event(&mut wire, 99, &next, StreamEvent::Complete).unwrap();
+        });
+        let mut temporary = Vec::new();
+        let answer = super::request_stream_at_with_events(
+            &Request::AskStream {
+                turn_id: 99,
+                prompt: "question".into(),
+                read_path: None,
+                write_path: None,
+                model: None,
+                image_path: None,
+            },
+            &path,
+            &mut |_, _| Ok(false),
+            &mut |_| Ok(()),
+            &mut |_| Ok(()),
+            &mut |text| {
+                temporary.push(text.map(str::to_owned));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(temporary, [Some("What would you try?".into())]);
+        assert_eq!(
+            answer,
+            Response::Message {
+                text: "Verified answer.".into()
+            }
+        );
+        server.join().unwrap();
     }
 
     #[test]

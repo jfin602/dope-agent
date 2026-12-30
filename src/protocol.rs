@@ -540,6 +540,12 @@ impl SpeechRuntimeStatus {
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum StreamEvent {
+    /// Temporary Mentor thought, never part of the canonical answer.
+    Provisional {
+        text: String,
+    },
+    /// The client may use its existing acknowledgement if no thought arrived.
+    ProvisionalUnavailable,
     Delta {
         text: String,
     },

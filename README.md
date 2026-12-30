@@ -106,3 +106,5 @@ This formats source, checks and lints all targets, and runs tests. Use `cargo fm
 The learner writes the implementation. Planned features are not promises of current functionality.
 
 Desktop requests start immediately with a subtle processing status. After two seconds, a still-pending visible request may show “Got it. I’m working on that.” Voice requests may also speak it; an eligible answer phrase or final result suppresses or interrupts the cue. See [the voice contract](docs/VOICE.md) for timing and qualification limits.
+
+The isolated [parallel Mentor provisional response](docs/tasks/mentor-mode/qualification/11-parallel-provisional-2026-12-29.md) is disabled by default. Mock tests passed, while live-model latency, memory, audio and installed gates remain OPEN.
