@@ -87,7 +87,7 @@ pub(super) fn activate(window: u32) -> Result<()> {
     activate_at(window, 0)
 }
 
-/// Check the window manager's current focus before a hotkey changes it.
+/// Read focus before a hotkey raises the window, so a focused tap can hide it.
 pub(super) fn is_active(window: u32) -> Result<bool> {
     let (conn, screen) = x11rb::connect(None)?;
     let root = conn.setup().roots[screen].root;

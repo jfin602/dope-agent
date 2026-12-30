@@ -19,7 +19,6 @@ use crate::protocol::{
     ObservationPhase, ObservationScope, ObservationStatus, Request, Response, SpeechRuntimeStatus,
 };
 use crate::voice::VoiceConfig;
-use crate::voice_capture::ReleaseLatch;
 
 fn refresh_observed_status(window: slint::Weak<AssistantWindow>, endpoint: String) {
     let _ = std::thread::Builder::new()
@@ -377,8 +376,7 @@ pub(super) fn install(
     window: &AssistantWindow,
     voice_config: Rc<RefCell<Option<VoiceConfig>>>,
     hotkey_guard: Rc<RefCell<Option<hotkey::HotkeyGuard>>>,
-    hotkey_origin: Arc<AtomicBool>,
-    hotkey_release: Arc<Mutex<Option<ReleaseLatch>>>,
+    hotkey_origin: hotkey::HotkeyOrigin,
 ) {
     // Screen capture begins off in every daemon session. The status request
     // below refreshes the checkbox from the running daemon, never config.env.
@@ -419,12 +417,7 @@ pub(super) fn install(
         ui.set_voice_status("".into());
         hotkey_guard.borrow_mut().take();
         if let Some(binding) = enabled.then(|| config.hotkey()).flatten() {
-            match hotkey::start(
-                binding,
-                ui.as_weak(),
-                hotkey_origin.clone(),
-                hotkey_release.clone(),
-            ) {
+            match hotkey::start(binding, ui.as_weak(), hotkey_origin.clone()) {
                 Ok(guard) => *hotkey_guard.borrow_mut() = Some(guard),
                 Err(error) => {
                     ui.set_voice_status(format!("Voice hotkey unavailable: {error}").into());

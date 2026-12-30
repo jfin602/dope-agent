@@ -12,7 +12,7 @@ use std::sync::{
 };
 
 use crate::protocol::{BrainId, MemoryEntry, MemoryTarget, Request, Response, TurnState};
-use crate::voice_capture::{Capture, CaptureEvent, Phase, ReleaseLatch, VoiceState};
+use crate::voice_capture::{Capture, CaptureEvent, Phase, VoiceState};
 use crate::voice_phrases::Phrases;
 use crate::voice_playback;
 
@@ -949,8 +949,7 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
     let pending = Arc::new(Mutex::new(None::<mpsc::Sender<bool>>));
     let voice_state = Arc::new(Mutex::new(VoiceState::new()));
     let voice_capture = Rc::new(RefCell::new(None::<(u64, Capture)>));
-    let hotkey_origin = Arc::new(AtomicBool::new(false));
-    let hotkey_release = Arc::new(Mutex::new(None::<ReleaseLatch>));
+    let hotkey_origin: hotkey::HotkeyOrigin = Arc::new(Mutex::new(None));
     let pending_voice = Arc::new(AtomicU64::new(0));
     let voice_scope = Arc::new(Mutex::new(None::<(u64, projects::BrainScope)>));
     let queued_voice = Arc::new(Mutex::new(None::<(u64, String, projects::BrainScope)>));
@@ -977,7 +976,6 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
         voice_config.clone(),
         hotkey_guard.clone(),
         hotkey_origin.clone(),
-        hotkey_release.clone(),
     );
 
     let _activation_guard = match activation::start(window.as_weak())? {
@@ -995,7 +993,6 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
     let close_pending = pending.clone();
     let close_voice_state = voice_state.clone();
     let close_voice_capture = voice_capture.clone();
-    let close_hotkey_release = hotkey_release.clone();
     let close_queued_voice = queued_voice.clone();
     let close_pending_voice = pending_voice.clone();
     let close_voice_scope = voice_scope.clone();
@@ -1074,8 +1071,14 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
     let press_queued_voice = queued_voice.clone();
     let press_voice_scope = voice_scope.clone();
     let press_hotkey_origin = hotkey_origin.clone();
-    let press_hotkey_release = hotkey_release.clone();
     window.on_voice_press(move || {
+        let hotkey_press = press_hotkey_origin.lock().unwrap().clone();
+        if hotkey_press
+            .as_ref()
+            .is_some_and(|press| press.is_released())
+        {
+            return;
+        }
         let config = press_config.borrow();
         let Some(config) = config.as_ref() else {
             return;
@@ -1140,8 +1143,8 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
             },
         ) {
             Ok(capture) => {
-                if press_hotkey_origin.load(Ordering::Acquire) {
-                    *press_hotkey_release.lock().unwrap() = Some(capture.latch());
+                if let Some(press) = hotkey_press {
+                    press.attach_latch(capture.latch());
                 }
                 *press_capture.borrow_mut() = Some((id, capture));
             }
@@ -1159,9 +1162,7 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
     let release_pending_voice = pending_voice.clone();
     let release_queued_voice = queued_voice.clone();
     let release_voice_scope = voice_scope.clone();
-    let release_hotkey = hotkey_release.clone();
     window.on_voice_release(move || {
-        release_hotkey.lock().unwrap().take();
         let Some((id, capture)) = release_capture.borrow_mut().take() else {
             return;
         };
@@ -1260,7 +1261,6 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
     let cancel_window = window.as_weak();
     let cancel_state = voice_state.clone();
     let cancel_capture = voice_capture.clone();
-    let cancel_hotkey_release = hotkey_release.clone();
     let cancel_queued_voice = queued_voice.clone();
     let cancel_pending_voice = pending_voice.clone();
     let cancel_voice_scope = voice_scope.clone();
@@ -1268,8 +1268,6 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
     let cancel_pending = pending.clone();
     let cancel_ack = active_ack.clone();
     window.on_voice_cancel(move || {
-        if let Some(ack) = cancel_ack.borrow_mut().take() { ack.stop(); }
-        cancel_hotkey_release.lock().unwrap().take();
         let transcribing = {
             let mut state = cancel_state.lock().unwrap();
             let id = state.current_transcription();
@@ -2103,7 +2101,7 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
         .as_ref()
         .and_then(|config| config.hotkey())
     {
-        match hotkey::start(binding, window.as_weak(), hotkey_origin, hotkey_release) {
+        match hotkey::start(binding, window.as_weak(), hotkey_origin) {
             Ok(guard) => Some(guard),
             Err(error) => {
                 eprintln!("Voice hotkey unavailable: {error}");
