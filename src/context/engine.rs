@@ -17,6 +17,7 @@ use crate::config::AgentPaths;
 
 mod derived;
 mod diagnostic;
+mod project_source;
 pub(crate) use derived::{
     Attribution, ConsolidationSource, DerivedCandidate, DerivedKind, ObservationOrigin,
 };
@@ -25,7 +26,8 @@ use derived::{
 };
 pub(crate) use diagnostic::VerifiedDiagnostic;
 
-const VERSION: i64 = 10;
+const VERSION: i64 = 11;
+const PROJECT_SOURCE_PREVIOUS_VERSION: i64 = 10;
 const DIAGNOSTIC_PREVIOUS_VERSION: i64 = 9;
 const MAINTENANCE_VERSION: i64 = 8;
 const DERIVED_VERSION: i64 = 7;
@@ -276,7 +278,7 @@ impl ContextEngine {
         check_capabilities(&readonly)?;
         if !matches!(
             database_version(&readonly)?,
-            VERSION | DIAGNOSTIC_PREVIOUS_VERSION
+            VERSION | PROJECT_SOURCE_PREVIOUS_VERSION | DIAGNOSTIC_PREVIOUS_VERSION
         ) {
             return Err(invalid("Project brain needs a controlled schema upgrade"));
         }
@@ -349,23 +351,31 @@ impl ContextEngine {
                     upgrade_v7(&mut connection)?;
                     upgrade_v8(&mut connection)?;
                     upgrade_v9(&mut connection)?;
+                    upgrade_v10(&mut connection)?;
                 }
                 PREVIOUS_VERSION => {
                     upgrade_v6(&mut connection)?;
                     upgrade_v7(&mut connection)?;
                     upgrade_v8(&mut connection)?;
                     upgrade_v9(&mut connection)?;
+                    upgrade_v10(&mut connection)?;
                 }
                 DERIVED_VERSION => {
                     upgrade_v7(&mut connection)?;
                     upgrade_v8(&mut connection)?;
                     upgrade_v9(&mut connection)?;
+                    upgrade_v10(&mut connection)?;
                 }
                 MAINTENANCE_VERSION => {
                     upgrade_v8(&mut connection)?;
                     upgrade_v9(&mut connection)?;
+                    upgrade_v10(&mut connection)?;
                 }
-                DIAGNOSTIC_PREVIOUS_VERSION => upgrade_v9(&mut connection)?,
+                DIAGNOSTIC_PREVIOUS_VERSION => {
+                    upgrade_v9(&mut connection)?;
+                    upgrade_v10(&mut connection)?;
+                }
+                PROJECT_SOURCE_PREVIOUS_VERSION => upgrade_v10(&mut connection)?,
                 VERSION => {
                     if validate_v8_index(&connection).is_err() {
                         // The primary records were validated read-only above. A derived
@@ -924,6 +934,18 @@ impl ContextEngine {
                     provenance,
                 )
             }
+            "project_source" => {
+                let source = project_source::parse(&row.encoded)?;
+                (
+                    source.relative_path.clone(),
+                    String::new(),
+                    None,
+                    "project_document",
+                    "source_metadata".into(),
+                    "normal".into(),
+                    format!("Source revision {} at {}", row.revision, source.observed_at),
+                )
+            }
             "observation" | "episode" | "knowledge" | "task" => {
                 let (text, uncertainty, scope, provenance) =
                     owner_derived_description(&self.connection, row.id, &row.kind, &row.encoded)?;
@@ -968,7 +990,7 @@ impl ContextEngine {
         }
         let transaction = self.connection.transaction().map_err(db_error)?;
         let exists: bool = transaction.query_row(
-            "SELECT EXISTS(SELECT 1 FROM documents WHERE id = ?1 AND kind IN ('exchange', 'correction', 'diagnostic', 'observation', 'episode', 'knowledge', 'task'))",
+            "SELECT EXISTS(SELECT 1 FROM documents WHERE id = ?1 AND kind IN ('exchange', 'correction', 'diagnostic', 'project_source', 'observation', 'episode', 'knowledge', 'task'))",
             [id], |row| row.get(0)).map_err(db_error)?;
         if !exists {
             return Err(io::Error::new(
@@ -1461,6 +1483,7 @@ fn validate_existing(connection: &Connection) -> io::Result<()> {
             | DERIVED_VERSION
             | MAINTENANCE_VERSION
             | DIAGNOSTIC_PREVIOUS_VERSION
+            | PROJECT_SOURCE_PREVIOUS_VERSION
             | VERSION
     ) {
         return Err(invalid("Unsupported context database version"));
@@ -1468,9 +1491,15 @@ fn validate_existing(connection: &Connection) -> io::Result<()> {
     if version == EXCHANGE_VERSION {
         return validate_v1(connection);
     }
-    if matches!(version, VERSION | DIAGNOSTIC_PREVIOUS_VERSION) {
+    if matches!(
+        version,
+        VERSION | PROJECT_SOURCE_PREVIOUS_VERSION | DIAGNOSTIC_PREVIOUS_VERSION
+    ) {
         validate_v9_schema(connection)?;
         validate_documents(connection, true, true)?;
+        if version == VERSION {
+            project_source::validate_collection(connection)?;
+        }
         validate_derived(connection)?;
         validate_maintenance_sources(connection)?;
         return Ok(());
@@ -1535,7 +1564,9 @@ fn validate_documents(
     has_expiry: bool,
     allow_derived: bool,
 ) -> io::Result<()> {
-    let allow_diagnostic = database_version(connection)? == VERSION;
+    let version = database_version(connection)?;
+    let allow_diagnostic = version >= PROJECT_SOURCE_PREVIOUS_VERSION;
+    let allow_project_source = version == VERSION;
     let expiry = if has_expiry { ", expires_at" } else { "" };
     let mut rows = connection
         .prepare(&format!("SELECT id, kind, scope, source, revision, lifecycle, created_at, updated_at, tool_backed, payload{expiry} FROM documents"))
@@ -1589,6 +1620,25 @@ fn validate_documents(
                 return Err(invalid("Invalid diagnostic document metadata"));
             }
             diagnostic::parse(&payload)?;
+            continue;
+        }
+        if kind == "project_source" {
+            if !allow_project_source {
+                return Err(invalid("Project source requires the current schema"));
+            }
+            project_source::validate_document(
+                connection,
+                id,
+                &scope,
+                &source,
+                revision,
+                &lifecycle,
+                tool_backed,
+                &payload,
+                &created_at,
+                &updated_at,
+                &expires_at,
+            )?;
             continue;
         }
         if allow_derived
@@ -1909,6 +1959,27 @@ fn upgrade_v9(connection: &mut Connection) -> io::Result<()> {
 }
 
 fn upgrade_v9_steps(
+    connection: &mut Connection,
+    before_commit: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    validate_v9_index(connection)?;
+    let transaction = connection.transaction().map_err(db_error)?;
+    transaction
+        .execute_batch(&format!(
+            "PRAGMA user_version = {PROJECT_SOURCE_PREVIOUS_VERSION}"
+        ))
+        .map_err(db_error)?;
+    before_commit()?;
+    transaction.commit().map_err(db_error)
+}
+
+/// Version 11 admits bounded project-source metadata without rewriting any
+/// historical row. The marker and validation share one transaction.
+fn upgrade_v10(connection: &mut Connection) -> io::Result<()> {
+    upgrade_v10_steps(connection, || Ok(()))
+}
+
+fn upgrade_v10_steps(
     connection: &mut Connection,
     before_commit: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<()> {
@@ -2623,6 +2694,11 @@ mod tests {
         );
         upgrade_v9(&mut connection).unwrap();
         assert_eq!(primary_rows(&connection), before);
+        assert_eq!(
+            database_version(&connection).unwrap(),
+            PROJECT_SOURCE_PREVIOUS_VERSION
+        );
+        upgrade_v10(&mut connection).unwrap();
         assert_eq!(database_version(&connection).unwrap(), VERSION);
         let matches: i64 = connection
             .query_row(
@@ -2663,8 +2739,102 @@ mod tests {
         assert_eq!(primary_rows(&connection), before);
 
         upgrade_v9(&mut connection).unwrap();
+        assert_eq!(
+            database_version(&connection).unwrap(),
+            PROJECT_SOURCE_PREVIOUS_VERSION
+        );
+        upgrade_v10(&mut connection).unwrap();
         assert_eq!(database_version(&connection).unwrap(), VERSION);
         assert_eq!(primary_rows(&connection), before);
+    }
+
+    #[test]
+    fn v10_source_marker_upgrade_rolls_back_and_preserves_records() {
+        let mut connection = Connection::open_in_memory().unwrap();
+        create_schema_for_version(&mut connection, PROJECT_SOURCE_PREVIOUS_VERSION).unwrap();
+        let exchange =
+            serde_json::to_string(&ExchangePayload::new("owner note", "kept").unwrap()).unwrap();
+        connection.execute(
+            "INSERT INTO documents(id, kind, scope, source, revision, lifecycle, tool_backed, payload) VALUES (19, 'exchange', 'normal', 'user_turn', 1, 'active', 0, ?1)",
+            [exchange],
+        ).unwrap();
+        backfill_fts(&connection).unwrap();
+        let before = primary_rows(&connection);
+        assert!(
+            upgrade_v10_steps(&mut connection, || Err(io::Error::other(
+                "injected failure"
+            )))
+            .is_err()
+        );
+        assert_eq!(
+            database_version(&connection).unwrap(),
+            PROJECT_SOURCE_PREVIOUS_VERSION
+        );
+        assert_eq!(primary_rows(&connection), before);
+        upgrade_v10(&mut connection).unwrap();
+        assert_eq!(database_version(&connection).unwrap(), VERSION);
+        assert_eq!(primary_rows(&connection), before);
+        assert_eq!(
+            connection
+                .query_row(
+                    "SELECT count(*) FROM document_fts WHERE rowid = 19",
+                    [],
+                    |row| row.get::<_, i64>(0)
+                )
+                .unwrap(),
+            1
+        );
+        connection.execute(
+            "INSERT INTO documents(kind, scope, source, revision, lifecycle, tool_backed, payload) VALUES ('project_source', 'normal', 'project_document', 1, 'active', 0, '{}')",
+            [],
+        ).unwrap();
+        assert!(validate_existing(&connection).is_err());
+    }
+
+    #[test]
+    fn v10_general_and_separate_project_fixtures_keep_ids_and_payloads() {
+        let directory = private_dir();
+        for name in ["general.db", "project-a.db", "project-b.db"] {
+            let path = directory.path().join(name);
+            let mut engine = ContextEngine::open_at(&path).unwrap();
+            let original = engine
+                .commit_exchange("owner note", "original answer", false)
+                .unwrap();
+            engine.correct(original, 1, "owner correction").unwrap();
+            let source = engine
+                .commit_exchange("architecture cue", "separate answer", false)
+                .unwrap();
+            let candidate = DerivedCandidate {
+                kind: DerivedKind::Knowledge,
+                text: format!("{name} architecture"),
+                attribution: Attribution::UncertainInference,
+                origin: None,
+                sources: vec![(source, 1)],
+            };
+            engine
+                .commit_consolidation(engine.authority_epoch(), &candidate, None, None)
+                .unwrap();
+            let before = primary_rows(&engine.connection);
+            engine
+                .connection
+                .execute_batch(&format!(
+                    "PRAGMA user_version = {PROJECT_SOURCE_PREVIOUS_VERSION}"
+                ))
+                .unwrap();
+            drop(engine);
+            let backup = directory.path().join(format!("{name}.backup"));
+            fs::copy(&path, &backup).unwrap();
+            fs::set_permissions(&backup, fs::Permissions::from_mode(0o600)).unwrap();
+            let reopened = ContextEngine::open_at(&path).unwrap();
+            assert_eq!(database_version(&reopened.connection).unwrap(), VERSION);
+            assert_eq!(primary_rows(&reopened.connection), before);
+            assert_eq!(reopened.search_recall("correction", true).unwrap().len(), 1);
+            assert_eq!(
+                reopened.derived_recall("architecture", None).unwrap().len(),
+                1
+            );
+            assert!(!fs::read(&backup).unwrap().is_empty());
+        }
     }
 
     #[test]

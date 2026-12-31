@@ -853,10 +853,13 @@ pub(crate) fn grounded_ask_with_provenance(
             policy.validate(&lease)?;
             policy.storage_lease(config.memory_enabled, false).ok()
         };
-        let engine = config
+        let mut engine = config
             .engine
             .lock()
             .map_err(|_| io::Error::other("Context engine lock poisoned"))?;
+        if let Some(root) = &config.workspace_grant {
+            engine.recheck_project_sources(root)?;
+        }
         let projection = engine.project_activity(prompt, true)?;
         let derived = engine.derived_recall(
             prompt,
@@ -1100,10 +1103,13 @@ fn ask_selected_inner(
             None => {
                 // Project eligible source IDs while holding one short engine
                 // lock. No provider or approval work runs under this lock.
-                let engine = config
+                let mut engine = config
                     .engine
                     .lock()
                     .map_err(|_| io::Error::other("Context engine lock poisoned"))?;
+                if let Some(root) = &config.workspace_grant {
+                    engine.recheck_project_sources(root)?;
+                }
                 (
                     engine.project_activity(prompt, !tool_turn)?,
                     engine.recent_display_activity()?,
@@ -4127,6 +4133,79 @@ mod tests {
         let exchanges = config.engine.lock().unwrap().recent_exchanges().unwrap();
         assert_eq!(exchanges.len(), 2);
         assert!(!exchanges[0].tool_backed);
+    }
+
+    #[test]
+    fn project_prompt_rechecks_document_before_recalling_a_linked_fact() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let parent = temp.path().join(".config");
+        fs::create_dir(&parent).unwrap();
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+        let root = temp.path().join("source");
+        fs::create_dir(&root).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(root.join("README.md"), "architecture source revision one").unwrap();
+        let registry = crate::projects::Registry::new(parent.join("dope-agent"));
+        let project = registry.create_existing("Fixture", &root).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut config = test_config(&listener);
+        config
+            .brains
+            .select_project(&registry, &project.id)
+            .unwrap();
+        let lease = config.brains.admit().unwrap();
+        config.engine = lease.engine.clone();
+        config.workspace_grant = lease.root_grant.clone();
+        let source_grant = lease.root_grant.as_ref().unwrap();
+        let fact_text = "architecture uses the fixture worker";
+        let fact_id = {
+            let mut engine = config.engine.lock().unwrap();
+            let source = engine
+                .sync_project_document(source_grant, &project.id, "README.md")
+                .unwrap()
+                .unwrap();
+            let epoch = engine.authority_epoch();
+            engine
+                .commit_project_fact(source_grant, epoch, source, fact_text)
+                .unwrap()
+        };
+        let server = thread::spawn(move || {
+            for round in 0..2 {
+                let (mut wire, _) = listener.accept().unwrap();
+                let body = mock_request(&mut wire);
+                let request = body.to_string();
+                assert_eq!(request.contains(fact_text), round == 0, "{body}");
+                mock_response(&mut wire, "200 OK", &text_reply("acknowledged").to_string());
+            }
+        });
+        ask_selected_context_outcome(
+            &config,
+            "Explain architecture",
+            TurnSelection::default(),
+            &mut |_| Ok(false),
+        )
+        .unwrap();
+        fs::write(root.join("README.md"), "architecture source revision two").unwrap();
+        ask_selected_context_outcome(
+            &config,
+            "Explain architecture",
+            TurnSelection::default(),
+            &mut |_| Ok(false),
+        )
+        .unwrap();
+        server.join().unwrap();
+        assert_eq!(
+            config
+                .engine
+                .lock()
+                .unwrap()
+                .inspect_document(fact_id)
+                .unwrap()
+                .lifecycle,
+            "superseded"
+        );
     }
 
     #[test]

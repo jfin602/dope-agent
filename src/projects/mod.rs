@@ -400,7 +400,7 @@ pub(crate) fn validate_folder(folder: &str) -> io::Result<()> {
     Ok(())
 }
 
-fn valid_id(id: &str) -> bool {
+pub(crate) fn valid_id(id: &str) -> bool {
     id.len() == 32
         && id
             .bytes()

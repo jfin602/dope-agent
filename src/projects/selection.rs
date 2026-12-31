@@ -421,6 +421,10 @@ impl BrainRouter {
         let database = registry.database_path(id)?;
         ContextEngine::check_current_at(&database)?;
         let engine = Arc::new(Mutex::new(ContextEngine::open_existing_at(&database)?));
+        engine
+            .lock()
+            .map_err(|_| io::Error::other("Project brain poisoned"))?
+            .recheck_project_sources(&root_grant)?;
         // Prepare the exact terminal root before publishing either grant. A
         // missing host sandbox leaves reads usable, but a changed root does not.
         let terminal_root = SandboxRoot::open(&root_grant.root)?;
@@ -735,7 +739,7 @@ mod tests {
             .unwrap()
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 10);
+        assert_eq!(version, 11);
         assert_eq!(fs::read(&a_path).unwrap(), a_before);
     }
 

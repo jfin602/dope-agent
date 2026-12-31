@@ -560,6 +560,10 @@ fn eligible_source_bounded(
     }
     match kind.as_str() {
         "exchange" => Ok(source == "user_turn"),
+        "project_source" => {
+            Ok(source == "project_document"
+                && super::project_source::eligible(connection, &payload)?)
+        }
         "correction" => {
             let correction = parse_correction(id, &payload)?;
             let sql = format!("{LINEAGE_SQL} SELECT EXISTS(SELECT 1 FROM lineage WHERE id = ?2)");
@@ -926,6 +930,45 @@ fn collect_screen_roots(
 }
 
 impl ContextEngine {
+    /// Admit one unverified claim from a complete, still-current project
+    /// document. The producer supplies only bounded text; Rust fixes the
+    /// attribution and verifies the source edge inside the transaction.
+    #[allow(dead_code)] // Boundary 04 supplies the model-backed producer.
+    pub(crate) fn commit_project_fact(
+        &mut self,
+        root: &crate::projects::selection::RootGrant,
+        snapshot_epoch: u64,
+        source: (i64, i64),
+        text: &str,
+    ) -> io::Result<i64> {
+        self.recheck_project_sources(root)?;
+        if self.authority_epoch != snapshot_epoch
+            || !super::project_source::current_source(&self.connection, root, source.0, source.1)?
+        {
+            return Err(input("Project source changed before fact commit"));
+        }
+        let candidate = DerivedCandidate {
+            kind: DerivedKind::Knowledge,
+            text: text.into(),
+            attribution: Attribution::UncertainInference,
+            origin: None,
+            sources: vec![source],
+        };
+        let next_epoch = self
+            .authority_epoch
+            .checked_add(1)
+            .ok_or_else(|| invalid("Context epoch exhausted"))?;
+        let transaction = self.connection.transaction().map_err(db_error)?;
+        let id = insert_candidate(&transaction, &candidate, 1, None, None, None)?;
+        retain_derived(&transaction)?;
+        if !super::project_source::current_source(&transaction, root, source.0, source.1)? {
+            return Err(input("Project source changed during fact commit"));
+        }
+        transaction.commit().map_err(db_error)?;
+        self.authority_epoch = next_epoch;
+        Ok(id)
+    }
+
     /// Add a small, recent background record to every normal Ask snapshot.
     /// Compacted observations yield to their episode; clear, expiry, deletion
     /// and all source revisions are checked before any text reaches the model.

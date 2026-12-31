@@ -177,7 +177,7 @@ pub(crate) fn read_document(
     })
 }
 
-fn eligible_path(path: &str) -> bool {
+pub(crate) fn eligible_path(path: &str) -> bool {
     let mut count = 0;
     for component in Path::new(path).components() {
         let std::path::Component::Normal(name) = component else {
