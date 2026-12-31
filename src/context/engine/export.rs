@@ -223,12 +223,23 @@ impl ContextEngine {
 
 /// Prefix every source line as a Markdown quotation. The Idea Miner parser
 /// recognizes only an exact heading at column one, so source text cannot
-/// forge a new speaker. Long lines are wrapped for bounded excerpts.
+/// forge a new speaker. Control characters are shown as Unicode escapes;
+/// long lines are wrapped for bounded excerpts.
 fn quoted_lines(text: &str) -> Vec<String> {
     let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
     let mut result = Vec::new();
     for line in normalized.split('\n') {
-        let mut remaining = line.chars();
+        let visible: String = line
+            .chars()
+            .map(|character| {
+                if character.is_control() {
+                    format!("\\u{{{:04X}}}", character as u32)
+                } else {
+                    character.to_string()
+                }
+            })
+            .collect();
+        let mut remaining = visible.chars();
         let mut emitted = false;
         loop {
             let chunk: String = remaining.by_ref().take(MAX_SOURCE_LINE_CHARS).collect();
@@ -583,5 +594,13 @@ mod tests {
         assert!(gap.markdown.contains("Chat completeness: incomplete"));
         assert!(gap.markdown.contains("Export completeness: partial"));
         assert!(gap.markdown.contains("Known unsaved gaps: 2"));
+    }
+
+    #[test]
+    fn control_characters_are_visible_without_creating_speaker_lines() {
+        assert_eq!(
+            quoted_lines("one\0two\t## User"),
+            vec!["> one\\u{0000}two\\u{0009}## User"]
+        );
     }
 }

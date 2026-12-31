@@ -1,6 +1,6 @@
 # Future execution prompt — chats and transcripts
 
-**Prepared prompt, not authorization to implement.** Run this only after the owner explicitly asks to execute this orchestrator or its named boundaries. The request that created this stack authorized documentation only. Do not treat it as consent to alter the real agent home, project brains, installed service, devices, loaded model, Idea Miner projects, deployment or network remote.
+**Execution status, 2026-12-31:** the owner separately authorized this whole stack in the attached execution prompt. Boundaries 01–07 have source/fixture receipts; overall qualification remains PARTIAL while native/live/installed tiers are open. The original preparation request authorized documentation only. Do not treat it as consent to alter the real agent home, project brains, installed service, devices, loaded model, Idea Miner projects, deployment or network remote.
 
 ## Mission
 

@@ -136,7 +136,8 @@ fn export_chunk(markdown: &str, offset: usize) -> io::Result<Response> {
             "Invalid export chunk offset",
         ));
     }
-    let mut end = (offset + 1024).min(markdown.len());
+    // Keep even worst-case JSON escaping below the 4 KiB owner IPC frame.
+    let mut end = (offset + 512).min(markdown.len());
     while !markdown.is_char_boundary(end) {
         end -= 1;
     }
@@ -4154,6 +4155,13 @@ mod tests {
             self.stop.store(true, Ordering::Relaxed);
             self.thread.take().unwrap().join().unwrap();
         }
+    }
+
+    #[test]
+    fn export_preview_chunk_fits_the_owner_ipc_frame_after_json_escaping() {
+        let source = "\0".repeat(2048);
+        let chunk = super::export_chunk(&source, 0).unwrap();
+        assert!(serde_json::to_vec(&chunk).unwrap().len() < MAX_FRAME_BYTES);
     }
 
     #[test]

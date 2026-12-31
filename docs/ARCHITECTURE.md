@@ -2,7 +2,7 @@
 
 This document separates observed source behavior, the immediate desktop MVP, and later extensions. See [ROADMAP.md](ROADMAP.md) for milestone gates and [COURSE.md](COURSE.md) for learner exercises.
 
-**Planned chat follow-up:** [CHATS.md](CHATS.md) adds user-created conversations and exportable completed transcripts within each existing brain database. The current source has no chat IDs or management/export IPC. The [ordered stack](tasks/chats/README.md) will add brain-and-chat leases to Ask, voice, approvals and commits, chat-filtered snapshots, owner controls and a previewable Markdown exporter without a second store. Source implementation and installed acceptance are separate later gates.
+**Chat follow-up in isolated source:** [CHATS.md](CHATS.md) defines user-created conversations and exportable completed transcripts within each existing brain database. The [ordered stack](tasks/chats/README.md) has added brain-and-chat leases to Ask and finalized voice, chat-filtered snapshots, owner controls and a previewable Markdown exporter without a second store. Source/fixture checks passed; loaded-model, physical voice, owner-profile and installed acceptance remain open.
 
 **Current project-knowledge branch:** One `ContextEngine` implementation now holds source metadata and cited derived facts in each selected project's physical brain. `src/projects/docs.rs` bounds secure document discovery; `src/inference/project_knowledge.rs` schedules lower-priority extraction; `src/projects/selection.rs` binds the brain, root and epoch; `src/desktop/projects.rs` presents confirmed status. Selection prepares Terminal Diagnostics only after OS sandbox preflight, while each command still needs exact approval. [Integrated qualification](tasks/mentor-mode/project-knowledge/qualification/06-integrated.md) separates source, local sandbox and disposable Slint evidence from live-model and installed gates. The table below retains historical MVP 1 components where named.
 
@@ -47,7 +47,7 @@ existing daemon ---- bounded context ---- local model provider
 
 Slint owns rendering and the event loop; Rust owns callbacks, client lifecycle, IPC and narrow native window behavior. The desktop client, Slint markup and build integration are implemented. The existing CLI and daemon stay intact.
 
-The current GUI hosts input and model responses in the same window without a chat selector. The planned Slint management view adds optional chat navigation while keeping a compact current-chat indicator during ordinary use. Hiding it does not reset daemon memory or cancel an in-flight request. A worker calls blocking `ipc::request_with_approval`; the UI accepts its result only for the current request ID. Processing prevents another submission and errors return the input to a usable state.
+The source GUI hosts input and model responses in the same window with optional chat navigation, a compact current-chat indicator and an export preview. Hiding it does not reset daemon memory or cancel an in-flight request. A worker calls blocking `ipc::request_with_approval`; the UI accepts its result only for the current request ID. Processing prevents another submission and errors return the input to a usable state.
 
 ### Window behavior contract — Mint/Cinnamon/X11
 

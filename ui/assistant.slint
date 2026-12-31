@@ -1521,7 +1521,7 @@ export component AssistantWindow inherits Window {
                 if root.private-chat-active: NamedButton { text: "Close private"; enabled: !root.chats-busy && root.inference-state != "processing" && root.inference-state != "approval"; clicked => { root.chat-action("close-private"); } }
             }
             ScrollView {
-                height: 130px;
+                height: 90px;
                 VerticalLayout {
                     width: parent.width - 8px; spacing: 3px;
                     for row in root.chat-rows: Rectangle {
@@ -1546,6 +1546,7 @@ export component AssistantWindow inherits Window {
                     NamedButton { text: "Switch"; enabled: !root.chats-busy && root.chat-selected-id != root.active-chat-id && root.inference-state != "processing" && root.inference-state != "approval" && root.inference-state != "settling"; clicked => { root.chat-action("select"); } }
                     NamedButton { text: root.chat-selected-archived ? "Unarchive" : "Archive"; enabled: !root.chats-busy && root.chat-selected-id == root.active-chat-id; clicked => { root.chat-action("archive"); } }
                     NamedButton { text: "Delete"; enabled: !root.chats-busy && root.chat-selected-id == root.active-chat-id; clicked => { root.chat-confirming = true; } }
+                    NamedButton { text: "Export..."; enabled: !root.chats-busy; clicked => { root.chat-export-open = true; root.chat-export-ready = false; root.chat-export-preview = ""; } }
                 }
                 HorizontalLayout {
                     height: 28px; spacing: 5px;
@@ -1589,7 +1590,6 @@ export component AssistantWindow inherits Window {
                 }
             }
             NamedButton { text: "More turns"; enabled: !root.chats-busy && root.chat-turn-before != ""; clicked => { root.chat-action("more-turns"); } }
-            NamedButton { text: "Export selected chat"; enabled: !root.chats-busy && root.chat-selected-id != ""; clicked => { root.chat-export-open = true; root.chat-export-ready = false; root.chat-export-preview = ""; } }
         }
         if root.chat-export-open: VerticalLayout {
             x: 10px; y: 8px; width: parent.width - 20px; height: parent.height - 16px; spacing: 7px;
