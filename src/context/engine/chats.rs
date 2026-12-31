@@ -1,0 +1,200 @@
+//! Chat identity within one context-engine brain.
+//!
+//! Membership points to authoritative exchange documents. It never copies
+//! request or answer text, so migration and later deletion have one source of
+//! truth for payloads, provenance and search eligibility.
+
+use std::io;
+
+use rusqlite::{Connection, OptionalExtension, params};
+
+use super::{CHAT_SCHEMA, ContextEngine, VERSION, db_error, input, invalid};
+
+const MAX_CHATS: i64 = 64;
+const MAX_TITLE_BYTES: usize = 256;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ChatInfo {
+    pub(crate) id: String,
+    pub(crate) title: String,
+    pub(crate) created_at: String,
+    pub(crate) updated_at: String,
+    pub(crate) archived: bool,
+    pub(crate) use_saved_memory: bool,
+    pub(crate) completeness: String,
+}
+
+impl ContextEngine {
+    /// Return the selected chat and its database epoch. The router will add
+    /// its brain identity before a client can use this as a request lease.
+    pub(crate) fn active_chat(&self) -> io::Result<(ChatInfo, i64)> {
+        self.connection
+            .query_row(
+                "SELECT c.id, c.title, c.created_at, c.updated_at, c.archived, c.use_saved_memory, c.completeness, s.epoch FROM chat_state s JOIN chats c ON c.id = s.active_chat_id WHERE s.id = 1",
+                [],
+                |row| Ok((chat_row(row)?, row.get(7)?)),
+            )
+            .map_err(db_error)
+    }
+
+    /// Bound owner-facing metadata reads even if a store is malformed.
+    pub(crate) fn list_chats(&self) -> io::Result<Vec<ChatInfo>> {
+        let mut statement = self.connection.prepare(
+            "SELECT id, title, created_at, updated_at, archived, use_saved_memory, completeness FROM chats ORDER BY archived, updated_at DESC, id LIMIT 65",
+        ).map_err(db_error)?;
+        let chats = statement
+            .query_map([], chat_row)
+            .map_err(db_error)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(db_error)?;
+        if chats.len() as i64 > MAX_CHATS {
+            return Err(invalid("Chat count exceeds the limit"));
+        }
+        Ok(chats)
+    }
+
+    /// Create metadata only. Boundary 02 will own switching and turn leases.
+    pub(crate) fn create_chat(&mut self, title: &str) -> io::Result<ChatInfo> {
+        validate_title(title)?;
+        self.ensure_private()?;
+        let transaction = self.connection.transaction().map_err(db_error)?;
+        let count: i64 = transaction
+            .query_row("SELECT count(*) FROM chats", [], |row| row.get(0))
+            .map_err(db_error)?;
+        if count >= MAX_CHATS {
+            return Err(input("Chat limit reached"));
+        }
+        let id: String = transaction
+            .query_row("SELECT lower(hex(randomblob(16)))", [], |row| row.get(0))
+            .map_err(db_error)?;
+        transaction
+            .execute(
+                "INSERT INTO chats(id, title, completeness) VALUES (?1, ?2, 'complete')",
+                params![id, title],
+            )
+            .map_err(db_error)?;
+        let info = transaction.query_row(
+            "SELECT id, title, created_at, updated_at, archived, use_saved_memory, completeness FROM chats WHERE id = ?1",
+            [&id],
+            chat_row,
+        ).map_err(db_error)?;
+        transaction.commit().map_err(db_error)?;
+        Ok(info)
+    }
+
+    pub(crate) fn inspect_chat(&self, id: &str) -> io::Result<Option<ChatInfo>> {
+        self.connection.query_row(
+            "SELECT id, title, created_at, updated_at, archived, use_saved_memory, completeness FROM chats WHERE id = ?1",
+            [id],
+            chat_row,
+        ).optional().map_err(db_error)
+    }
+}
+
+fn chat_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChatInfo> {
+    Ok(ChatInfo {
+        id: row.get(0)?,
+        title: row.get(1)?,
+        created_at: row.get(2)?,
+        updated_at: row.get(3)?,
+        archived: row.get::<_, i64>(4)? != 0,
+        use_saved_memory: row.get::<_, i64>(5)? != 0,
+        completeness: row.get(6)?,
+    })
+}
+
+fn validate_title(title: &str) -> io::Result<()> {
+    if title.trim().is_empty() || title.len() > MAX_TITLE_BYTES {
+        return Err(input("Chat title must be 1-256 nonblank bytes"));
+    }
+    Ok(())
+}
+
+/// Called only inside schema creation or migration transactions. Existing
+/// eligible exchanges are assigned once in ID order; absent old turns are not
+/// invented. Their prior pruning cannot be proven, so the label stays honest.
+pub(super) fn initialize_chat(connection: &Connection, migrated: bool) -> io::Result<()> {
+    connection.execute_batch(CHAT_SCHEMA).map_err(db_error)?;
+    let surviving_exchanges: i64 = connection.query_row(
+        "SELECT count(*) FROM documents WHERE kind = 'exchange' AND scope = 'normal' AND source = 'user_turn' AND lifecycle IN ('active', 'superseded')",
+        [], |row| row.get(0),
+    ).map_err(db_error)?;
+    let has_earlier_history = migrated && surviving_exchanges > 0;
+    let id: String = connection
+        .query_row("SELECT lower(hex(randomblob(16)))", [], |row| row.get(0))
+        .map_err(db_error)?;
+    let title = if has_earlier_history {
+        "Earlier conversation"
+    } else {
+        "New chat"
+    };
+    let completeness = if has_earlier_history {
+        "legacy_unknown"
+    } else {
+        "complete"
+    };
+    connection
+        .execute(
+            "INSERT INTO chats(id, title, completeness) VALUES (?1, ?2, ?3)",
+            params![id, title, completeness],
+        )
+        .map_err(db_error)?;
+    connection
+        .execute(
+            "INSERT INTO chat_state(id, active_chat_id, epoch) VALUES (1, ?1, 1)",
+            [&id],
+        )
+        .map_err(db_error)?;
+    if has_earlier_history {
+        connection.execute(
+            "INSERT INTO chat_exchanges(exchange_id, chat_id) SELECT id, ?1 FROM documents WHERE kind = 'exchange' AND scope = 'normal' AND source = 'user_turn' AND lifecycle IN ('active', 'superseded') ORDER BY id",
+            [&id],
+        ).map_err(db_error)?;
+    }
+    Ok(())
+}
+
+/// Validate every membership against the document kind and one-chat rule.
+/// SQLite's foreign-key check covers missing parents; the equality check also
+/// catches eligible exchanges silently left outside every transcript.
+pub(super) fn validate_chats(connection: &Connection) -> io::Result<()> {
+    if super::database_version(connection)? != VERSION {
+        return Err(invalid("Chat schema version mismatch"));
+    }
+    let count: i64 = connection
+        .query_row("SELECT count(*) FROM chats", [], |row| row.get(0))
+        .map_err(db_error)?;
+    if !(1..=MAX_CHATS).contains(&count) {
+        return Err(invalid("Invalid chat count"));
+    }
+    let state_count: i64 = connection.query_row(
+        "SELECT count(*) FROM chat_state s JOIN chats c ON c.id = s.active_chat_id WHERE s.id = 1 AND s.epoch > 0",
+        [], |row| row.get(0),
+    ).map_err(db_error)?;
+    let all_states: i64 = connection
+        .query_row("SELECT count(*) FROM chat_state", [], |row| row.get(0))
+        .map_err(db_error)?;
+    if state_count != 1 || all_states != 1 {
+        return Err(invalid("Invalid active chat state"));
+    }
+    let invalid_memberships: i64 = connection.query_row(
+        "SELECT count(*) FROM chat_exchanges m LEFT JOIN documents d ON d.id = m.exchange_id LEFT JOIN chats c ON c.id = m.chat_id WHERE d.id IS NULL OR c.id IS NULL OR d.kind != 'exchange' OR d.scope != 'normal' OR d.source != 'user_turn' OR d.lifecycle NOT IN ('active', 'superseded')",
+        [], |row| row.get(0),
+    ).map_err(db_error)?;
+    let missing: i64 = connection.query_row(
+        "SELECT count(*) FROM documents d LEFT JOIN chat_exchanges m ON m.exchange_id = d.id WHERE d.kind = 'exchange' AND d.scope = 'normal' AND d.source = 'user_turn' AND d.lifecycle IN ('active', 'superseded') AND m.exchange_id IS NULL",
+        [], |row| row.get(0),
+    ).map_err(db_error)?;
+    if invalid_memberships != 0 || missing != 0 {
+        return Err(invalid("Invalid exchange-chat membership"));
+    }
+    let broken_fk: i64 = connection
+        .query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |row| {
+            row.get(0)
+        })
+        .map_err(db_error)?;
+    if broken_fk != 0 {
+        return Err(invalid("Invalid chat foreign key"));
+    }
+    Ok(())
+}

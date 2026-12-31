@@ -3154,6 +3154,10 @@ mod tests {
             .connection
             .execute("DELETE FROM derived_fts WHERE rowid = ?1", [claim])
             .unwrap();
+        engine
+            .connection
+            .execute_batch("DROP TABLE chat_exchanges; DROP TABLE chat_state; DROP TABLE chats")
+            .unwrap();
         // Recreate the exact older document table before exercising the v7
         // upgrade. A version number alone cannot describe a v9 table.
         engine

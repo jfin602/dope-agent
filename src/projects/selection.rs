@@ -871,7 +871,7 @@ mod tests {
         let b_path = registry.database_path(&b.id).unwrap();
         let a_before = fs::read(&a_path).unwrap();
         let connection = rusqlite::Connection::open(&b_path).unwrap();
-        connection.execute_batch("PRAGMA user_version = 9").unwrap();
+        connection.execute_batch("DROP TABLE chat_exchanges; DROP TABLE chat_state; DROP TABLE chats; PRAGMA user_version = 9").unwrap();
         drop(connection);
 
         router.select_project(&registry, &b.id).unwrap();
@@ -892,7 +892,7 @@ mod tests {
             .unwrap()
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 11);
+        assert_eq!(version, 12);
         assert_eq!(fs::read(&a_path).unwrap(), a_before);
     }
 

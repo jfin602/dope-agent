@@ -7,10 +7,11 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io;
+use std::ops::Deref;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
-use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, Savepoint, Transaction, params};
 use serde::{Deserialize, Serialize};
 
 use crate::config::AgentPaths;
@@ -18,6 +19,9 @@ use crate::config::AgentPaths;
 mod derived;
 mod diagnostic;
 mod project_source;
+// Boundary 01 adds narrow owner operations before IPC wiring in boundary 02.
+#[allow(dead_code)]
+mod chats;
 pub(crate) use derived::{
     Attribution, ConsolidationSource, DerivedCandidate, DerivedKind, ObservationOrigin, ProjectFact,
 };
@@ -26,7 +30,8 @@ use derived::{
 };
 pub(crate) use diagnostic::VerifiedDiagnostic;
 
-const VERSION: i64 = 11;
+const VERSION: i64 = 12;
+const CHAT_PREVIOUS_VERSION: i64 = 11;
 const PROJECT_SOURCE_PREVIOUS_VERSION: i64 = 10;
 const DIAGNOSTIC_PREVIOUS_VERSION: i64 = 9;
 const MAINTENANCE_VERSION: i64 = 8;
@@ -78,6 +83,12 @@ CREATE VIRTUAL TABLE derived_fts USING fts5(text, tokenize='unicode61')";
 /// A consumed source revision remains consumed after its generated claim is
 /// forgotten. This is bounded bookkeeping in the same authoritative store.
 const MAINTENANCE_SCHEMA: &str = "CREATE TABLE maintenance_sources (source_id INTEGER NOT NULL CHECK(source_id > 0), source_revision INTEGER NOT NULL CHECK(source_revision > 0), PRIMARY KEY(source_id, source_revision))";
+// A chat groups existing exchange rows. Payloads and provenance stay in
+// documents; ON DELETE CASCADE removes membership with an exchange or chat.
+const CHAT_SCHEMA: &str = "CREATE TABLE chats (id TEXT PRIMARY KEY CHECK(length(id) = 32 AND id NOT GLOB '*[^0-9a-f]*'), title TEXT NOT NULL CHECK(length(CAST(title AS BLOB)) BETWEEN 1 AND 256), created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')), updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')), archived INTEGER NOT NULL DEFAULT 0 CHECK(archived IN (0, 1)), use_saved_memory INTEGER NOT NULL DEFAULT 1 CHECK(use_saved_memory IN (0, 1)), completeness TEXT NOT NULL CHECK(completeness IN ('complete', 'legacy_unknown')));\
+CREATE TABLE chat_state (id INTEGER PRIMARY KEY CHECK(id = 1), active_chat_id TEXT NOT NULL REFERENCES chats(id), epoch INTEGER NOT NULL CHECK(epoch > 0));\
+CREATE TABLE chat_exchanges (exchange_id INTEGER PRIMARY KEY REFERENCES documents(id) ON DELETE CASCADE, chat_id TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE);\
+CREATE INDEX chat_exchanges_chat_id ON chat_exchanges(chat_id, exchange_id)";
 const MAX_REQUEST_BYTES: usize = 4096;
 const MAX_ANSWER_BYTES: usize = 32 * 1024;
 const MAX_CORRECTION_BYTES: usize = 2048;
@@ -104,6 +115,42 @@ const LINEAGE_SQL: &str = "WITH RECURSIVE lineage(id) AS (\
  AND c.source = 'user_correction' AND c.revision > 1 AND c.lifecycle IN ('active', 'superseded') \
  AND (c.expires_at IS NULL OR (strftime('%Y-%m-%dT%H:%M:%fZ', c.expires_at) = c.expires_at \
  AND c.expires_at > ?1))) ";
+
+/// Standalone fixture upgrades use an ordinary transaction, preserving the
+/// existing byte-for-byte rollback contract. During a multi-version open the
+/// outer savepoint owns the file rollback and each step nests beneath it.
+enum MigrationTransaction<'a> {
+    Outer(Transaction<'a>),
+    Nested(Savepoint<'a>),
+}
+
+impl<'a> MigrationTransaction<'a> {
+    fn begin(connection: &'a mut Connection) -> rusqlite::Result<Self> {
+        if connection.is_autocommit() {
+            connection.transaction().map(Self::Outer)
+        } else {
+            connection.savepoint().map(Self::Nested)
+        }
+    }
+
+    fn commit(self) -> rusqlite::Result<()> {
+        match self {
+            Self::Outer(transaction) => transaction.commit(),
+            Self::Nested(savepoint) => savepoint.commit(),
+        }
+    }
+}
+
+impl Deref for MigrationTransaction<'_> {
+    type Target = Connection;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Outer(transaction) => transaction,
+            Self::Nested(savepoint) => savepoint,
+        }
+    }
+}
 
 /// Legacy v1 IDs are imported unchanged. AUTOINCREMENT prevents their reuse
 /// after an owner deletes the highest migrated document.
@@ -235,6 +282,9 @@ impl ContextEngine {
     pub(crate) fn transient() -> io::Result<Self> {
         let mut connection = Connection::open_in_memory().map_err(db_error)?;
         check_capabilities(&connection)?;
+        connection
+            .execute_batch("PRAGMA foreign_keys = ON")
+            .map_err(db_error)?;
         create_schema(&mut connection)?;
         Ok(Self {
             connection,
@@ -304,7 +354,10 @@ impl ContextEngine {
         check_capabilities(&readonly)?;
         if !matches!(
             database_version(&readonly)?,
-            VERSION | PROJECT_SOURCE_PREVIOUS_VERSION | DIAGNOSTIC_PREVIOUS_VERSION
+            VERSION
+                | CHAT_PREVIOUS_VERSION
+                | PROJECT_SOURCE_PREVIOUS_VERSION
+                | DIAGNOSTIC_PREVIOUS_VERSION
         ) {
             return Err(invalid("Project brain needs a controlled schema upgrade"));
         }
@@ -364,54 +417,24 @@ impl ContextEngine {
 
         let mut connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)
             .map_err(db_error)?;
+        connection
+            .execute_batch("PRAGMA foreign_keys = ON")
+            .map_err(db_error)?;
         check_private_file(&fs::symlink_metadata(path)?)?;
         check_capabilities(&connection)?;
         if existed {
             // Recheck after opening writable; the earlier read-only check must
             // never be the sole basis for changing an existing file.
             validate_existing(&connection)?;
-            match database_version(&connection)? {
-                EXCHANGE_VERSION => migrate_v1(&mut connection)?,
-                LEGACY_VERSION => {
-                    upgrade_v5(&mut connection)?;
-                    upgrade_v6(&mut connection)?;
-                    upgrade_v7(&mut connection)?;
-                    upgrade_v8(&mut connection)?;
-                    upgrade_v9(&mut connection)?;
-                    upgrade_v10(&mut connection)?;
+            if database_version(&connection)? == VERSION {
+                if validate_v9_index(&connection).is_err() {
+                    // The primary rows were validated read-only above. A derived
+                    // index can be rebuilt without changing their identity.
+                    rebuild_fts(&mut connection)?;
+                    validate_v9_index(&connection)?;
                 }
-                PREVIOUS_VERSION => {
-                    upgrade_v6(&mut connection)?;
-                    upgrade_v7(&mut connection)?;
-                    upgrade_v8(&mut connection)?;
-                    upgrade_v9(&mut connection)?;
-                    upgrade_v10(&mut connection)?;
-                }
-                DERIVED_VERSION => {
-                    upgrade_v7(&mut connection)?;
-                    upgrade_v8(&mut connection)?;
-                    upgrade_v9(&mut connection)?;
-                    upgrade_v10(&mut connection)?;
-                }
-                MAINTENANCE_VERSION => {
-                    upgrade_v8(&mut connection)?;
-                    upgrade_v9(&mut connection)?;
-                    upgrade_v10(&mut connection)?;
-                }
-                DIAGNOSTIC_PREVIOUS_VERSION => {
-                    upgrade_v9(&mut connection)?;
-                    upgrade_v10(&mut connection)?;
-                }
-                PROJECT_SOURCE_PREVIOUS_VERSION => upgrade_v10(&mut connection)?,
-                VERSION => {
-                    if validate_v9_index(&connection).is_err() {
-                        // The primary records were validated read-only above. A derived
-                        // index can be rebuilt without changing their identity or bytes.
-                        rebuild_fts(&mut connection)?;
-                        validate_v9_index(&connection)?;
-                    }
-                }
-                _ => return Err(invalid("Unsupported context database version")),
+            } else {
+                upgrade_to_chat_schema(&mut connection)?;
             }
         } else {
             create_schema(&mut connection)?;
@@ -474,6 +497,14 @@ impl ContextEngine {
                 params![id, request],
             )
             .map_err(db_error)?;
+        transaction.execute(
+            "INSERT INTO chat_exchanges(exchange_id, chat_id) SELECT ?1, active_chat_id FROM chat_state WHERE id = 1",
+            [id],
+        ).map_err(db_error)?;
+        transaction.execute(
+            "UPDATE chats SET updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = (SELECT active_chat_id FROM chat_state WHERE id = 1)",
+            [],
+        ).map_err(db_error)?;
         let mut old = transaction.prepare(
             "SELECT id FROM documents WHERE kind = 'exchange' ORDER BY id DESC LIMIT -1 OFFSET ?1"
         ).map_err(db_error)?;
@@ -1094,6 +1125,66 @@ impl ContextEngine {
     }
 }
 
+/// The old version hops each use a nested savepoint. This outer savepoint
+/// keeps the entire recognized-version chain atomic if the final chat copy or
+/// validation fails after earlier marker changes.
+fn upgrade_to_chat_schema(connection: &mut Connection) -> io::Result<()> {
+    upgrade_to_chat_schema_steps(connection, || Ok(()))
+}
+
+fn upgrade_to_chat_schema_steps(
+    connection: &mut Connection,
+    before_release: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    let original_version = database_version(connection)?;
+    connection
+        .execute_batch("SAVEPOINT context_upgrade")
+        .map_err(db_error)?;
+    let result = (|| {
+        match original_version {
+            EXCHANGE_VERSION => migrate_v1(connection)?,
+            LEGACY_VERSION => upgrade_v5(connection)?,
+            PREVIOUS_VERSION
+            | DERIVED_VERSION
+            | MAINTENANCE_VERSION
+            | DIAGNOSTIC_PREVIOUS_VERSION
+            | PROJECT_SOURCE_PREVIOUS_VERSION
+            | CHAT_PREVIOUS_VERSION => {}
+            _ => return Err(invalid("Unsupported context database version")),
+        }
+        if database_version(connection)? == PREVIOUS_VERSION {
+            upgrade_v6(connection)?;
+        }
+        if database_version(connection)? == DERIVED_VERSION {
+            upgrade_v7(connection)?;
+        }
+        if database_version(connection)? == MAINTENANCE_VERSION {
+            upgrade_v8(connection)?;
+        }
+        if database_version(connection)? == DIAGNOSTIC_PREVIOUS_VERSION {
+            upgrade_v9(connection)?;
+        }
+        if database_version(connection)? == PROJECT_SOURCE_PREVIOUS_VERSION {
+            upgrade_v10(connection)?;
+        }
+        if database_version(connection)? == CHAT_PREVIOUS_VERSION {
+            upgrade_v11(connection)?;
+        }
+        validate_existing(connection)?;
+        validate_v9_index(connection)?;
+        before_release()
+    })();
+    if let Err(error) = result {
+        connection
+            .execute_batch("ROLLBACK TO context_upgrade; RELEASE context_upgrade")
+            .map_err(db_error)?;
+        return Err(error);
+    }
+    connection
+        .execute_batch("RELEASE context_upgrade")
+        .map_err(db_error)
+}
+
 impl ExchangePayload {
     fn new(request: &str, answer: &str) -> io::Result<Self> {
         if request.trim().is_empty()
@@ -1522,6 +1613,9 @@ fn create_schema(connection: &mut Connection) -> io::Result<()> {
 }
 
 fn create_schema_for_version(connection: &mut Connection, version: i64) -> io::Result<()> {
+    connection
+        .execute_batch("PRAGMA foreign_keys = ON")
+        .map_err(db_error)?;
     let transaction = connection.transaction().map_err(db_error)?;
     let count: i64 = transaction
         .query_row("SELECT count(*) FROM sqlite_master", [], |row| row.get(0))
@@ -1548,6 +1642,9 @@ fn create_schema_for_version(connection: &mut Connection, version: i64) -> io::R
         transaction
             .execute_batch(MAINTENANCE_SCHEMA)
             .map_err(db_error)?;
+    }
+    if version >= VERSION {
+        chats::initialize_chat(&transaction, false)?;
     }
     transaction
         .execute_batch(&format!("PRAGMA user_version = {version}"))
@@ -1607,7 +1704,7 @@ fn migrate_v1_steps(
     connection: &mut Connection,
     before_commit: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<()> {
-    let transaction = connection.transaction().map_err(db_error)?;
+    let transaction = MigrationTransaction::begin(connection).map_err(db_error)?;
     validate_v1(&transaction)?;
     let rows = {
         let mut statement = transaction.prepare(
@@ -1650,6 +1747,7 @@ fn migrate_v1_steps(
     }
     check_payload_budget(&transaction)?;
     backfill_fts(&transaction)?;
+    chats::initialize_chat(&transaction, true)?;
     transaction
         .execute_batch("DROP TABLE exchanges")
         .map_err(db_error)?;
@@ -1720,6 +1818,7 @@ fn validate_existing(connection: &Connection) -> io::Result<()> {
             | MAINTENANCE_VERSION
             | DIAGNOSTIC_PREVIOUS_VERSION
             | PROJECT_SOURCE_PREVIOUS_VERSION
+            | CHAT_PREVIOUS_VERSION
             | VERSION
     ) {
         return Err(invalid("Unsupported context database version"));
@@ -1729,15 +1828,25 @@ fn validate_existing(connection: &Connection) -> io::Result<()> {
     }
     if matches!(
         version,
-        VERSION | PROJECT_SOURCE_PREVIOUS_VERSION | DIAGNOSTIC_PREVIOUS_VERSION
+        VERSION
+            | CHAT_PREVIOUS_VERSION
+            | PROJECT_SOURCE_PREVIOUS_VERSION
+            | DIAGNOSTIC_PREVIOUS_VERSION
     ) {
-        validate_v9_schema(connection)?;
-        validate_documents(connection, true, true)?;
         if version == VERSION {
+            validate_chat_schema(connection)?;
+        } else {
+            validate_v9_schema(connection)?;
+        }
+        validate_documents(connection, true, true)?;
+        if version >= CHAT_PREVIOUS_VERSION {
             project_source::validate_collection(connection)?;
         }
         validate_derived(connection)?;
         validate_maintenance_sources(connection)?;
+        if version == VERSION {
+            chats::validate_chats(connection)?;
+        }
         return Ok(());
     }
     if version == MAINTENANCE_VERSION {
@@ -1802,7 +1911,7 @@ fn validate_documents(
 ) -> io::Result<()> {
     let version = database_version(connection)?;
     let allow_diagnostic = version >= PROJECT_SOURCE_PREVIOUS_VERSION;
-    let allow_project_source = version == VERSION;
+    let allow_project_source = version >= CHAT_PREVIOUS_VERSION;
     let expiry = if has_expiry { ", expires_at" } else { "" };
     let mut rows = connection
         .prepare(&format!("SELECT id, kind, scope, source, revision, lifecycle, created_at, updated_at, tool_backed, payload{expiry} FROM documents"))
@@ -1962,7 +2071,7 @@ fn upgrade_v5_steps(
     connection: &mut Connection,
     before_commit: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<()> {
-    let transaction = connection.transaction().map_err(db_error)?;
+    let transaction = MigrationTransaction::begin(connection).map_err(db_error)?;
     transaction.execute_batch(EXPIRY_COLUMN).map_err(db_error)?;
     transaction.execute_batch(FTS_SCHEMA).map_err(db_error)?;
     backfill_fts(&transaction)?;
@@ -2006,7 +2115,12 @@ fn backfill_fts(connection: &Connection) -> io::Result<()> {
 
 /// Rebuild only from validated primary rows, and roll back on any FTS failure.
 fn rebuild_fts(connection: &mut Connection) -> io::Result<()> {
-    validate_v9_schema(connection)?;
+    if database_version(connection)? == VERSION {
+        validate_chat_schema(connection)?;
+        chats::validate_chats(connection)?;
+    } else {
+        validate_v9_schema(connection)?;
+    }
     validate_maintenance_sources(connection)?;
     validate_documents(connection, true, true)?;
     validate_derived(connection)?;
@@ -2097,6 +2211,15 @@ fn validate_v9_schema(connection: &Connection) -> io::Result<()> {
     validate_context_metadata(connection)
 }
 
+fn validate_chat_schema(connection: &Connection) -> io::Result<()> {
+    let mut expected = Connection::open_in_memory().map_err(db_error)?;
+    create_schema_for_version(&mut expected, VERSION)?;
+    if schema_objects(connection)? != schema_objects(&expected)? {
+        return Err(invalid("Unexpected chat context database schema"));
+    }
+    validate_context_metadata(connection)
+}
+
 fn upgrade_v6(connection: &mut Connection) -> io::Result<()> {
     upgrade_v6_steps(connection, || Ok(()))
 }
@@ -2105,7 +2228,7 @@ fn upgrade_v6_steps(
     connection: &mut Connection,
     before_commit: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<()> {
-    let transaction = connection.transaction().map_err(db_error)?;
+    let transaction = MigrationTransaction::begin(connection).map_err(db_error)?;
     transaction
         .execute_batch(DERIVED_SCHEMA)
         .map_err(db_error)?;
@@ -2123,7 +2246,7 @@ fn upgrade_v6_steps(
 }
 
 fn upgrade_v7(connection: &mut Connection) -> io::Result<()> {
-    let transaction = connection.transaction().map_err(db_error)?;
+    let transaction = MigrationTransaction::begin(connection).map_err(db_error)?;
     transaction
         .execute_batch(MAINTENANCE_SCHEMA)
         .map_err(db_error)?;
@@ -2143,7 +2266,7 @@ fn upgrade_v7(connection: &mut Connection) -> io::Result<()> {
 /// Version 9 raises the encoded payload ceiling so every valid legacy v1
 /// exchange, including control-character-heavy text, has a lossless home.
 fn upgrade_v8(connection: &mut Connection) -> io::Result<()> {
-    let transaction = connection.transaction().map_err(db_error)?;
+    let transaction = MigrationTransaction::begin(connection).map_err(db_error)?;
     validate_v8_schema(&transaction)?;
     let prior_sequence: i64 = transaction
         .query_row(
@@ -2200,7 +2323,7 @@ fn upgrade_v9_steps(
     before_commit: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<()> {
     validate_v9_index(connection)?;
-    let transaction = connection.transaction().map_err(db_error)?;
+    let transaction = MigrationTransaction::begin(connection).map_err(db_error)?;
     transaction
         .execute_batch(&format!(
             "PRAGMA user_version = {PROJECT_SOURCE_PREVIOUS_VERSION}"
@@ -2221,10 +2344,32 @@ fn upgrade_v10_steps(
     before_commit: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<()> {
     validate_v9_index(connection)?;
-    let transaction = connection.transaction().map_err(db_error)?;
+    let transaction = MigrationTransaction::begin(connection).map_err(db_error)?;
+    transaction
+        .execute_batch(&format!("PRAGMA user_version = {CHAT_PREVIOUS_VERSION}"))
+        .map_err(db_error)?;
+    before_commit()?;
+    transaction.commit().map_err(db_error)
+}
+
+/// Version 12 introduces chat metadata and one membership per surviving
+/// eligible exchange. Both tables and the marker commit together; no exchange
+/// payload, source edge or FTS row is rewritten.
+fn upgrade_v11(connection: &mut Connection) -> io::Result<()> {
+    upgrade_v11_steps(connection, || Ok(()))
+}
+
+fn upgrade_v11_steps(
+    connection: &mut Connection,
+    before_commit: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    validate_v9_index(connection)?;
+    let transaction = MigrationTransaction::begin(connection).map_err(db_error)?;
+    chats::initialize_chat(&transaction, true)?;
     transaction
         .execute_batch(&format!("PRAGMA user_version = {VERSION}"))
         .map_err(db_error)?;
+    chats::validate_chats(&transaction)?;
     before_commit()?;
     transaction.commit().map_err(db_error)
 }
@@ -2246,7 +2391,12 @@ fn validate_maintenance_sources(connection: &Connection) -> io::Result<()> {
 }
 
 fn validate_v9_index(connection: &Connection) -> io::Result<()> {
-    validate_v9_schema(connection)?;
+    if database_version(connection)? == VERSION {
+        validate_chat_schema(connection)?;
+        chats::validate_chats(connection)?;
+    } else {
+        validate_v9_schema(connection)?;
+    }
     validate_maintenance_sources(connection)?;
     validate_index_contents(connection)
 }
@@ -2461,7 +2611,7 @@ mod tests {
         assert_eq!(database_version(&connection).unwrap(), LEGACY_VERSION);
         assert_eq!(schema_objects(&connection).unwrap().len(), 2);
         drop(connection);
-        assert_eq!(fs::read(&path).unwrap(), before_bytes);
+        assert!(fs::read(&path).unwrap() == before_bytes);
         let engine = ContextEngine::open_at(&path).unwrap();
         let before = primary_rows(&engine.connection);
         engine
@@ -2787,7 +2937,7 @@ mod tests {
             fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
             let before = fs::read(&path).unwrap();
             assert!(ContextEngine::open_at(&path).is_err());
-            assert_eq!(fs::read(&path).unwrap(), before);
+            assert!(fs::read(&path).unwrap() == before);
         }
     }
 
@@ -2866,7 +3016,7 @@ mod tests {
             vec![("table".into(), "exchanges".into(), V1_SCHEMA.into())]
         );
         drop(connection);
-        assert_eq!(fs::read(&path).unwrap(), before);
+        assert!(fs::read(&path).unwrap() == before);
     }
 
     #[test]
@@ -2936,7 +3086,10 @@ mod tests {
             PROJECT_SOURCE_PREVIOUS_VERSION
         );
         upgrade_v10(&mut connection).unwrap();
-        assert_eq!(database_version(&connection).unwrap(), VERSION);
+        assert_eq!(
+            database_version(&connection).unwrap(),
+            CHAT_PREVIOUS_VERSION
+        );
         let matches: i64 = connection
             .query_row(
                 "SELECT count(*) FROM document_fts WHERE document_fts MATCH 'café'",
@@ -2981,7 +3134,10 @@ mod tests {
             PROJECT_SOURCE_PREVIOUS_VERSION
         );
         upgrade_v10(&mut connection).unwrap();
-        assert_eq!(database_version(&connection).unwrap(), VERSION);
+        assert_eq!(
+            database_version(&connection).unwrap(),
+            CHAT_PREVIOUS_VERSION
+        );
         assert_eq!(primary_rows(&connection), before);
     }
 
@@ -3009,7 +3165,10 @@ mod tests {
         );
         assert_eq!(primary_rows(&connection), before);
         upgrade_v10(&mut connection).unwrap();
-        assert_eq!(database_version(&connection).unwrap(), VERSION);
+        assert_eq!(
+            database_version(&connection).unwrap(),
+            CHAT_PREVIOUS_VERSION
+        );
         assert_eq!(primary_rows(&connection), before);
         assert_eq!(
             connection
@@ -3055,7 +3214,7 @@ mod tests {
             engine
                 .connection
                 .execute_batch(&format!(
-                    "PRAGMA user_version = {PROJECT_SOURCE_PREVIOUS_VERSION}"
+                    "DROP TABLE chat_exchanges; DROP TABLE chat_state; DROP TABLE chats; PRAGMA user_version = {PROJECT_SOURCE_PREVIOUS_VERSION}"
                 ))
                 .unwrap();
             drop(engine);
@@ -3065,12 +3224,155 @@ mod tests {
             let reopened = ContextEngine::open_at(&path).unwrap();
             assert_eq!(database_version(&reopened.connection).unwrap(), VERSION);
             assert_eq!(primary_rows(&reopened.connection), before);
+            let assigned: i64 = reopened
+                .connection
+                .query_row("SELECT count(*) FROM chat_exchanges", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(assigned, 2);
             assert_eq!(reopened.search_recall("correction", true).unwrap().len(), 1);
             assert_eq!(
                 reopened.derived_recall("architecture", None).unwrap().len(),
                 1
             );
             assert!(!fs::read(&backup).unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn v11_chat_migration_preserves_rows_and_rolls_back_on_late_failure() {
+        let directory = private_dir();
+        let path = directory.path().join("memory.db");
+        let mut engine = ContextEngine::open_at(&path).unwrap();
+        let first = engine
+            .commit_exchange("first note", "first answer", false)
+            .unwrap();
+        engine.correct(first, 1, "corrected note").unwrap();
+        let second = engine
+            .commit_exchange("second note", "second answer", false)
+            .unwrap();
+        let before = primary_rows(&engine.connection);
+        // Recreate the exact v11 layout while retaining the v11-compatible
+        // document and index rows produced above.
+        engine.connection.execute_batch(&format!(
+            "DROP TABLE chat_exchanges; DROP TABLE chat_state; DROP TABLE chats; PRAGMA user_version = {CHAT_PREVIOUS_VERSION}"
+        )).unwrap();
+        drop(engine);
+        let original_bytes = fs::read(&path).unwrap();
+        let mut connection = Connection::open(&path).unwrap();
+        assert!(
+            upgrade_v11_steps(&mut connection, || Err(io::Error::other(
+                "injected late failure"
+            )))
+            .is_err()
+        );
+        assert_eq!(
+            database_version(&connection).unwrap(),
+            CHAT_PREVIOUS_VERSION
+        );
+        assert_eq!(primary_rows(&connection), before);
+        drop(connection);
+        assert!(fs::read(&path).unwrap() == original_bytes);
+
+        let mut migrated = ContextEngine::open_at(&path).unwrap();
+        assert_eq!(primary_rows(&migrated.connection), before);
+        let (earlier, _) = migrated.active_chat().unwrap();
+        assert_eq!(earlier.title, "Earlier conversation");
+        assert_eq!(earlier.completeness, "legacy_unknown");
+        let members: Vec<i64> = migrated
+            .connection
+            .prepare("SELECT exchange_id FROM chat_exchanges ORDER BY exchange_id")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(members, [first, second]);
+        assert_eq!(migrated.list_chats().unwrap().len(), 1);
+        let created = migrated.create_chat("Separate topic").unwrap();
+        assert_eq!(migrated.inspect_chat(&created.id).unwrap(), Some(created));
+        let next = migrated.commit_exchange("later", "answer", false).unwrap();
+        let owner: String = migrated
+            .connection
+            .query_row(
+                "SELECT chat_id FROM chat_exchanges WHERE exchange_id = ?1",
+                [next],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(owner, earlier.id);
+        drop(migrated);
+        let reopened = ContextEngine::open_at(&path).unwrap();
+        assert_eq!(reopened.list_chats().unwrap().len(), 2);
+        assert_eq!(primary_rows(&reopened.connection).len(), before.len() + 1);
+        reopened
+            .connection
+            .execute("DELETE FROM chat_exchanges WHERE exchange_id = ?1", [first])
+            .unwrap();
+        drop(reopened);
+        assert!(ContextEngine::open_at(&path).is_err());
+    }
+
+    #[test]
+    fn old_multistep_upgrade_is_one_rollback_boundary() {
+        let directory = private_dir();
+        let path = directory.path().join("memory.db");
+        version_five_fixture(&path);
+        let mut connection = Connection::open(&path).unwrap();
+        let before = primary_rows(&connection);
+        assert!(
+            upgrade_to_chat_schema_steps(&mut connection, || {
+                Err(io::Error::other("injected after all version hops"))
+            })
+            .is_err()
+        );
+        assert_eq!(database_version(&connection).unwrap(), LEGACY_VERSION);
+        assert_eq!(schema_objects(&connection).unwrap().len(), 2);
+        assert_eq!(primary_rows(&connection), before);
+        drop(connection);
+        let engine = ContextEngine::open_at(&path).unwrap();
+        assert_eq!(database_version(&engine.connection).unwrap(), VERSION);
+        assert_eq!(
+            engine.active_chat().unwrap().0.title,
+            "Earlier conversation"
+        );
+    }
+
+    #[test]
+    fn every_supported_document_version_backfills_one_chat_without_rewriting_rows() {
+        let directory = private_dir();
+        for version in PREVIOUS_VERSION..=CHAT_PREVIOUS_VERSION {
+            let path = directory.path().join(format!("v{version}.db"));
+            let mut connection = Connection::open(&path).unwrap();
+            create_schema_for_version(&mut connection, version).unwrap();
+            let payload = serde_json::to_string(
+                &ExchangePayload::new("same stable request", "same stable answer").unwrap(),
+            )
+            .unwrap();
+            connection.execute(
+                "INSERT INTO documents(id, kind, scope, source, revision, lifecycle, tool_backed, payload) VALUES (7, 'exchange', 'normal', 'user_turn', 1, 'active', 0, ?1)",
+                [payload],
+            ).unwrap();
+            if version >= PREVIOUS_VERSION {
+                backfill_fts(&connection).unwrap();
+            }
+            let before = primary_rows(&connection);
+            drop(connection);
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+            let upgraded = ContextEngine::open_at(&path)
+                .unwrap_or_else(|error| panic!("v{version} upgrade failed: {error}"));
+            assert_eq!(database_version(&upgraded.connection).unwrap(), VERSION);
+            assert_eq!(primary_rows(&upgraded.connection), before);
+            assert_eq!(
+                upgraded.active_chat().unwrap().0.title,
+                "Earlier conversation"
+            );
+            let member: i64 = upgraded
+                .connection
+                .query_row("SELECT exchange_id FROM chat_exchanges", [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(member, 7);
         }
     }
 
@@ -3118,7 +3420,7 @@ mod tests {
         drop(engine);
         let before = fs::read(&path).unwrap();
         assert!(ContextEngine::open_at(&path).is_err());
-        assert_eq!(fs::read(&path).unwrap(), before);
+        assert!(fs::read(&path).unwrap() == before);
         let alias = dir.path().join("alias.db");
         std::os::unix::fs::symlink(&path, &alias).unwrap();
         assert!(ContextEngine::open_at(&alias).is_err());
