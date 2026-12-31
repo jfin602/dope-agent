@@ -76,6 +76,31 @@ struct SelectionState {
     root_grant: Option<Arc<RootGrant>>,
     terminal_grant: Option<Arc<TerminalGrant>>,
     terminal_state: String,
+    refresh_generation: u64,
+    refresh_status: ProjectRefreshStatus,
+}
+
+/// The daemon publishes only bounded progress for the selected project's
+/// documentation refresh. Old workers cannot update a newer brain epoch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ProjectRefreshStatus {
+    pub(crate) phase: String,
+    pub(crate) processed: usize,
+    pub(crate) pending: usize,
+    pub(crate) error: Option<String>,
+    pub(crate) generation: u64,
+}
+
+impl ProjectRefreshStatus {
+    fn new(phase: &str, generation: u64) -> Self {
+        Self {
+            phase: phase.into(),
+            processed: 0,
+            pending: 0,
+            error: None,
+            generation,
+        }
+    }
 }
 
 /// A terminal grant exists only in daemon RAM. Revocation is atomic so an
@@ -176,6 +201,8 @@ impl BrainRouter {
                 root_grant: None,
                 terminal_grant: None,
                 terminal_state: "inactive".into(),
+                refresh_generation: 0,
+                refresh_status: ProjectRefreshStatus::new("inactive", 0),
             }),
         }))
     }
@@ -310,6 +337,129 @@ impl BrainRouter {
             .as_ref()
             .ok_or_else(|| io::Error::other("Project read grant missing"))?
             .check_current()
+    }
+
+    pub(crate) fn refresh_status(&self) -> io::Result<(BrainId, u64, ProjectRefreshStatus)> {
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| io::Error::other("Brain router poisoned"))?;
+        Ok((
+            state.active.clone(),
+            state.epoch,
+            state.refresh_status.clone(),
+        ))
+    }
+
+    /// A refresh unit copies the engine and pinned root without holding a
+    /// long brain lease. Interactive turns and switches can then preempt it.
+    pub(crate) fn refresh_snapshot(
+        &self,
+        brain: &BrainId,
+        epoch: u64,
+        generation: u64,
+    ) -> io::Result<(Arc<RootGrant>, Arc<Mutex<ContextEngine>>)> {
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| io::Error::other("Brain router poisoned"))?;
+        let BrainId::Project(id) = brain else {
+            return Err(io::Error::other("Refresh requires a project"));
+        };
+        if &state.active != brain
+            || state.epoch != epoch
+            || state.refresh_generation != generation
+            || state.in_flight != 0
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "Project refresh scope changed or is busy",
+            ));
+        }
+        let root = state
+            .root_grant
+            .as_ref()
+            .ok_or_else(|| io::Error::other("Project root missing"))?;
+        root.check_current()?;
+        let engine = state
+            .project_engines
+            .get(id)
+            .ok_or_else(|| io::Error::other("Project brain missing"))?;
+        Ok((Arc::clone(root), Arc::clone(engine)))
+    }
+
+    pub(crate) fn publish_refresh_status(
+        &self,
+        brain: &BrainId,
+        epoch: u64,
+        generation: u64,
+        mut status: ProjectRefreshStatus,
+    ) -> io::Result<bool> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| io::Error::other("Brain router poisoned"))?;
+        if &state.active != brain || state.epoch != epoch || state.refresh_generation != generation
+        {
+            return Ok(false);
+        }
+        status.generation = generation;
+        state.refresh_status = status;
+        Ok(true)
+    }
+
+    /// Linearize the final short fact transaction with project switching.
+    /// Provider I/O and document discovery finish before this fence.
+    pub(crate) fn with_refresh_scope<T>(
+        &self,
+        brain: &BrainId,
+        epoch: u64,
+        generation: u64,
+        action: impl FnOnce() -> io::Result<T>,
+    ) -> io::Result<T> {
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| io::Error::other("Brain router poisoned"))?;
+        if &state.active != brain
+            || state.epoch != epoch
+            || state.refresh_generation != generation
+            || state.in_flight != 0
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "Project changed before refresh commit",
+            ));
+        }
+        state
+            .root_grant
+            .as_ref()
+            .ok_or_else(|| io::Error::other("Project root missing"))?
+            .check_current()?;
+        action()
+    }
+
+    /// An explicit retry starts a fresh bounded pass under the same selected
+    /// project. Stale UI callbacks must supply the current epoch.
+    #[allow(dead_code)] // Boundary 05 connects the scoped owner control.
+    pub(crate) fn queue_project_refresh(&self, brain: &BrainId, epoch: u64) -> io::Result<u64> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| io::Error::other("Brain router poisoned"))?;
+        if &state.active != brain
+            || state.epoch != epoch
+            || !matches!(brain, BrainId::Project(_))
+            || state.in_flight != 0
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Project refresh scope is stale or busy",
+            ));
+        }
+        state.refresh_generation = state.refresh_generation.wrapping_add(1);
+        state.refresh_status = ProjectRefreshStatus::new("pending", state.refresh_generation);
+        Ok(state.refresh_generation)
     }
 
     pub(crate) fn enable_terminal(&self, expected: &BrainId, epoch: u64) -> io::Result<u64> {
@@ -470,6 +620,8 @@ impl BrainRouter {
             }
         }
         state.project_engines.insert(id.into(), engine);
+        state.refresh_generation = state.refresh_generation.wrapping_add(1);
+        state.refresh_status = ProjectRefreshStatus::new("pending", state.refresh_generation);
         state.active = BrainId::Project(id.into());
         state.name = project.name;
         state.root_grant = Some(root_grant);
@@ -495,6 +647,7 @@ impl BrainRouter {
             grant.revoked.store(true, Ordering::Release);
         }
         state.terminal_state = "inactive".into();
+        state.refresh_status = ProjectRefreshStatus::new("inactive", state.refresh_generation);
         state.active = BrainId::General;
         state.name = "Dope Agent".into();
         state.root_grant = None;

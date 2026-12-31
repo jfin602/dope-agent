@@ -19,7 +19,7 @@ mod derived;
 mod diagnostic;
 mod project_source;
 pub(crate) use derived::{
-    Attribution, ConsolidationSource, DerivedCandidate, DerivedKind, ObservationOrigin,
+    Attribution, ConsolidationSource, DerivedCandidate, DerivedKind, ObservationOrigin, ProjectFact,
 };
 use derived::{
     owner_derived_description, rebuild_derived_index, validate_derived, validate_derived_index,
@@ -134,6 +134,8 @@ pub(crate) struct RecallEvidence {
     pub(crate) kind: &'static str,
     pub(crate) uncertainty: &'static str,
     pub(crate) scope: String,
+    /// Human-visible relative document citation for source-backed facts.
+    pub(crate) source_reference: Option<String>,
     /// An observation anywhere in the source lineage taints an Ask snapshot.
     pub(crate) screen_roots: Vec<i64>,
 }
@@ -1097,6 +1099,7 @@ fn parse_recall(
                 kind: "exchange",
                 uncertainty: "unverified",
                 scope: "normal".into(),
+                source_reference: None,
                 screen_roots: Vec::new(),
             })
         }
@@ -1115,6 +1118,7 @@ fn parse_recall(
                 kind: "correction",
                 uncertainty: "user_correction",
                 scope: "normal".into(),
+                source_reference: None,
                 screen_roots: Vec::new(),
             })
         }

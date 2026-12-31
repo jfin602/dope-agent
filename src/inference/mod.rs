@@ -4,6 +4,7 @@ mod image;
 #[allow(dead_code)]
 // The screen timer and fixture path share one bounded interpretation worker.
 pub(crate) mod observation_worker;
+pub(crate) mod project_knowledge;
 mod provider;
 pub(crate) mod provisional;
 mod recovery;
@@ -4205,6 +4206,364 @@ mod tests {
                 .unwrap()
                 .lifecycle,
             "superseded"
+        );
+    }
+
+    #[test]
+    fn project_refresh_uses_one_model_unit_per_new_complete_source() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let temp = tempfile::tempdir().unwrap();
+        let parent = temp.path().join(".config");
+        fs::create_dir(&parent).unwrap();
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+        let root = temp.path().join("source");
+        fs::create_dir(&root).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(root.join("README.md"), "Architecture uses one worker.").unwrap();
+        let registry = crate::projects::Registry::new(parent.join("dope-agent"));
+        let project = registry.create_existing("Fixture", &root).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let config = test_config(&listener);
+        config
+            .brains
+            .select_project(&registry, &project.id)
+            .unwrap();
+        let count = Arc::new(AtomicUsize::new(0));
+        let requests = Arc::clone(&count);
+        let provider = thread::spawn(move || {
+            for round in 0..2 {
+                let (mut wire, _) = listener.accept().unwrap();
+                let body = mock_request(&mut wire);
+                assert!(body["tools"].is_null());
+                assert_eq!(body["max_tokens"], 192);
+                let content = body["messages"][1]["content"].as_str().unwrap();
+                let words = content.split_whitespace().collect::<Vec<_>>();
+                let id: i64 = words[1].trim_start_matches('#').parse().unwrap();
+                let revision: i64 = words[3].parse().unwrap();
+                let support = if round == 0 {
+                    "uses one worker"
+                } else {
+                    "uses two workers"
+                };
+                assert!(content.contains(support));
+                let proposal = serde_json::json!({"source_id":id,"source_revision":revision,"facts":[{"kind":"architecture","text":format!("Architecture {support}"),"line":1,"support":support}]}).to_string();
+                mock_response(&mut wire, "200 OK", &text_reply(&proposal).to_string());
+                requests.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        let mut worker = project_knowledge::ProjectKnowledgeWorker::new();
+        std::thread::sleep(Duration::from_millis(1100));
+        let refresh_started = std::time::Instant::now();
+        worker.tick(&config, &config.reasoning, false).unwrap();
+        eprintln!(
+            "fixture project refresh unit: {} ms",
+            refresh_started.elapsed().as_millis()
+        );
+        assert_eq!(config.brains.refresh_status().unwrap().2.phase, "complete");
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+        let lease = config.brains.admit().unwrap();
+        let first = lease
+            .engine
+            .lock()
+            .unwrap()
+            .derived_recall("architecture worker", None)
+            .unwrap();
+        assert_eq!(first.len(), 1);
+        assert!(
+            first[0]
+                .source_reference
+                .as_deref()
+                .unwrap()
+                .contains("README.md:1")
+        );
+        assert_eq!(first[0].uncertainty, "uncertain_inference");
+        let corrected = lease
+            .engine
+            .lock()
+            .unwrap()
+            .correct_derived(
+                first[0].id,
+                1,
+                "Architecture uses an owner-corrected worker",
+                None,
+            )
+            .unwrap();
+        let corrected_recall = lease
+            .engine
+            .lock()
+            .unwrap()
+            .derived_recall("architecture worker", None)
+            .unwrap();
+        assert_eq!(corrected_recall[0].id, corrected);
+        assert_eq!(corrected_recall[0].uncertainty, "owner_correction");
+        drop(lease);
+
+        let (brain, epoch, _) = config.brains.refresh_status().unwrap();
+        config.brains.queue_project_refresh(&brain, epoch).unwrap();
+        worker.tick(&config, &config.reasoning, false).unwrap();
+        assert_eq!(config.brains.refresh_status().unwrap().2.phase, "complete");
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+
+        fs::write(root.join("README.md"), "Architecture uses two workers.").unwrap();
+        config.brains.queue_project_refresh(&brain, epoch).unwrap();
+        worker.tick(&config, &config.reasoning, false).unwrap();
+        assert_eq!(config.brains.refresh_status().unwrap().2.phase, "complete");
+        assert_eq!(count.load(Ordering::SeqCst), 2);
+        provider.join().unwrap();
+        let ask_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut ask_config = config.clone();
+        ask_config.endpoint = format!(
+            "http://{}/v1/chat/completions",
+            ask_listener.local_addr().unwrap()
+        );
+        let lease = config.brains.admit().unwrap();
+        ask_config.engine = lease.engine.clone();
+        ask_config.workspace_grant = lease.root_grant.clone();
+        let ask_provider = thread::spawn(move || {
+            for streamed in [false, true] {
+                let (mut wire, _) = ask_listener.accept().unwrap();
+                let body = mock_request(&mut wire);
+                assert_eq!(body["stream"], streamed);
+                assert!(body.to_string().contains("README.md:1"), "{body}");
+                assert!(body.to_string().contains("uncertainty=uncertain_inference"));
+                if streamed {
+                    let event = serde_json::json!({"choices":[{"index":0,"delta":{"content":"cited answer"}}]});
+                    let done = serde_json::json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]});
+                    let payload = format!("data: {event}\n\ndata: {done}\n\ndata: [DONE]\n\n");
+                    write!(wire, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}", payload.len()).unwrap();
+                } else {
+                    mock_response(&mut wire, "200 OK", &text_reply("cited answer").to_string());
+                }
+            }
+        });
+        let ask_started = std::time::Instant::now();
+        assert_eq!(
+            ask_selected_context_outcome(
+                &ask_config,
+                "Explain architecture workers",
+                TurnSelection::default(),
+                &mut |_| Ok(false)
+            )
+            .unwrap()
+            .text,
+            "cited answer"
+        );
+        eprintln!(
+            "fixture cited Ask: {} ms",
+            ask_started.elapsed().as_millis()
+        );
+        let mut streamed = String::new();
+        assert_eq!(
+            ask_selected_stream_context_outcome(
+                &ask_config,
+                97_108,
+                "Explain architecture workers",
+                TurnSelection::default(),
+                &mut |_| Ok(false),
+                &mut |part| {
+                    streamed.push_str(part);
+                    Ok(())
+                }
+            )
+            .unwrap()
+            .text,
+            "cited answer"
+        );
+        ask_provider.join().unwrap();
+        let engine = lease.engine.lock().unwrap();
+        let current = engine.derived_recall("architecture worker", None).unwrap();
+        assert_eq!(current.len(), 1);
+        assert!(current[0].request.contains("two workers"));
+        assert_eq!(
+            engine.inspect_document(first[0].id).unwrap().lifecycle,
+            "superseded"
+        );
+        assert_eq!(
+            engine.inspect_document(corrected).unwrap().lifecycle,
+            "superseded"
+        );
+        let database = registry.database_path(&project.id).unwrap();
+        let bytes = fs::read(database).unwrap();
+        assert!(
+            !bytes
+                .windows("Architecture uses two workers.".len())
+                .any(|part| part == b"Architecture uses two workers.")
+        );
+        drop(engine);
+        let reopened =
+            ContextEngine::open_existing_at(&registry.database_path(&project.id).unwrap()).unwrap();
+        assert_eq!(
+            reopened
+                .derived_recall("architecture worker", None)
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn project_refresh_result_is_discarded_after_concurrent_switch() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::mpsc;
+
+        let temp = tempfile::tempdir().unwrap();
+        let parent = temp.path().join(".config");
+        fs::create_dir(&parent).unwrap();
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+        let root = temp.path().join("source");
+        fs::create_dir(&root).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(root.join("README.md"), "Architecture uses one worker.").unwrap();
+        let registry = crate::projects::Registry::new(parent.join("dope-agent"));
+        let project = registry.create_existing("A", &root).unwrap();
+        let database = registry.database_path(&project.id).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let config = Arc::new(test_config(&listener));
+        config
+            .brains
+            .select_project(&registry, &project.id)
+            .unwrap();
+        let (seen_tx, seen_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let provider = thread::spawn(move || {
+            let (mut wire, _) = listener.accept().unwrap();
+            let body = mock_request(&mut wire);
+            let content = body["messages"][1]["content"].as_str().unwrap();
+            let words = content.split_whitespace().collect::<Vec<_>>();
+            let id: i64 = words[1].trim_start_matches('#').parse().unwrap();
+            let revision: i64 = words[3].parse().unwrap();
+            seen_tx.send(()).unwrap();
+            release_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+            let proposal = serde_json::json!({"source_id":id,"source_revision":revision,"facts":[{"kind":"architecture","text":"Architecture uses one worker","line":1,"support":"uses one worker"}]}).to_string();
+            mock_response(&mut wire, "200 OK", &text_reply(&proposal).to_string());
+        });
+        std::thread::sleep(Duration::from_millis(1100));
+        let running = Arc::clone(&config);
+        let worker = thread::spawn(move || {
+            let mut worker = project_knowledge::ProjectKnowledgeWorker::new();
+            worker.tick(&running, &running.reasoning, false).unwrap();
+        });
+        seen_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        config.brains.select_general().unwrap();
+        release_tx.send(()).unwrap();
+        worker.join().unwrap();
+        provider.join().unwrap();
+        let engine = ContextEngine::open_existing_at(&database).unwrap();
+        assert!(
+            engine
+                .derived_recall("architecture worker", None)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(config.brains.refresh_status().unwrap().2.phase, "inactive");
+    }
+
+    #[test]
+    fn project_refresh_stops_after_four_model_units_and_reports_partial() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let parent = temp.path().join(".config");
+        fs::create_dir(&parent).unwrap();
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+        let root = temp.path().join("source");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(root.join("docs")).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        let links = (0..5)
+            .map(|n| format!("[architecture](docs/architecture-{n}.md)"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        fs::write(root.join("README.md"), links).unwrap();
+        for n in 0..5 {
+            fs::write(
+                root.join(format!("docs/architecture-{n}.md")),
+                format!("Architecture {n}"),
+            )
+            .unwrap();
+        }
+        let registry = crate::projects::Registry::new(parent.join("dope-agent"));
+        let project = registry.create_existing("A", &root).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let config = test_config(&listener);
+        config
+            .brains
+            .select_project(&registry, &project.id)
+            .unwrap();
+        let provider = thread::spawn(move || {
+            for _ in 0..4 {
+                let (mut wire, _) = listener.accept().unwrap();
+                let body = mock_request(&mut wire);
+                let content = body["messages"][1]["content"].as_str().unwrap();
+                let words = content.split_whitespace().collect::<Vec<_>>();
+                let id: i64 = words[1].trim_start_matches('#').parse().unwrap();
+                let revision: i64 = words[3].parse().unwrap();
+                let proposal =
+                    serde_json::json!({"source_id":id,"source_revision":revision,"facts":[]})
+                        .to_string();
+                mock_response(&mut wire, "200 OK", &text_reply(&proposal).to_string());
+            }
+        });
+        std::thread::sleep(Duration::from_millis(1100));
+        let mut worker = project_knowledge::ProjectKnowledgeWorker::new();
+        for _ in 0..4 {
+            worker.tick(&config, &config.reasoning, false).unwrap();
+        }
+        provider.join().unwrap();
+        let (_, _, status) = config.brains.refresh_status().unwrap();
+        assert_eq!(status.phase, "partial");
+        assert_eq!(status.processed, 4);
+        assert!(status.pending >= 1);
+    }
+
+    #[test]
+    fn malformed_project_model_reply_stores_no_fact_and_reports_error() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let parent = temp.path().join(".config");
+        fs::create_dir(&parent).unwrap();
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+        let root = temp.path().join("source");
+        fs::create_dir(&root).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(root.join("README.md"), "Architecture uses one worker.").unwrap();
+        let registry = crate::projects::Registry::new(parent.join("dope-agent"));
+        let project = registry.create_existing("A", &root).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let config = test_config(&listener);
+        config
+            .brains
+            .select_project(&registry, &project.id)
+            .unwrap();
+        let provider = thread::spawn(move || {
+            let (mut wire, _) = listener.accept().unwrap();
+            let _body = mock_request(&mut wire);
+            mock_response(&mut wire, "200 OK", &text_reply("not JSON").to_string());
+        });
+        std::thread::sleep(Duration::from_millis(1100));
+        let mut worker = project_knowledge::ProjectKnowledgeWorker::new();
+        worker.tick(&config, &config.reasoning, false).unwrap();
+        provider.join().unwrap();
+        let (_, _, status) = config.brains.refresh_status().unwrap();
+        assert_eq!(status.phase, "error");
+        let lease = config.brains.admit().unwrap();
+        let engine = lease.engine.lock().unwrap();
+        assert!(
+            engine
+                .derived_recall("architecture worker", None)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            engine
+                .list_page(None)
+                .unwrap()
+                .0
+                .iter()
+                .all(|item| item.kind != "knowledge")
         );
     }
 

@@ -12,6 +12,7 @@ use tracing::{debug, info, warn};
 use crate::inference::consolidation::ConsolidationWorker;
 use crate::inference::coordinator::{ReasoningCoordinator, background_retry_delay};
 use crate::inference::observation_worker::{ObservationResult, ObservationWorker};
+use crate::inference::project_knowledge::ProjectKnowledgeWorker;
 use crate::ipc::IpcServer;
 use crate::observation::ObservationPolicy;
 use crate::observation_events::ObservationEvent;
@@ -356,6 +357,7 @@ fn run_maintenance(
 ) {
     let cadence = Duration::from_secs(u64::from(config.context_compaction_interval_secs));
     let mut worker = ConsolidationWorker::new();
+    let mut project_knowledge = ProjectKnowledgeWorker::new();
     let mut last_authority = None;
     let mut last_observation = None;
     let mut last_foreground = None;
@@ -363,6 +365,12 @@ fn run_maintenance(
     let mut next_scan = Instant::now() + cadence;
 
     while !stop.load(Ordering::Acquire) {
+        // Selection queues a fresh project pass immediately. Each tick spends
+        // at most one bounded model unit and yields to a foreground arrival.
+        if let Err(error) = project_knowledge.tick(&config, &foreground_reasoning, require_parallel)
+        {
+            warn!(%error, "Project documentation refresh yielded");
+        }
         if Instant::now() < next_scan {
             thread::sleep(Duration::from_millis(100));
             continue;

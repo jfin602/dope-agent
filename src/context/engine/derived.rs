@@ -115,6 +115,19 @@ struct DerivedPayload {
     origin: Option<ObservationOrigin>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     replaces_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    project_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source_line: Option<u32>,
+}
+
+/// Rust fixes these fields after validating a model proposal against the
+/// exact source excerpt. Neither field grants authority to the model.
+#[derive(Debug, Clone)]
+pub(crate) struct ProjectFact {
+    pub(crate) kind: String,
+    pub(crate) text: String,
+    pub(crate) line: u32,
 }
 
 /// A model can propose only `text`; the caller supplies kind, attribution,
@@ -266,6 +279,17 @@ fn validate_payload(
     {
         return Err(invalid("Invalid derived replacement origin"));
     }
+    if (payload.project_kind.is_some() || payload.source_line.is_some())
+        && (kind != DerivedKind::Knowledge
+            || payload.attribution != Attribution::UncertainInference
+            || !matches!(
+                payload.project_kind.as_deref(),
+                Some("purpose" | "architecture" | "data_flow" | "convention" | "decision")
+            )
+            || !matches!(payload.source_line, Some(1..=2000)))
+    {
+        return Err(invalid("Invalid project fact metadata"));
+    }
     Ok(())
 }
 
@@ -331,8 +355,16 @@ pub(super) fn owner_derived_description(
         .map_err(db_error)?
         .collect::<Result<Vec<_>, _>>()
         .map_err(db_error)?;
+    let citation = sources
+        .first()
+        .map(|(parent, _)| {
+            super::project_source::citation(connection, *parent, payload.source_line)
+        })
+        .transpose()?
+        .flatten()
+        .map_or_else(String::new, |source| format!("; document {source}"));
     let provenance = sources
-        .into_iter()
+        .iter()
         .map(|(parent, revision)| format!("#{parent}/r{revision}"))
         .collect::<Vec<_>>()
         .join(", ");
@@ -343,7 +375,7 @@ pub(super) fn owner_derived_description(
         payload.text,
         uncertainty,
         "normal".into(),
-        format!("Evidence: {provenance}{replacement}"),
+        format!("Evidence: {provenance}{replacement}{citation}"),
     ))
 }
 
@@ -664,6 +696,8 @@ fn validate_candidate(
         attribution: candidate.attribution,
         origin: candidate.origin.clone(),
         replaces_id: None,
+        project_kind: None,
+        source_line: None,
     };
     validate_payload(connection, candidate.kind, &payload)?;
     if candidate.kind == DerivedKind::Observation {
@@ -724,11 +758,21 @@ fn index_direct_user(
     id: i64,
     candidate: &DerivedCandidate,
 ) -> io::Result<()> {
+    let project_fact = candidate.kind == DerivedKind::Knowledge
+        && candidate.attribution == Attribution::UncertainInference
+        && candidate.sources.len() == 1
+        && connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM documents WHERE id = ?1 AND kind = 'project_source')",
+                [candidate.sources[0].0],
+                |row| row.get::<_, bool>(0),
+            )
+            .map_err(db_error)?;
     if matches!(candidate.kind, DerivedKind::Knowledge | DerivedKind::Task)
-        && matches!(
+        && (matches!(
             candidate.attribution,
             Attribution::DirectUser | Attribution::ExplicitObjective | Attribution::OwnerCorrection
-        )
+        ) || project_fact)
     {
         connection
             .execute(
@@ -756,10 +800,16 @@ fn expected_direct_index(connection: &Connection) -> io::Result<Vec<(i64, String
         let (id, revision, encoded) = row.map_err(db_error)?;
         let payload: DerivedPayload =
             serde_json::from_str(&encoded).map_err(|_| invalid("Invalid derived payload"))?;
-        if matches!(
+        let project_fact: bool = payload.attribution == Attribution::UncertainInference
+            && connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM derived_edges e JOIN documents p ON p.id = e.parent_id WHERE e.child_id = ?1 AND p.kind = 'project_source')",
+                [id], |row| row.get(0),
+            ).map_err(db_error)?;
+        if (matches!(
             payload.attribution,
             Attribution::DirectUser | Attribution::ExplicitObjective | Attribution::OwnerCorrection
-        ) && eligible_source(connection, id, revision, None, None, &mut HashSet::new())?
+        ) || project_fact)
+            && eligible_source(connection, id, revision, None, None, &mut HashSet::new())?
         {
             expected.push((id, payload.text));
         }
@@ -807,9 +857,15 @@ fn insert_candidate(
     authorized: Option<&StorageLease>,
     selected_capture: Option<&ObservationLease>,
     replaces_id: Option<i64>,
+    project_metadata: Option<(&str, u32)>,
 ) -> io::Result<i64> {
     let mut payload = validate_candidate(connection, candidate, authorized, selected_capture)?;
     payload.replaces_id = replaces_id;
+    if let Some((kind, line)) = project_metadata {
+        payload.project_kind = Some(kind.into());
+        payload.source_line = Some(line);
+        validate_payload(connection, candidate.kind, &payload)?;
+    }
     let encoded = serde_json::to_string(&payload).map_err(io::Error::other)?;
     if encoded.len() > MAX_PAYLOAD_BYTES {
         return Err(input("Derived payload exceeds document limit"));
@@ -930,10 +986,9 @@ fn collect_screen_roots(
 }
 
 impl ContextEngine {
-    /// Admit one unverified claim from a complete, still-current project
-    /// document. The producer supplies only bounded text; Rust fixes the
-    /// attribution and verifies the source edge inside the transaction.
-    #[allow(dead_code)] // Boundary 04 supplies the model-backed producer.
+    /// Fixture-only admission exercises source invalidation without a model.
+    /// Production refresh uses the typed, excerpt-checked batch path below.
+    #[cfg(test)]
     pub(crate) fn commit_project_fact(
         &mut self,
         root: &crate::projects::selection::RootGrant,
@@ -959,7 +1014,11 @@ impl ContextEngine {
             .checked_add(1)
             .ok_or_else(|| invalid("Context epoch exhausted"))?;
         let transaction = self.connection.transaction().map_err(db_error)?;
-        let id = insert_candidate(&transaction, &candidate, 1, None, None, None)?;
+        if !super::project_source::pending(&transaction, source.0, source.1)? {
+            return Err(input("Project source has already been processed"));
+        }
+        let id = insert_candidate(&transaction, &candidate, 1, None, None, None, None)?;
+        super::project_source::mark_processed(&transaction, source.0, source.1)?;
         retain_derived(&transaction)?;
         if !super::project_source::current_source(&transaction, root, source.0, source.1)? {
             return Err(input("Project source changed during fact commit"));
@@ -967,6 +1026,72 @@ impl ContextEngine {
         transaction.commit().map_err(db_error)?;
         self.authority_epoch = next_epoch;
         Ok(id)
+    }
+
+    /// Commit at most two source-backed, explicitly unverified facts as one
+    /// unit. Empty valid proposals consume the source without inventing data.
+    pub(crate) fn commit_project_facts(
+        &mut self,
+        root: &crate::projects::selection::RootGrant,
+        snapshot_epoch: u64,
+        source: (i64, i64),
+        excerpt: &str,
+        facts: &[ProjectFact],
+    ) -> io::Result<Vec<i64>> {
+        self.recheck_project_sources(root)?;
+        if self.authority_epoch != snapshot_epoch
+            || facts.len() > 2
+            || !super::project_source::current_source(&self.connection, root, source.0, source.1)?
+            || !super::project_source::matches_excerpt(
+                &self.connection,
+                source.0,
+                source.1,
+                excerpt,
+            )?
+        {
+            return Err(input("Project source changed before refresh commit"));
+        }
+        let next_epoch = self
+            .authority_epoch
+            .checked_add(1)
+            .ok_or_else(|| invalid("Context epoch exhausted"))?;
+        let transaction = self.connection.transaction().map_err(db_error)?;
+        if !super::project_source::pending(&transaction, source.0, source.1)? {
+            return Err(input("Project source is already processed"));
+        }
+        let mut ids = Vec::new();
+        let mut texts = HashSet::new();
+        for fact in facts {
+            if !texts.insert(fact.text.to_lowercase()) {
+                return Err(input("Duplicate project fact"));
+            }
+            let candidate = DerivedCandidate {
+                kind: DerivedKind::Knowledge,
+                text: fact.text.clone(),
+                attribution: Attribution::UncertainInference,
+                origin: None,
+                sources: vec![source],
+            };
+            ids.push(insert_candidate(
+                &transaction,
+                &candidate,
+                1,
+                None,
+                None,
+                None,
+                Some((&fact.kind, fact.line)),
+            )?);
+        }
+        super::project_source::mark_processed(&transaction, source.0, source.1)?;
+        retain_derived(&transaction)?;
+        if !super::project_source::current_source(&transaction, root, source.0, source.1)?
+            || !super::project_source::matches_excerpt(&transaction, source.0, source.1, excerpt)?
+        {
+            return Err(input("Project source changed during refresh commit"));
+        }
+        transaction.commit().map_err(db_error)?;
+        self.authority_epoch = next_epoch;
+        Ok(ids)
     }
 
     /// Add a small, recent background record to every normal Ask snapshot.
@@ -1205,6 +1330,12 @@ impl ContextEngine {
             .collect::<Result<Vec<_>, _>>()
             .map_err(db_error)?;
         let parent = parents.first().copied();
+        let source_reference = parent
+            .map(|(source_id, _)| {
+                super::project_source::citation(&self.connection, source_id, payload.source_line)
+            })
+            .transpose()?
+            .flatten();
         let scope = if let Some(root) = roots.first() {
             let encoded: String = self
                 .connection
@@ -1247,6 +1378,7 @@ impl ContextEngine {
             kind: kind.label(),
             uncertainty,
             scope,
+            source_reference,
             screen_roots: roots,
         }))
     }
@@ -1502,7 +1634,7 @@ impl ContextEngine {
                 return Ok(None);
             }
         }
-        let id = insert_candidate(&transaction, candidate, 1, storage, capture, None)?;
+        let id = insert_candidate(&transaction, candidate, 1, storage, capture, None, None)?;
         for (source_id, revision) in &candidate.sources {
             transaction
                 .execute(
@@ -1794,7 +1926,7 @@ impl ContextEngine {
             .checked_add(1)
             .ok_or_else(|| io::Error::other("Context epoch exhausted"))?;
         let transaction = self.connection.transaction().map_err(db_error)?;
-        let id = insert_candidate(&transaction, candidate, 1, authorized, None, None)?;
+        let id = insert_candidate(&transaction, candidate, 1, authorized, None, None, None)?;
         retain_derived(&transaction)?;
         transaction.commit().map_err(db_error)?;
         self.authority_epoch = next_epoch;
@@ -1865,6 +1997,7 @@ impl ContextEngine {
             authorized,
             None,
             Some(id),
+            None,
         )?;
         retain_derived(&transaction)?;
         rebuild_derived_index(&transaction)?;

@@ -32,6 +32,9 @@ pub(super) struct ProjectSource {
     size: u64,
     truncated: bool,
     available: bool,
+    /// An unchanged source never re-learns after its fact is forgotten.
+    #[serde(default)]
+    processed: bool,
 }
 
 pub(super) fn parse(encoded: &str) -> io::Result<ProjectSource> {
@@ -94,6 +97,7 @@ pub(super) fn validate_document(
         || (item.available && !item.truncated && item.fingerprint.is_none())
         || (!item.available && (item.fingerprint.is_some() || item.size != 0 || item.truncated))
         || (item.truncated && item.fingerprint.is_some())
+        || (item.processed && (!item.available || item.truncated))
         || item.fingerprint.as_ref().is_some_and(|value| {
             value.len() != 64
                 || !value
@@ -180,6 +184,7 @@ fn observed(root: &RootGrant, project_id: &str, path: &str) -> io::Result<Projec
         size: 0,
         truncated: false,
         available: false,
+        processed: false,
     };
     match docs::read_document(
         root,
@@ -237,6 +242,23 @@ fn supersede(connection: &Connection, source_id: i64) -> io::Result<()> {
 }
 
 impl ContextEngine {
+    pub(crate) fn project_source_matches(
+        &self,
+        source: (i64, i64),
+        excerpt: &str,
+    ) -> io::Result<bool> {
+        matches_excerpt(&self.connection, source.0, source.1, excerpt)
+    }
+
+    pub(crate) fn project_source_pending(
+        &self,
+        source: (i64, i64),
+        excerpt: &str,
+    ) -> io::Result<bool> {
+        Ok(pending(&self.connection, source.0, source.1)?
+            && matches_excerpt(&self.connection, source.0, source.1, excerpt)?)
+    }
+
     /// Re-read a complete file before publishing a source revision. A changed
     /// revision invalidates old facts in the same transaction as its metadata.
     // Boundary 04 connects selection refresh after its expanded confirmation.
@@ -340,6 +362,89 @@ impl ContextEngine {
         }
         root.check_current()
     }
+}
+
+pub(super) fn pending(connection: &Connection, source_id: i64, revision: i64) -> io::Result<bool> {
+    let row: Option<(i64, String, String)> = connection.query_row(
+        "SELECT revision, lifecycle, payload FROM documents WHERE id = ?1 AND kind = 'project_source'",
+        [source_id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    ).optional().map_err(db_error)?;
+    Ok(row.is_some_and(|(actual, lifecycle, encoded)| {
+        actual == revision
+            && lifecycle == "active"
+            && parse(&encoded)
+                .is_ok_and(|source| !source.processed && source.available && !source.truncated)
+    }))
+}
+
+pub(super) fn mark_processed(
+    connection: &Connection,
+    source_id: i64,
+    revision: i64,
+) -> io::Result<()> {
+    let encoded: String = connection.query_row(
+        "SELECT payload FROM documents WHERE id = ?1 AND kind = 'project_source' AND revision = ?2 AND lifecycle = 'active'",
+        params![source_id, revision], |row| row.get(0),
+    ).map_err(db_error)?;
+    let mut source = parse(&encoded)?;
+    if !source.available || source.truncated {
+        return Err(input("Project source is not complete"));
+    }
+    source.processed = true;
+    connection.execute(
+        "UPDATE documents SET payload = ?1, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?2",
+        params![serde_json::to_string(&source).map_err(io::Error::other)?, source_id],
+    ).map_err(db_error)?;
+    Ok(())
+}
+
+pub(crate) fn matches_excerpt(
+    connection: &Connection,
+    source_id: i64,
+    revision: i64,
+    excerpt: &str,
+) -> io::Result<bool> {
+    let encoded: Option<String> = connection.query_row(
+        "SELECT payload FROM documents WHERE id = ?1 AND kind = 'project_source' AND revision = ?2 AND lifecycle = 'active'",
+        params![source_id, revision], |row| row.get(0),
+    ).optional().map_err(db_error)?;
+    Ok(encoded.is_some_and(|value| {
+        parse(&value).is_ok_and(|source| {
+            source.fingerprint.as_deref()
+                == Some(format!("{:x}", Sha256::digest(excerpt.as_bytes())).as_str())
+        })
+    }))
+}
+
+pub(super) fn citation(
+    connection: &Connection,
+    source_id: i64,
+    line: Option<u32>,
+) -> io::Result<Option<String>> {
+    let row: Option<(String, String)> = connection
+        .query_row(
+            "SELECT kind, payload FROM documents WHERE id = ?1",
+            [source_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(db_error)?;
+    let Some((kind, encoded)) = row else {
+        return Ok(None);
+    };
+    if kind != "project_source" {
+        return Ok(None);
+    }
+    let source = parse(&encoded)?;
+    let location = line.map_or_else(
+        || source.relative_path.clone(),
+        |line| format!("{}:{line}", source.relative_path),
+    );
+    let fingerprint = source.fingerprint.as_deref().unwrap_or("unavailable");
+    Ok(Some(format!(
+        "{location} observed={} sha256={fingerprint}",
+        source.observed_at
+    )))
 }
 
 pub(super) fn eligible(connection: &Connection, encoded: &str) -> io::Result<bool> {
@@ -668,5 +773,50 @@ mod tests {
                 .1,
             2
         );
+    }
+
+    #[test]
+    fn invalid_second_fact_rolls_back_first_and_processing_marker() {
+        let (temp, router, project_id) = project();
+        let excerpt = "Architecture uses a worker.";
+        fs::write(temp.path().join("source/README.md"), excerpt).unwrap();
+        let lease = router.admit().unwrap();
+        let root = lease.root_grant.as_ref().unwrap();
+        let mut engine = lease.engine.lock().unwrap();
+        let source = engine
+            .sync_project_document(root, &project_id, "README.md")
+            .unwrap()
+            .unwrap();
+        let epoch = engine.authority_epoch();
+        let valid = crate::context::engine::ProjectFact {
+            kind: "architecture".into(),
+            text: "Architecture uses a worker".into(),
+            line: 1,
+        };
+        let invalid = crate::context::engine::ProjectFact {
+            kind: "architecture".into(),
+            text: "Bad second fact".into(),
+            line: 0,
+        };
+        assert!(
+            engine
+                .commit_project_facts(root, epoch, source, excerpt, &[valid.clone(), invalid])
+                .is_err()
+        );
+        assert!(engine.project_source_pending(source, excerpt).unwrap());
+        assert!(
+            engine
+                .derived_recall("architecture worker", None)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            engine
+                .commit_project_facts(root, epoch, source, excerpt, &[valid])
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(!engine.project_source_pending(source, excerpt).unwrap());
     }
 }

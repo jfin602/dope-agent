@@ -921,7 +921,7 @@ fn handle_client(
                     project_confirmation(
                         &mut stream,
                         &format!(
-                            "Select project '{}' at {}? This grants bounded on-demand reads of regular files under this folder, including hidden files that may contain secrets. Terminal Diagnostics will be ready if its offline, read-only OS sandbox passes preflight; every exact command still needs separate approval. This does not grant writes or screen access",
+                            "Select project '{}' at {}? This grants bounded on-demand reads of regular files under this folder, including hidden files that may contain secrets. Eligible documentation may be read automatically and concise, unverified source-derived facts stored in this project's private brain. Terminal Diagnostics will be ready if its offline, read-only OS sandbox passes preflight; every exact command still needs separate approval. This does not grant writes or screen access",
                             project.name,
                             root.display(),
                         ),

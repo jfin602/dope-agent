@@ -210,6 +210,7 @@ impl ContextEngine {
                         kind: "diagnostic",
                         uncertainty: "verified_execution_only",
                         scope: "normal".into(),
+                        source_reference: None,
                         screen_roots: Vec::new(),
                     },
                 ));
