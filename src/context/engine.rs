@@ -33,7 +33,15 @@ const MAINTENANCE_VERSION: i64 = 8;
 const DERIVED_VERSION: i64 = 7;
 const PREVIOUS_VERSION: i64 = 6;
 const LEGACY_VERSION: i64 = 5;
-const SCHEMA: &str = "CREATE TABLE documents (\
+const EXCHANGE_VERSION: i64 = 1;
+const V1_SCHEMA: &str = "CREATE TABLE exchanges (\
+    id INTEGER PRIMARY KEY, \
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')), \
+    user_message TEXT NOT NULL, \
+    final_answer TEXT NOT NULL, \
+    tool_backed INTEGER NOT NULL CHECK (tool_backed IN (0, 1))\
+)";
+const V8_SCHEMA: &str = "CREATE TABLE documents (\
     id INTEGER PRIMARY KEY AUTOINCREMENT, \
     kind TEXT NOT NULL, \
     created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')), \
@@ -44,6 +52,18 @@ const SCHEMA: &str = "CREATE TABLE documents (\
     lifecycle TEXT NOT NULL, \
     tool_backed INTEGER NOT NULL CHECK (tool_backed IN (0, 1)), \
     payload TEXT NOT NULL CHECK (json_valid(payload) AND length(CAST(payload AS BLOB)) <= 40960)\
+)";
+const SCHEMA: &str = "CREATE TABLE documents (\
+    id INTEGER PRIMARY KEY AUTOINCREMENT, \
+    kind TEXT NOT NULL, \
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')), \
+    updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')), \
+    scope TEXT NOT NULL, \
+    source TEXT NOT NULL, \
+    revision INTEGER NOT NULL CHECK (revision > 0), \
+    lifecycle TEXT NOT NULL, \
+    tool_backed INTEGER NOT NULL CHECK (tool_backed IN (0, 1)), \
+    payload TEXT NOT NULL CHECK (json_valid(payload) AND length(CAST(payload AS BLOB)) <= 262144)\
 )";
 const INDEX: &str = "CREATE INDEX documents_scope_id ON documents(scope, id)";
 const EXPIRY_COLUMN: &str = "ALTER TABLE documents ADD COLUMN expires_at TEXT";
@@ -61,10 +81,12 @@ const MAINTENANCE_SCHEMA: &str = "CREATE TABLE maintenance_sources (source_id IN
 const MAX_REQUEST_BYTES: usize = 4096;
 const MAX_ANSWER_BYTES: usize = 32 * 1024;
 const MAX_CORRECTION_BYTES: usize = 2048;
-const MAX_PAYLOAD_BYTES: usize = 40 * 1024;
+const MAX_PAYLOAD_BYTES: usize = 256 * 1024;
 const MAX_DOCUMENTS: i64 = 500;
 const MAX_CORRECTIONS: i64 = 128;
-const MAX_TOTAL_PAYLOAD_BYTES: i64 = 16 * 1024 * 1024;
+// Five hundred maximum-sized v1 text pairs can expand sixfold when JSON
+// escapes control characters. Leave room for their exact migration.
+const MAX_TOTAL_PAYLOAD_BYTES: i64 = 112 * 1024 * 1024;
 const MAX_RECENT: i64 = 16;
 const MAX_SEARCH_QUERY_BYTES: usize = 512;
 const MAX_SEARCH_TERMS: usize = 8;
@@ -83,7 +105,8 @@ const LINEAGE_SQL: &str = "WITH RECURSIVE lineage(id) AS (\
  AND (c.expires_at IS NULL OR (strftime('%Y-%m-%dT%H:%M:%fZ', c.expires_at) = c.expires_at \
  AND c.expires_at > ?1))) ";
 
-/// V1 IDs are never imported. AUTOINCREMENT also prevents reuse after deletion.
+/// Legacy v1 IDs are imported unchanged. AUTOINCREMENT prevents their reuse
+/// after an owner deletes the highest migrated document.
 pub(crate) struct ContextEngine {
     connection: Connection,
     path: Option<PathBuf>,
@@ -220,7 +243,8 @@ impl ContextEngine {
         })
     }
 
-    /// Open a private on-disk engine; never interprets an older file as context.
+    /// Open the private on-disk engine, upgrading a recognized older schema
+    /// transactionally before any request can use its documents.
     pub(crate) fn open_for_paths(paths: &AgentPaths) -> io::Result<Self> {
         let parent = paths
             .memory_dir()
@@ -347,6 +371,7 @@ impl ContextEngine {
             // never be the sole basis for changing an existing file.
             validate_existing(&connection)?;
             match database_version(&connection)? {
+                EXCHANGE_VERSION => migrate_v1(&mut connection)?,
                 LEGACY_VERSION => {
                     upgrade_v5(&mut connection)?;
                     upgrade_v6(&mut connection)?;
@@ -379,11 +404,11 @@ impl ContextEngine {
                 }
                 PROJECT_SOURCE_PREVIOUS_VERSION => upgrade_v10(&mut connection)?,
                 VERSION => {
-                    if validate_v8_index(&connection).is_err() {
+                    if validate_v9_index(&connection).is_err() {
                         // The primary records were validated read-only above. A derived
                         // index can be rebuilt without changing their identity or bytes.
                         rebuild_fts(&mut connection)?;
-                        validate_v8_index(&connection)?;
+                        validate_v9_index(&connection)?;
                     }
                 }
                 _ => return Err(invalid("Unsupported context database version")),
@@ -1519,7 +1544,7 @@ fn create_schema_for_version(connection: &mut Connection, version: i64) -> io::R
             .execute_batch(DERIVED_SCHEMA)
             .map_err(db_error)?;
     }
-    if version == VERSION {
+    if version >= MAINTENANCE_VERSION {
         transaction
             .execute_batch(MAINTENANCE_SCHEMA)
             .map_err(db_error)?;
@@ -1527,6 +1552,154 @@ fn create_schema_for_version(connection: &mut Connection, version: i64) -> io::R
     transaction
         .execute_batch(&format!("PRAGMA user_version = {version}"))
         .map_err(db_error)?;
+    transaction.commit().map_err(db_error)
+}
+
+/// Recognize only the exact v1 table written by the former MemoryStore. Invalid
+/// or unfamiliar files remain byte-for-byte unchanged rather than being reset.
+fn validate_v1(connection: &Connection) -> io::Result<()> {
+    if schema_objects(connection)? != vec![("table".into(), "exchanges".into(), V1_SCHEMA.into())] {
+        return Err(invalid("Unexpected legacy exchange schema"));
+    }
+    let count: i64 = connection
+        .query_row("SELECT count(*) FROM exchanges", [], |row| row.get(0))
+        .map_err(db_error)?;
+    if count > MAX_DOCUMENTS {
+        return Err(invalid("Legacy exchange count exceeds retention limit"));
+    }
+    let mut statement = connection
+        .prepare("SELECT id, created_at, user_message, final_answer, tool_backed FROM exchanges ORDER BY id")
+        .map_err(db_error)?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, i64>(4)?,
+            ))
+        })
+        .map_err(db_error)?;
+    for row in rows {
+        let (id, created_at, request, answer, tool_backed) = row.map_err(db_error)?;
+        if id <= 0
+            || created_at.is_empty()
+            || !matches!(tool_backed, 0 | 1)
+            || ExchangePayload::new(&request, &answer).is_err()
+        {
+            return Err(invalid("Invalid legacy exchange"));
+        }
+    }
+    Ok(())
+}
+
+/// One transaction converts the old table directly into the current schema.
+/// Explicit IDs and text are copied without rewriting or truncation; any
+/// encoding, index, or schema failure rolls the entire file back to v1.
+fn migrate_v1(connection: &mut Connection) -> io::Result<()> {
+    migrate_v1_steps(connection, || Ok(()))
+}
+
+/// The completion hook lets a fixture fail after the full copy and index
+/// build, proving SQLite restores the original v1 file on late failure.
+fn migrate_v1_steps(
+    connection: &mut Connection,
+    before_commit: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    let transaction = connection.transaction().map_err(db_error)?;
+    validate_v1(&transaction)?;
+    let rows = {
+        let mut statement = transaction.prepare(
+            "SELECT id, created_at, user_message, final_answer, tool_backed FROM exchanges ORDER BY id"
+        ).map_err(db_error)?;
+        statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, i64>(4)?,
+                ))
+            })
+            .map_err(db_error)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(db_error)?
+    };
+    for schema in [
+        SCHEMA,
+        INDEX,
+        EXPIRY_COLUMN,
+        FTS_SCHEMA,
+        DERIVED_SCHEMA,
+        MAINTENANCE_SCHEMA,
+    ] {
+        transaction.execute_batch(schema).map_err(db_error)?;
+    }
+    for (id, created_at, request, answer, tool_backed) in &rows {
+        let payload = serde_json::to_string(&ExchangePayload::new(request, answer)?)
+            .map_err(|_| invalid("Legacy exchange cannot be encoded"))?;
+        if payload.len() > MAX_PAYLOAD_BYTES {
+            return Err(invalid("Legacy exchange exceeds current payload limit"));
+        }
+        transaction.execute(
+            "INSERT INTO documents (id, kind, created_at, updated_at, scope, source, revision, lifecycle, tool_backed, payload) VALUES (?1, 'exchange', ?2, ?2, 'normal', 'user_turn', 1, 'active', ?3, ?4)",
+            params![id, created_at, tool_backed, payload],
+        ).map_err(db_error)?;
+    }
+    check_payload_budget(&transaction)?;
+    backfill_fts(&transaction)?;
+    transaction
+        .execute_batch("DROP TABLE exchanges")
+        .map_err(db_error)?;
+    transaction
+        .execute_batch(&format!("PRAGMA user_version = {VERSION}"))
+        .map_err(db_error)?;
+    validate_v9_index(&transaction)?;
+    let migrated_count: i64 = transaction
+        .query_row("SELECT count(*) FROM documents", [], |row| row.get(0))
+        .map_err(db_error)?;
+    if migrated_count != rows.len() as i64 {
+        return Err(invalid("Legacy exchange count changed during migration"));
+    }
+    let mut copied = transaction
+        .prepare(
+            "SELECT id, created_at, updated_at, tool_backed, payload FROM documents ORDER BY id",
+        )
+        .map_err(db_error)?;
+    let copied_rows = copied
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, String>(4)?,
+            ))
+        })
+        .map_err(db_error)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(db_error)?;
+    if copied_rows.len() != rows.len() {
+        return Err(invalid("Legacy exchange copy is incomplete"));
+    }
+    for (source, copied) in rows.iter().zip(copied_rows) {
+        let (id, created_at, request, answer, tool_backed) = source;
+        let payload: ExchangePayload = serde_json::from_str(&copied.4)
+            .map_err(|_| invalid("Legacy exchange copy has invalid JSON"))?;
+        if copied.0 != *id
+            || copied.1 != *created_at
+            || copied.2 != *created_at
+            || copied.3 != *tool_backed
+            || payload.request != *request
+            || payload.answer != *answer
+        {
+            return Err(invalid("Legacy exchange changed during migration"));
+        }
+    }
+    drop(copied);
+    before_commit()?;
     transaction.commit().map_err(db_error)
 }
 
@@ -1538,9 +1711,6 @@ fn validate_existing(connection: &Connection) -> io::Result<()> {
         return Err(invalid("Database integrity check failed"));
     }
     let version = database_version(connection)?;
-    if version == 1 {
-        return Err(invalid("Legacy v1 database requires explicit retirement"));
-    }
     if !matches!(
         version,
         EXCHANGE_VERSION
@@ -1601,7 +1771,7 @@ fn validate_existing(connection: &Connection) -> io::Result<()> {
     let objects = objects.collect::<Result<Vec<_>, _>>().map_err(db_error)?;
     if objects
         != vec![
-            ("table".into(), "documents".into(), SCHEMA.into()),
+            ("table".into(), "documents".into(), V8_SCHEMA.into()),
             ("index".into(), "documents_scope_id".into(), INDEX.into()),
         ]
     {
@@ -1836,7 +2006,7 @@ fn backfill_fts(connection: &Connection) -> io::Result<()> {
 
 /// Rebuild only from validated primary rows, and roll back on any FTS failure.
 fn rebuild_fts(connection: &mut Connection) -> io::Result<()> {
-    validate_v8_schema(connection)?;
+    validate_v9_schema(connection)?;
     validate_maintenance_sources(connection)?;
     validate_documents(connection, true, true)?;
     validate_derived(connection)?;
@@ -2014,6 +2184,7 @@ fn upgrade_v8(connection: &mut Connection) -> io::Result<()> {
             "PRAGMA user_version = {DIAGNOSTIC_PREVIOUS_VERSION}"
         ))
         .map_err(db_error)?;
+    validate_v9_index(&transaction)?;
     transaction.commit().map_err(db_error)
 }
 
@@ -2074,8 +2245,8 @@ fn validate_maintenance_sources(connection: &Connection) -> io::Result<()> {
     Ok(())
 }
 
-fn validate_v8_index(connection: &Connection) -> io::Result<()> {
-    validate_v8_schema(connection)?;
+fn validate_v9_index(connection: &Connection) -> io::Result<()> {
+    validate_v9_schema(connection)?;
     validate_maintenance_sources(connection)?;
     validate_index_contents(connection)
 }
@@ -2201,7 +2372,7 @@ mod tests {
 
     fn version_five_fixture(path: &Path) {
         let connection = Connection::open(path).unwrap();
-        connection.execute_batch(SCHEMA).unwrap();
+        connection.execute_batch(V8_SCHEMA).unwrap();
         connection.execute_batch(INDEX).unwrap();
         connection.execute_batch("PRAGMA user_version = 5").unwrap();
         let maximum_request = "x".repeat(MAX_REQUEST_BYTES);
@@ -3118,14 +3289,14 @@ mod tests {
     }
 
     #[test]
-    fn total_payload_budget_rejects_a_write_without_losing_existing_context() {
-        let mut engine = ContextEngine::transient().unwrap();
-        let request = "r".repeat(MAX_REQUEST_BYTES);
-        let answer = "a".repeat(MAX_ANSWER_BYTES);
+    fn total_payload_budget_rejects_oversized_seed_without_deleting_rows() {
+        let engine = ContextEngine::transient().unwrap();
+        let request = format!("r{}", "\0".repeat(MAX_REQUEST_BYTES - 1));
+        let answer = format!("a{}", "\0".repeat(MAX_ANSWER_BYTES - 1));
         let payload =
             serde_json::to_string(&ExchangePayload::new(&request, &answer).unwrap()).unwrap();
         let payload_count = (MAX_TOTAL_PAYLOAD_BYTES as usize / payload.len()) + 1;
-        for _ in 0..payload_count - 1 {
+        for _ in 0..payload_count {
             engine.connection.execute(
                 "INSERT INTO documents (kind, scope, source, revision, lifecycle, tool_backed, payload) VALUES ('exchange', 'normal', 'user_turn', 1, 'active', 0, ?1)",
                 [&payload],
@@ -3135,7 +3306,7 @@ mod tests {
             .connection
             .query_row("SELECT count(*) FROM documents", [], |row| row.get(0))
             .unwrap();
-        assert!(engine.commit_exchange(&request, &answer, false).is_err());
+        assert!(check_payload_budget(&engine.connection).is_err());
         let after: i64 = engine
             .connection
             .query_row("SELECT count(*) FROM documents", [], |row| row.get(0))

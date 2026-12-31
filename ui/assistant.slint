@@ -979,7 +979,7 @@ export component AssistantWindow inherits Window {
             accessible-label: root.voice-button-name;
             accessible-action-default => {
                 if (voice-touch.enabled) {
-                    if (root.voice-state == "starting" || root.voice-state == "listening") { root.voice-release(); }
+                    if (root.voice-state == "listening") { root.voice-release(); }
                     else if (root.voice-state == "transcribing" || root.voice-state == "thinking" || root.voice-state == "synthesizing" || root.voice-state == "speaking" || root.voice-state == "settling") { root.voice-cancel(); }
                     else { root.voice-press(); }
                 }
@@ -1003,7 +1003,7 @@ export component AssistantWindow inherits Window {
                         if (root.voice-state == "transcribing" || root.voice-state == "thinking" || root.voice-state == "synthesizing" || root.voice-state == "speaking" || root.voice-state == "settling") { root.voice-cancel(); }
                         else { root.voice-press(); }
                     } else if (event.kind == PointerEventKind.up) {
-                        if (root.voice-state == "starting" || root.voice-state == "listening") { root.voice-release(); }
+                        if (root.voice-state == "listening") { root.voice-release(); }
                     } else if (event.kind == PointerEventKind.cancel) {
                         root.voice-cancel();
                     }

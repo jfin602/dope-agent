@@ -47,7 +47,7 @@ The pre-existing prompt files and C7 receipt remain owner-owned and are excluded
 | F1 | PASS; working source and isolated commit-candidate checks | `a215e590a96a9917b3b78524ceea1a417fe8ab61` |
 | F2 | PASS after authorized repair; source/mock and isolated commit candidate | `b69d4f5ec1e7836eb0c86c82b63a9117c48a5d80` |
 | F3 | PASS after authorized repair; source/mock, isolated candidate and direct provider measurement | `49810540ba984ce6da4d8fd5aa06f8881069bf9f` |
-| F4 | PASS: source/mock, isolated IPC and live reasoning-enabled answers | Pending commit |
+| F4 | PASS: source/mock, isolated IPC and live reasoning-enabled answers | `6f568ac02e9dff3aba5cb14c572f69702c3b1c3b` |
 
 ## Commit separation
 
@@ -110,3 +110,5 @@ F3 boundary committed as `49810540ba984ce6da4d8fd5aa06f8881069bf9f`. F4 repeated
 The authorized loaded model completed both live reasoning-enabled streamed questions: simple arithmetic in 4.915 s and train average speed in 34.746 s, each one provider request, `stop`, no retry. The latter correctly answered 40 km/h with the total-time calculation. SSE usage was not supplied; reasoning-channel presence was measured without retaining raw reasoning. Automatic live retry was not observed; exact retry success/failure and non-duplication were verified with scripted IPC. The original question completed locally through text, stream and CLI with no provider/action call. Native GUI, audible TTS, physical audio and installed acceptance remain NOT RUN.
 
 Final task changes across F1–F4: `src/inference/mod.rs`, `request.rs`, `provider.rs`, `stream.rs`, new `recovery.rs` and `recovery_tests.rs`; `src/desktop/mod.rs`, new `src/desktop/acknowledgement.rs`; `ui/assistant.slint`; task-owned additions to `docs/CONFIG.md` and `docs/VOICE.md`; four qualification receipts and this progress record. F4 itself changes only its receipt and orchestration bookkeeping. Original owner state remains intact in 20 byte-identical and seven shared paths. Temporary daemons/proxy exited and owned sockets were removed. No push, installed changes, hardware activation, model download, course advancement or other stack. Evidence: `/tmp/dope-f5-bjbl61e9/F4/`.
+
+Final boundary SHA: F4 `6f568ac02e9dff3aba5cb14c572f69702c3b1c3b`. All four boundary commits are local. This post-commit SHA entry is intentionally left as uncommitted bookkeeping; no receipt was rewritten to include its own SHA and no extra commit or amend was made. Index empty.

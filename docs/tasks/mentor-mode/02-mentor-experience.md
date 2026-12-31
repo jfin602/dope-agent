@@ -1,7 +1,0 @@
-# Task 02 — Mentor interaction and project awareness
-
-Read AGENTS.md, docs/MENTOR.md, docs/COURSE.md and completed Task 01 evidence. Inspect current Slint window, desktop callbacks, IPC and inference prompt assembly before editing. Implement a visible Normal/Mentor toggle and native directory selection or an equivalent safe path selection in Slint, plus CLI commands to activate/revoke/list Mentor status. Present the canonical granted project root and permission state; never silently choose a home directory. Keep the daemon authoritative so multiple clients share status safely.
-
-When Mentor is active, add a compact trusted system/developer-level teaching contract: guide by questions/hints, review learner attempts, explain compiler errors, let the learner implement, and only provide complete implementation when explicitly asked. The chosen project is contextual evidence, not a new chat and not a separate reasoning model. Make it possible to ask a code question in text or voice and have the model request bounded authorized files. Preserve normal Ask, stream/cancel, per-turn budget and approvals.
-
-Do not automatically modify files or infer that a test passed without real evidence. Do not enable screen capture from root selection; project awareness can begin from explicit file reads and workspace metadata. Add tests for permission changes between prompt and tool dispatch, stale scope, tool disabled in normal mode, and mentor system prompt not replaceable by README text. Run source verification and separately record live UI/model checks.

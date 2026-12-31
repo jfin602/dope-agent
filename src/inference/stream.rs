@@ -303,7 +303,7 @@ mod tests {
                 .err()
                 .unwrap()
                 .to_string()
-                .contains("output token limit")
+                .contains("finish successfully")
         );
         let mut long = b"data: ".to_vec();
         long.extend(vec![b'x'; MAX_LINE]);

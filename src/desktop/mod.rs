@@ -752,11 +752,7 @@ fn should_apply_result(active_id: u64, result_id: u64, state: &str) -> bool {
     active_id == result_id && state == "processing"
 }
 
-fn spawn_ask(
-    acknowledge: impl FnOnce(),
-    work: impl FnOnce() + Send + 'static,
-) -> io::Result<std::thread::JoinHandle<()>> {
-    acknowledge();
+fn spawn_ask(work: impl FnOnce() + Send + 'static) -> io::Result<std::thread::JoinHandle<()>> {
     std::thread::Builder::new()
         .name("desktop-ask".into())
         .spawn(work)
@@ -864,7 +860,7 @@ fn speak_queued(
             );
             result
         };
-        let result = generated.and_then(|wav| {
+        generated.and_then(|wav| {
             if speech_cancelled.load(Ordering::Acquire) {
                 return Err(io::Error::new(io::ErrorKind::Interrupted, "Speech stopped"));
             }
@@ -885,8 +881,32 @@ fn speak_queued(
             });
             tracing::debug!(request_id, "Voice playback started");
             voice_playback::play(&wav, config.output_device(), speech_cancelled.clone())
-        });
-        if let Err(error) = result {
+        })
+    })
+}
+
+/// A bounded producer may drop audio when synthesis falls behind, but never
+/// stalls the model stream or drops answer text. Cue failure is independent.
+fn drain_speech_queue(
+    receiver: mpsc::Receiver<SpeechWork>,
+    cancelled: &AtomicBool,
+    mut speak: impl FnMut(SpeechWork, u32) -> io::Result<()>,
+) -> io::Result<()> {
+    let mut first_error = None;
+    let mut phrase_id = 0_u32;
+    for work in receiver {
+        if cancelled.load(Ordering::Acquire) || first_error.is_some() {
+            continue;
+        }
+        let is_answer = matches!(work, SpeechWork::Answer(_));
+        if is_answer {
+            phrase_id = phrase_id.checked_add(1).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "Too many speech phrases")
+            })?;
+        }
+        if let Err(error) = speak(work, phrase_id)
+            && is_answer
+        {
             first_error = Some(error);
         }
     }
@@ -1232,7 +1252,6 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
         *press_voice_scope.lock().unwrap() = Some((id, scope));
         press_queued_voice.lock().unwrap().take();
         ui.set_voice_preview("".into());
-        ui.set_voice_status("".into());
         ui.set_voice_state("starting".into());
         ui.set_voice_status("Starting microphone... speak when the beep ends.".into());
         let capture_window = press_window.clone();
@@ -1311,12 +1330,6 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
                         elapsed_ms = released.elapsed().as_millis(),
                         "Voice capture finalized"
                     );
-                    if !worker_state.lock().unwrap().is(id, Phase::Transcribing) {
-                        return Err(io::Error::new(
-                            io::ErrorKind::Interrupted,
-                            "Voice capture cancelled",
-                        ));
-                    }
                     let started = std::time::Instant::now();
                     let result = crate::speech_ipc::transcribe(id, &wav);
                     tracing::debug!(
@@ -1384,7 +1397,6 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
     let cancel_voice_scope = voice_scope.clone();
     let cancel_active_voice = active_voice.clone();
     let cancel_pending = pending.clone();
-    let cancel_ack = active_ack.clone();
     window.on_voice_cancel(move || {
         let transcribing = {
             let mut state = cancel_state.lock().unwrap();
@@ -1900,15 +1912,12 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
                     .as_ref()
                     .filter(|turn| turn.request_id == request_id)
                     .map(|turn| turn.speech_cancelled.clone());
-                let (speech_sender, speech_worker) = if let (Some(config), Some(speech_cancelled)) =
+                let speech_worker = if let (Some(config), Some(speech_cancelled)) =
                     (result_voice_config, speech_cancelled.clone())
                 {
-                    // The final answer is capped by IPC; keep every classified phrase
-                    // without making model event handling wait for audio playback.
-                    let (sender, receiver) = mpsc::channel::<String>();
                     let speech_window = worker_window.clone();
                     let speech_active = result_active_voice.clone();
-                    let worker = std::thread::Builder::new()
+                    std::thread::Builder::new()
                         .name("voice-phrases".into())
                         .spawn(move || {
                             speak_queued(
@@ -1919,16 +1928,9 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 speech_active,
                                 request_id,
                             )
-                        });
-                    match worker {
-                        Ok(worker) => (Some(speech_sender), Some(worker)),
-                        Err(error) => {
-                            eprintln!("Could not start speech worker: {error}");
-                            (None, None)
-                        }
-                    }
+                        }).ok()
                 } else {
-                    (None, None)
+                    None
                 };
                 let acknowledgement = result_active_voice
                     .lock().unwrap().as_ref()
@@ -2078,10 +2080,9 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
                     && !cancelled
                         .as_ref()
                         .is_some_and(|flag| flag.load(Ordering::Acquire))
-                    && let Some(sender) = &speech_sender
                 {
                     for phrase in phrases.finish(&text) {
-                        let sent = sender.send(phrase).is_ok();
+                        let sent = speech_sender.try_send(SpeechWork::Answer(phrase)).is_ok();
                         queued_any |= sent;
                         speech_skipped |= !sent;
                     }
@@ -2390,9 +2391,6 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     let event_loop_result = slint::run_event_loop_until_quit();
-    if let Some(ack) = active_ack.borrow_mut().take() {
-        ack.stop();
-    }
     if let Some(turn) = active_voice.lock().unwrap().as_ref() {
         turn.cancelled.store(true, Ordering::Release);
         turn.speech_cancelled.store(true, Ordering::Release);
@@ -2406,7 +2404,9 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{answer, should_apply_progress, should_apply_result, spawn_ask};
+    use super::{
+        answer, should_acknowledge, should_apply_progress, should_apply_result, spawn_ask,
+    };
     use crate::protocol::Response;
     use std::io;
 
@@ -2418,25 +2418,20 @@ mod tests {
     }
 
     #[test]
-    fn f2_acknowledgement_precedes_worker_output_and_stale_progress_is_rejected() {
+    fn ask_worker_starts_after_ui_setup_and_stale_progress_is_rejected() {
         use std::sync::{Arc, Mutex};
         let events = Arc::new(Mutex::new(Vec::new()));
         let worker_events = events.clone();
-        spawn_ask(
-            || events.lock().unwrap().push("temporary acknowledgement"),
-            move || {
-                let mut events = worker_events.lock().unwrap();
-                assert_eq!(*events, ["temporary acknowledgement"]);
-                events.push("provider output");
-            },
-        )
+        events.lock().unwrap().push("UI setup");
+        spawn_ask(move || {
+            let mut events = worker_events.lock().unwrap();
+            assert_eq!(*events, ["UI setup"]);
+            events.push("provider output");
+        })
         .unwrap()
         .join()
         .unwrap();
-        assert_eq!(
-            *events.lock().unwrap(),
-            ["temporary acknowledgement", "provider output"]
-        );
+        assert_eq!(*events.lock().unwrap(), ["UI setup", "provider output"]);
         assert!(should_apply_progress(2, 2, "processing", false));
         assert!(!should_apply_progress(2, 1, "processing", false));
         assert!(!should_apply_progress(2, 2, "processing", true));

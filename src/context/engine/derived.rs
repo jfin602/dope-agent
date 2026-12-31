@@ -3154,6 +3154,23 @@ mod tests {
             .connection
             .execute("DELETE FROM derived_fts WHERE rowid = ?1", [claim])
             .unwrap();
+        // Recreate the exact older document table before exercising the v7
+        // upgrade. A version number alone cannot describe a v9 table.
+        engine
+            .connection
+            .execute_batch("ALTER TABLE documents RENAME TO documents_v9")
+            .unwrap();
+        engine.connection.execute_batch(V8_SCHEMA).unwrap();
+        engine.connection.execute_batch(EXPIRY_COLUMN).unwrap();
+        engine.connection.execute(
+            "INSERT INTO documents (id, kind, created_at, updated_at, scope, source, revision, lifecycle, tool_backed, payload, expires_at) SELECT id, kind, created_at, updated_at, scope, source, revision, lifecycle, tool_backed, payload, expires_at FROM documents_v9",
+            [],
+        ).unwrap();
+        engine
+            .connection
+            .execute_batch("DROP TABLE documents_v9")
+            .unwrap();
+        engine.connection.execute_batch(INDEX).unwrap();
         engine
             .connection
             .execute_batch("DROP TABLE maintenance_sources; PRAGMA user_version = 7")

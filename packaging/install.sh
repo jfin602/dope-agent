@@ -91,7 +91,6 @@ if [ ! -e "$config" ]; then
     mkdir -p "$HOME/.config/dope-agent"
     chmod 0700 "$HOME/.config/dope-agent"
     cat > "$config.tmp-$$" <<'EOF'
-DOPE_MEMORY_ENABLED=true
 DOPE_VOICE_ENABLED=true
 DOPE_VOICE_MODE=push-to-talk
 DOPE_STT_PROVIDER=moonshine-native

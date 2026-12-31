@@ -1,9 +1,0 @@
-# Task 01 — Explicit workspace grants
-
-Read root AGENTS.md and docs/MENTOR.md, docs/TOOLS.md, docs/CONTEXT.md, docs/COURSE.md. Inspect current `src/protocol.rs`, `src/ipc.rs`, `src/config.rs`, `src/tools/read.rs`, `src/inference/mod.rs`, `src/main.rs` and `src/desktop/mod.rs`. Work on a feature branch and preserve the existing CLI/Slint/voice flows.
-
-Implement minimal daemon-owned Mentor session state and typed IPC: enable, choose root, show status, revoke/pause. The root is explicitly picked/confirmed by the same-user client; record canonical directory identity, permission epoch and read capability in daemon memory; no implicit grant from cwd, prompt, transcript or model. Do not persist operative grants. The old exact-file read continues unchanged outside Mentor Mode.
-
-Implement bounded model-requestable read/list of *regular* files under the chosen root. Reuse tool structure rather than create a second parallel file system. Paths are relative to the granted root; enforce no escape, including traversal, symbolic links, metadata races and malicious nested directories; use secure descriptor-relative traversal or reject unsupported platforms, not `starts_with` on strings. No root grant means no workspace reads. Avoid bulk ingestion and exclude raw tool results from durable memory. Show the active root explicitly to user and model as data (not authority from the model). Respect 4096-byte IPC frames and existing context/tool limits; use paging or bounded responses instead of growing frames.
-
-Write focused unit/integration tests for: valid nested regular file, hidden file, denial before grant, `../`, absolute outside path, symlink outside, replacement race, special files, revoke while operation pending, project A→B isolation, response budget and legacy single-file behavior. Compile/test; report evidence and any source/native qualification gaps. Do not add terminal execution in this task.

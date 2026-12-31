@@ -657,6 +657,7 @@ pub(crate) fn ask_private_outcome(
             private: true,
         },
         confirm,
+        &mut |_| Ok(()),
     )
 }
 
@@ -710,7 +711,6 @@ pub(crate) fn ask_selected_stream_context_outcome(
 ) -> AgentResult<AskOutcome> {
     ask_selected_inner(
         config,
-        turn_id,
         prompt,
         selection,
         AskMode {
@@ -5259,12 +5259,6 @@ mod tests {
             let request = mock_request(&mut wire);
             assert_eq!(request["stream"], true);
             assert_eq!(request["reasoning_effort"], "none");
-            assert!(
-                request["messages"][0]["content"]
-                    .as_str()
-                    .unwrap()
-                    .contains("one or two short sentences")
-            );
             let content =
                 serde_json::json!({"choices":[{"index":0,"delta":{"content":"Hello 🌿."}}]});
             let finish =
@@ -5410,14 +5404,7 @@ mod tests {
                 let event = serde_json::json!({"choices":[{"index":0,"delta":delta}]});
                 let finish =
                     serde_json::json!({"choices":[{"index":0,"delta":{},"finish_reason":reason}]});
-                let mut body = format!("data: {event}\n\n");
-                if round == 0 {
-                    let repeated = serde_json::json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"type":"function"}]}}]});
-                    for _ in 0..15 {
-                        body.push_str(&format!("data: {repeated}\n\n"));
-                    }
-                }
-                body.push_str(&format!("data: {finish}\n\ndata: [DONE]\n\n"));
+                let body = format!("data: {event}\n\ndata: {finish}\n\ndata: [DONE]\n\n");
                 write!(wire, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
             }
         });

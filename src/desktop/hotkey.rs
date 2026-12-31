@@ -105,50 +105,6 @@ impl HoldState {
     }
 }
 
-const MICROPHONE_HOLD: Duration = Duration::from_millis(300);
-
-/// Keep a short show/hide tap separate from a deliberate push-to-talk hold.
-#[derive(Default)]
-struct HoldState {
-    pressed_at: Option<Instant>,
-    voice_started: bool,
-    window_ready: Arc<AtomicBool>,
-    hide_on_tap: Arc<AtomicBool>,
-}
-
-impl HoldState {
-    fn press(&mut self, now: Instant) -> Option<(Arc<AtomicBool>, Arc<AtomicBool>)> {
-        if self.pressed_at.is_some() {
-            return None;
-        }
-        self.pressed_at = Some(now);
-        self.window_ready = Arc::new(AtomicBool::new(false));
-        self.hide_on_tap = Arc::new(AtomicBool::new(false));
-        Some((self.window_ready.clone(), self.hide_on_tap.clone()))
-    }
-
-    fn begin_voice(&mut self, now: Instant) -> bool {
-        if self.voice_started
-            || !self.window_ready.load(Ordering::Acquire)
-            || !self
-                .pressed_at
-                .is_some_and(|pressed_at| now.duration_since(pressed_at) >= MICROPHONE_HOLD)
-        {
-            return false;
-        }
-        self.voice_started = true;
-        true
-    }
-
-    fn release(&mut self) -> Option<(bool, Arc<AtomicBool>)> {
-        self.pressed_at?;
-        let voice_started = self.voice_started;
-        self.pressed_at = None;
-        self.voice_started = false;
-        Some((voice_started, self.hide_on_tap.clone()))
-    }
-}
-
 pub(super) struct HotkeyGuard {
     stop: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,

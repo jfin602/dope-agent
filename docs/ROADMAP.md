@@ -18,7 +18,7 @@ Build one local-first, general-purpose personal assistant for Linux Mint/Cinnamo
 
 | Status for the first slice | Requirements |
 | --- | --- |
-| Implemented in source | Ask CLI, daemon IPC, local HTTP provider path, one SQLite exchange authority, bounded prompt assembly, private next-turn control, Slint desktop Ask/reply/error states, borderless drag header, Pin, X11 Sticky, one-time bottom-left placement, close-to-hide and single-instance activation |
+| Implemented in source | Ask CLI, daemon IPC, local HTTP provider path, five-exchange working history, bounded prompt assembly, Slint desktop Ask/reply/error states, borderless drag header, Pin, X11 Sticky, one-time bottom-left placement, close-to-hide and single-instance activation |
 | Verified by automated checks | Formatting, all-target compile, strict Clippy, and 31 tests passed in the MVP 1 completion pass; the mock provider test now passes |
 | Verified on Cinnamon/X11 in this source build | Corner placement, header drag, independent Pin/Sticky X11 states, visible Sticky window on Workspace 2, normal workspace behavior after disabling Sticky, and hide/reopen of the same desktop process with Pin/Sticky restored |
 | Still awaiting acceptance | A live local-model response in this desktop build, slow-request and failure interactions, installed-binary requalification, and the user's actual Cinnamon shortcut with this build |
@@ -29,6 +29,10 @@ Build one local-first, general-purpose personal assistant for Linux Mint/Cinnamo
 The integrated source follows [PROJECTS.md](PROJECTS.md) as the authority for the top-row Projects button, in-window project management, selected title and automatic Mentor behavior. Each project has a private SQLite brain under the agent home, separate from General and other projects, using the same context engine. Confirmed selection grants bounded folder reads and prepares sandboxed diagnostics only after preflight; every exact command still needs approval. The merged [project knowledge stack](tasks/mentor-mode/project-knowledge/README.md) adds bounded documentation discovery, source-linked unverified facts, freshness checks and owner controls. The [07 curated-context follow-up](tasks/mentor-mode/project-knowledge/07-curated-context.md) remains open: idle project text curation with Screen monitor off, logical `PROJECT.md` and General `MEMORY.md`, authorized code evidence and recurring accuracy checks. No extra Markdown files are created. Screen capture and writes remain separately permissioned. Native project flows, loaded-model quality, physical voice and installed diagnostics retain separate qualification gates.
 
 The separate [Mentor online research plan](tasks/mentor-mode/google-ai-overview-tool.md) selects Playwright Core with Chrome Headless Shell for a future permitted browser source. Google's Search robots instructions block the proposed automated AI Overview route. No research tool or browser bundle is implemented; baseline Mentor qualification and the learner's MVP 4.1 checkpoint are unchanged.
+
+## Post–Mentor Mode backlog: idle-aware resource suspension (proposed)
+
+After project-selected Mentor Mode is complete, add [automatic idle-aware suspension](IDLE.md) so an unattended machine does not continue spending compute on screen monitoring and background AI work. Proposed default is **5 minutes of user inactivity**, adjustable in Slint Settings. Suspend new screen capture, vision inference and deferrable background maintenance until activity returns; retain daemon/IPC readiness, permissions, memory integrity and explicitly requested long-running work. **Future work only:** no idle timer, configuration key, UI control or source implementation is claimed.
 
 ## MVP milestones
 
@@ -46,13 +50,11 @@ The separate [Mentor online research plan](tasks/mentor-mode/google-ai-overview-
 | **MVP 8 — companion packs and customization (planned)** | Declarative versioned local packs; multiple default companions; validator, preview, install/switch/remove, creator prompt kits | Offline custom packs work without recompiling; unsafe, invalid and excessive assets rejected with safe fallback |
 | **MVP 9 — community sharing (planned)** | jfin.dev companion gallery, author preview/upload, versioned downloads, licensing, moderation and reporting | Explicit user publishing/install, integrity and local validation, removal and offline operation qualified |
 
-Permissioned desktop observation is core MVP 5, not deferred until after companion work. Broader computer automation remains optional later work; having a pet never implies observation consent. Wake words, always-listening/full-duplex audio, embeddings without demonstrated benefit, other desktops and release packaging remain deferred. No unrestricted model-generated shell execution or coding-agent expansion. Model output may propose tools, but Rust checks scopes/permissions and approves side effects. [TOOLS.md](TOOLS.md) is authoritative.
+Permissioned desktop observation is core MVP 5, not deferred until after companion work. Broader computer automation remains optional later work; having a pet never implies observation consent. Wake words, always-listening/full-duplex audio, embeddings without demonstrated benefit, other desktops and broader distro packaging remain deferred. No unrestricted model-generated shell execution or default coding-agent expansion. Optional project-selected Mentor Mode adds bounded teaching tools only with a confirmed workspace scope and separately opted-in OS-sandboxed terminal; the selected directory alone never authorizes commands. Model output may propose tools, but Rust checks scopes/permissions and approves side effects. [TOOLS.md](TOOLS.md) is authoritative.
 
-The current desktop control decision is one Memory enabled checkbox in Settings and one Screen monitor checkbox shared by the main window and Settings. Screen monitor defaults off and selects the full local X11 display without window IDs or separate grants. The present source samples full-display pixels on a configurable timer and captures fresh frames for screen-related questions. The current source requests structured activity detail with up to three recent same-grant observations as continuity hints, then compacts small batches into uncertain episodes. Live detail quality, clean provider interruption and resource qualification still require direct acceptance.
+## MVP 5 delivery order — source implementation integrated; live gates open
 
-## MVP 5 delivery order — Stack 5 PARTIAL; external gates OPEN
-
-The [context contract](CONTEXT.md) and [memory contract](MEMORY.md) are authoritative. Stacks 1–4 have source/fixture receipts. [Stack 5 P10](tasks/mvp5/qualification/stack-05-p10.md) adjudicates P1–P9: bounded X11 transport, text-only daemon maintenance, eligible derived recall and buffered grounded-answer delivery have source evidence, while native event production, complete integrated source coverage, exact real image proof, physical voice, installed restart and paired resource measurements remain open. Keep MVP 4 and managed-speech qualification evidence intact. MVP 6 must measure real contextual recall, screen-grounded assistance, and observation impact on voice latency; do not mark MVP 5 complete from source-only tests.
+The [context contract](CONTEXT.md) and [memory contract](MEMORY.md) are authoritative. The [staged prompts](tasks/mvp5/README.md) cover safe migration, one authoritative engine, retrieval, working activity context, observation permissions before capture, multimodal qualification, prioritized background scheduling, consolidation and full privacy/accuracy gates. Keep MVP 4 and managed-speech qualification evidence intact. MVP 6 must measure real contextual recall, screen-grounded assistance, and observation impact on voice latency; do not mark MVP 5 complete from source-only tests.
 
 ## Companion sequence and scope — future work only
 
@@ -74,7 +76,7 @@ MVP 4's [seven voice prompts](tasks/mvp4/README.md) remain unchanged: actual mic
 
 Reference docs: [Window properties](https://docs.slint.dev/latest/docs/slint/reference/window/window/), [WindowMoveArea](https://docs.slint.dev/latest/docs/slint/reference/window/windowmovearea/), [Rust window positioning](https://docs.slint.dev/latest/docs/rust/slint/struct.Window).
 
-The CLI-to-provider path exists. Existing IPC frames are capped at 4096 bytes; a separate turn lock orders requests while the engine mutex is released during HTTP.
+The CLI-to-provider path exists. Existing IPC frames are capped at 4096 bytes; a separate turn lock orders requests while the conversation mutex is released during HTTP.
 
 ## MVP 2 — small Rust-native tool loop (implemented in source)
 
