@@ -333,6 +333,38 @@ pub fn ipc_action(request: Request) -> ExitCode {
             ExitCode::SUCCESS
         }
 
+        Ok(Response::ProjectDocs {
+            brain,
+            epoch,
+            entries,
+            unavailable,
+            skipped,
+            truncated,
+        }) => {
+            println!("Documentation for {brain:?}, epoch {epoch}:");
+            for entry in entries {
+                println!(
+                    "  {} ({} bytes{})",
+                    entry.path,
+                    entry.size,
+                    if entry.truncated {
+                        ", excerpt truncated"
+                    } else {
+                        ""
+                    }
+                );
+            }
+            println!(
+                "Unavailable: {unavailable}; skipped: {skipped}; coverage: {}",
+                if truncated {
+                    "partial"
+                } else {
+                    "bounded complete"
+                }
+            );
+            ExitCode::SUCCESS
+        }
+
         Ok(Response::ScopedMemoryPage {
             brain,
             epoch,
@@ -520,6 +552,7 @@ pub fn help() {
             "project rename|relink|unregister|restore|delete-brain  Manage registered projects\n",
             "project memory|learn  Inspect private memory and record owner learning notes\n",
             "project terminal status|enable|revoke  Manage separate sandbox diagnostic permission\n",
+            "project docs            Map bounded eligible project documentation\n",
             "voice status            Show configured local speech capability\n",
             "voice probe <wav>       Probe STT/TTS without microphone or playback\n",
             "observe status         Show live screen permission\n",

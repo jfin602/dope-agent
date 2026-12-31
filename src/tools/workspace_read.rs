@@ -80,7 +80,7 @@ fn invalid_path() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, "Invalid relative project path")
 }
 
-fn open_beneath(root: &RootGrant, path: &str, directory: bool) -> io::Result<File> {
+pub(crate) fn open_beneath(root: &RootGrant, path: &str, directory: bool) -> io::Result<File> {
     root.check_current()?;
     validate(path, directory)?;
     let path = CString::new(path).map_err(|_| invalid_path())?;

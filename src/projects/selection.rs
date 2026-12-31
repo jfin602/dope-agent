@@ -264,6 +264,54 @@ impl BrainRouter {
         ))
     }
 
+    /// Unlike an Ask, a documentation map does not hold a brain lease. A
+    /// switch or interactive turn can supersede it; each file boundary checks
+    /// this scope before any map is returned.
+    pub(crate) fn document_snapshot(
+        &self,
+        brain: &BrainId,
+        epoch: u64,
+    ) -> io::Result<Arc<RootGrant>> {
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| io::Error::other("Brain router poisoned"))?;
+        if !matches!(brain, BrainId::Project(_))
+            || &state.active != brain
+            || state.epoch != epoch
+            || state.in_flight != 0
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "Document map requires an idle selected project",
+            ));
+        }
+        let root = state
+            .root_grant
+            .as_ref()
+            .ok_or_else(|| io::Error::other("Project read grant missing"))?;
+        root.check_current()?;
+        Ok(Arc::clone(root))
+    }
+
+    pub(crate) fn check_document_scan(&self, brain: &BrainId, epoch: u64) -> io::Result<()> {
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| io::Error::other("Brain router poisoned"))?;
+        if &state.active != brain || state.epoch != epoch || state.in_flight != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "Document scan yielded to a newer request or project scope",
+            ));
+        }
+        state
+            .root_grant
+            .as_ref()
+            .ok_or_else(|| io::Error::other("Project read grant missing"))?
+            .check_current()
+    }
+
     pub(crate) fn enable_terminal(&self, expected: &BrainId, epoch: u64) -> io::Result<u64> {
         let mut state = self
             .state

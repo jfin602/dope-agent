@@ -1,7 +1,7 @@
 use crate::projects::{self, Registry};
 use crate::protocol::{
-    BrainId, Decision, MemoryTarget, ObservationAction, ProjectEntry, Request, Response,
-    StreamEvent,
+    BrainId, Decision, MemoryTarget, ObservationAction, ProjectDocEntry, ProjectEntry, Request,
+    Response, StreamEvent,
 };
 use crate::speech_ipc::SpeechShared;
 
@@ -586,6 +586,7 @@ fn handle_client(
             | Request::ProjectGeneral
             | Request::BrainStatus
             | Request::TerminalStatus
+            | Request::ProjectDocs { .. }
             | Request::TerminalChange { .. })
     );
     let brain_lease = if line.ends_with(b"\n") && !management && decoded.is_ok() {
@@ -872,6 +873,34 @@ fn handle_client(
                         config.brains.revoke_terminal(&brain, epoch)?;
                     }
                     Ok(terminal_status_response(&config))
+                })();
+                result.unwrap_or_else(|error| Response::Error {
+                    message: error.to_string(),
+                })
+            }
+
+            Ok(Request::ProjectDocs { brain, epoch }) => {
+                let result = (|| -> io::Result<Response> {
+                    let root = config.brains.document_snapshot(&brain, epoch)?;
+                    let map = projects::docs::discover(&root, || {
+                        config.brains.check_document_scan(&brain, epoch)
+                    })?;
+                    Ok(Response::ProjectDocs {
+                        brain,
+                        epoch,
+                        entries: map
+                            .documents
+                            .into_iter()
+                            .map(|doc| ProjectDocEntry {
+                                path: doc.path,
+                                size: doc.size,
+                                truncated: doc.truncated,
+                            })
+                            .collect(),
+                        unavailable: map.unavailable.len(),
+                        skipped: map.skipped,
+                        truncated: map.truncated,
+                    })
                 })();
                 result.unwrap_or_else(|error| Response::Error {
                     message: error.to_string(),
@@ -3850,6 +3879,88 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn project_doc_map_is_brain_scoped_and_contains_no_source_body() {
+        let temp = tempfile::tempdir().unwrap();
+        let parent = temp.path().join(".config");
+        fs::create_dir(&parent).unwrap();
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+        let registry = Registry::new(parent.join("dope-agent"));
+        let root_a = temp.path().join("a");
+        let root_b = temp.path().join("b");
+        fs::create_dir(&root_a).unwrap();
+        fs::create_dir(&root_b).unwrap();
+        fs::set_permissions(&root_a, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&root_b, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(root_a.join("README.md"), "A_SOURCE_ONLY_BODY").unwrap();
+        fs::write(root_b.join("README.md"), "B_SOURCE_ONLY_BODY").unwrap();
+        let a = registry.create_existing("A", &root_a).unwrap();
+        let b = registry.create_existing("B", &root_b).unwrap();
+        let mut config = Arc::try_unwrap(test_config()).ok().unwrap();
+        config.memory_path = parent.join("dope-agent/memory.db");
+        let server = RunningServer::with_config(Arc::new(config));
+        let general_epoch = match server.request(&Request::BrainStatus) {
+            Response::BrainStatus { epoch, .. } => epoch,
+            other => panic!("{other:?}"),
+        };
+        assert!(matches!(
+            server.request(&Request::ProjectDocs {
+                brain: BrainId::General,
+                epoch: general_epoch,
+            }),
+            Response::Error { .. }
+        ));
+        let selected_a = request_at_with_approval(
+            &Request::ProjectSelect { id: a.id.clone() },
+            &server.socket.path,
+            &mut |_, _| Ok(true),
+        )
+        .unwrap();
+        let epoch_a = match selected_a {
+            Response::BrainStatus { epoch, .. } => epoch,
+            other => panic!("{other:?}"),
+        };
+        let a_map = server.request(&Request::ProjectDocs {
+            brain: BrainId::Project(a.id.clone()),
+            epoch: epoch_a,
+        });
+        assert!(
+            matches!(&a_map, Response::ProjectDocs { entries, .. } if entries.len() == 1 && entries[0].path == "README.md")
+        );
+        assert!(!format!("{a_map:?}").contains("A_SOURCE_ONLY_BODY"));
+        let selected_b = request_at_with_approval(
+            &Request::ProjectSelect { id: b.id.clone() },
+            &server.socket.path,
+            &mut |_, _| Ok(true),
+        )
+        .unwrap();
+        let epoch_b = match selected_b {
+            Response::BrainStatus { epoch, .. } => epoch,
+            other => panic!("{other:?}"),
+        };
+        assert!(matches!(
+            server.request(&Request::ProjectDocs {
+                brain: BrainId::Project(a.id.clone()),
+                epoch: epoch_a,
+            }),
+            Response::Error { .. }
+        ));
+        assert!(matches!(
+            server.request(&Request::ProjectDocs {
+                brain: BrainId::Project(b.id.clone()),
+                epoch: epoch_b,
+            }),
+            Response::ProjectDocs { entries, .. } if entries.len() == 1 && entries[0].path == "README.md"
+        ));
+        for (project, marker) in [
+            (&a, b"A_SOURCE_ONLY_BODY".as_slice()),
+            (&b, b"B_SOURCE_ONLY_BODY".as_slice()),
+        ] {
+            let bytes = fs::read(registry.database_path(&project.id).unwrap()).unwrap();
+            assert!(!bytes.windows(marker.len()).any(|window| window == marker));
+        }
     }
 
     #[test]

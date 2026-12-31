@@ -47,6 +47,10 @@ pub enum Request {
         epoch: u64,
         enable: bool,
     },
+    ProjectDocs {
+        brain: BrainId,
+        epoch: u64,
+    },
     /// Selection requires an exact confirmation of the canonical project root.
     ProjectSelect {
         id: String,
@@ -257,6 +261,14 @@ pub struct ProjectEntry {
     pub active: bool,
 }
 
+/// Metadata only; documentation excerpts never cross this status response.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectDocEntry {
+    pub path: String,
+    pub size: u64,
+    pub truncated: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MemoryTarget {
@@ -306,6 +318,14 @@ pub enum Response {
         root: Option<String>,
         enabled: bool,
         sandbox: String,
+    },
+    ProjectDocs {
+        brain: BrainId,
+        epoch: u64,
+        entries: Vec<ProjectDocEntry>,
+        unavailable: usize,
+        skipped: usize,
+        truncated: bool,
     },
     Uptime {
         seconds: u64,

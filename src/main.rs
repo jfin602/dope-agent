@@ -459,6 +459,9 @@ fn main() -> ExitCode {
                     }
                 }
                 [action] if action == "status" => commands::ipc_action(Request::BrainStatus),
+                [action] if action == "docs" => commands::project_scoped_action(|brain, epoch| {
+                    Request::ProjectDocs { brain, epoch }
+                }),
                 [group, action] if group == "terminal" && action == "status" => {
                     commands::ipc_action(Request::TerminalStatus)
                 }
