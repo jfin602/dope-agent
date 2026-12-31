@@ -6,6 +6,7 @@ use crate::protocol::{
 use crate::speech_ipc::SpeechShared;
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
 use std::env;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -18,12 +19,43 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::config::AgentConfig;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use tracing::{info, warn};
 
 pub(crate) const MAX_FRAME_BYTES: usize = 4096;
 const MAX_WORKERS: usize = 8;
+
+/// A duplicate live request cannot enter the provider or repeat an action
+/// while its first socket is still running. Durable reconciliation happens in
+/// the context engine after this short RAM reservation succeeds.
+static ACTIVE_TURN_KEYS: LazyLock<Mutex<HashSet<String>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
+
+struct TurnKeyLease(String);
+
+impl TurnKeyLease {
+    fn reserve(key: &str) -> io::Result<Self> {
+        let mut active = ACTIVE_TURN_KEYS
+            .lock()
+            .map_err(|_| io::Error::other("Turn key state poisoned"))?;
+        if !active.insert(key.to_owned()) {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "This turn is still in progress",
+            ));
+        }
+        Ok(Self(key.to_owned()))
+    }
+}
+
+impl Drop for TurnKeyLease {
+    fn drop(&mut self) {
+        if let Ok(mut active) = ACTIVE_TURN_KEYS.lock() {
+            active.remove(&self.0);
+        }
+    }
+}
 
 // Shared socket location for the client and server
 pub fn socket_path() -> io::Result<PathBuf> {
@@ -585,6 +617,7 @@ fn handle_client(
             | Request::ProjectSelect { .. }
             | Request::ProjectGeneral
             | Request::BrainStatus
+            | Request::ChatSelect { .. }
             | Request::TerminalStatus
             | Request::ProjectDocs { .. }
             | Request::ProjectKnowledgeRefresh { .. }
@@ -613,6 +646,12 @@ fn handle_client(
         ) => Some((brain, *epoch)),
         _ => None,
     };
+    let expected_chat = match decoded.as_ref() {
+        Ok(Request::ScopedAsk { chat, .. } | Request::ScopedAskStream { chat, .. }) => {
+            chat.as_ref()
+        }
+        _ => None,
+    };
     if expected_scope.is_some_and(|(brain, epoch)| {
         !brain_lease
             .as_ref()
@@ -625,6 +664,87 @@ fn handle_client(
             },
         );
     }
+    if expected_chat.is_some_and(|chat| {
+        !brain_lease
+            .as_ref()
+            .is_some_and(|lease| &lease.chat == chat)
+    }) {
+        return write_response(
+            &mut stream,
+            &Response::Error {
+                message: "Selected chat changed before this request; refresh and retry".into(),
+            },
+        );
+    }
+    let keyed_turn = match decoded.as_ref() {
+        Ok(Request::ScopedAsk {
+            turn_key: Some(key),
+            prompt,
+            private,
+            ..
+        }) => Some((key.as_str(), prompt.as_str(), *private, None)),
+        Ok(Request::ScopedAskStream {
+            turn_key: Some(key),
+            prompt,
+            private,
+            turn_id,
+            ..
+        }) => Some((key.as_str(), prompt.as_str(), *private, Some(*turn_id))),
+        _ => None,
+    };
+    let _turn_key_lease = if let Some((key, prompt, private, stream_id)) = keyed_turn {
+        if private || !crate::context::engine::valid_turn_key(key) {
+            return write_response(
+                &mut stream,
+                &Response::Error {
+                    message: "Turn key is invalid for this request".into(),
+                },
+            );
+        }
+        let reservation = match TurnKeyLease::reserve(key) {
+            Ok(reservation) => reservation,
+            Err(error) => {
+                return write_response(
+                    &mut stream,
+                    &Response::Error {
+                        message: error.to_string(),
+                    },
+                );
+            }
+        };
+        let lease = brain_lease
+            .as_ref()
+            .ok_or_else(|| io::Error::other("Brain lease missing"))?;
+        let committed = lease
+            .engine
+            .lock()
+            .map_err(|_| io::Error::other("Context engine lock poisoned"))?
+            .committed_turn(key)?;
+        if let Some((chat_id, exchange)) = committed {
+            if chat_id != lease.chat.id || exchange.request != prompt {
+                return write_response(
+                    &mut stream,
+                    &Response::Error {
+                        message: "Turn key belongs to a different chat or request".into(),
+                    },
+                );
+            }
+            if let Some(turn_id) = stream_id {
+                let next = Cell::new(0);
+                stream_chunks(&mut stream, turn_id, &next, &exchange.answer, true)?;
+                return stream_event(&mut stream, turn_id, &next, StreamEvent::Complete);
+            }
+            return write_response(
+                &mut stream,
+                &Response::Message {
+                    text: exchange.answer,
+                },
+            );
+        }
+        Some(reservation)
+    } else {
+        None
+    };
     if brain_lease
         .as_ref()
         .is_some_and(|lease| matches!(lease.id, BrainId::Project(_)) && lease.root_grant.is_none())
@@ -768,6 +888,8 @@ fn handle_client(
     let mut selected_config = config.as_ref().clone();
     if let Some(lease) = &brain_lease {
         selected_config.engine = Arc::clone(&lease.engine);
+        selected_config.admitted_chat = Some(lease.chat.clone());
+        selected_config.admitted_turn_key = keyed_turn.map(|(key, _, _, _)| key.to_owned());
         selected_config.workspace_grant = lease.root_grant.clone();
         selected_config.terminal_grant = lease.terminal_grant.clone();
         if matches!(lease.id, BrainId::Project(_)) {
@@ -858,6 +980,107 @@ fn handle_client(
                     message: error.to_string(),
                 },
             },
+
+            Ok(Request::ChatStatus) => {
+                let result = (|| -> io::Result<Response> {
+                    let lease = brain_lease
+                        .as_ref()
+                        .ok_or_else(|| io::Error::other("Chat scope unavailable"))?;
+                    let (chat, chat_epoch) = lease
+                        .engine
+                        .lock()
+                        .map_err(|_| io::Error::other("Context engine lock poisoned"))?
+                        .active_chat()?;
+                    Ok(Response::ChatStatus {
+                        brain: lease.id.clone(),
+                        brain_epoch: lease.epoch,
+                        chat: chat.into(),
+                        chat_epoch,
+                    })
+                })();
+                result.unwrap_or_else(|error| Response::Error {
+                    message: error.to_string(),
+                })
+            }
+
+            Ok(Request::ChatCreate {
+                brain,
+                epoch,
+                title,
+            }) => {
+                let result = (|| -> io::Result<Response> {
+                    let lease = brain_lease
+                        .as_ref()
+                        .ok_or_else(|| io::Error::other("Chat scope unavailable"))?;
+                    if lease.id != brain || lease.epoch != epoch {
+                        return Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            "Brain selection changed; refresh and retry",
+                        ));
+                    }
+                    let chat = lease
+                        .engine
+                        .lock()
+                        .map_err(|_| io::Error::other("Context engine lock poisoned"))?
+                        .create_chat(&title)?;
+                    Ok(Response::ChatCreated {
+                        brain,
+                        brain_epoch: epoch,
+                        chat: chat.into(),
+                    })
+                })();
+                result.unwrap_or_else(|error| Response::Error {
+                    message: error.to_string(),
+                })
+            }
+
+            Ok(Request::ChatSelect {
+                brain,
+                epoch,
+                chat_id,
+                expected_chat_epoch,
+            }) => {
+                let result = (|| -> io::Result<Response> {
+                    let _waiting = config.brains.begin_chat_select()?;
+                    // The selection is published only after every admitted
+                    // request has finished its stream and approval exchange.
+                    // An uncertain provider transport must remain Settling.
+                    let deadline = Instant::now() + Duration::from_secs(30);
+                    loop {
+                        let settling = config.reasoning.status()?.lane
+                            == crate::inference::coordinator::LaneState::Settling;
+                        if !settling {
+                            match config.brains.select_chat(
+                                &brain,
+                                epoch,
+                                &chat_id,
+                                expected_chat_epoch,
+                            ) {
+                                Ok((chat, chat_epoch, brain_epoch)) => {
+                                    return Ok(Response::ChatStatus {
+                                        brain,
+                                        brain_epoch,
+                                        chat,
+                                        chat_epoch,
+                                    });
+                                }
+                                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                                Err(error) => return Err(error),
+                            }
+                        }
+                        if Instant::now() >= deadline {
+                            return Err(io::Error::new(
+                                io::ErrorKind::WouldBlock,
+                                "Current turn or provider transport has not safely settled; chat is unchanged",
+                            ));
+                        }
+                        thread::sleep(Duration::from_millis(20));
+                    }
+                })();
+                result.unwrap_or_else(|error| Response::Error {
+                    message: error.to_string(),
+                })
+            }
 
             Ok(Request::TerminalStatus) => terminal_status_response(&config),
             Ok(Request::TerminalChange {
@@ -2633,6 +2856,7 @@ fn request_at_with_approval(
         | Request::ProjectRelink { .. }
         | Request::ProjectUnregister { .. }
         | Request::ProjectDeleteBrain { .. }
+        | Request::ChatSelect { .. }
         | Request::TerminalChange { enable: true, .. } => Duration::from_secs(180),
         Request::ObservationChange {
             action: ObservationAction::Grant { .. },
@@ -3474,6 +3698,445 @@ mod tests {
         }
     }
 
+    #[test]
+    fn keyed_text_and_final_voice_text_replay_only_the_committed_chat() {
+        let model = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}/v1/chat/completions", model.local_addr().unwrap());
+        let provider = thread::spawn(move || {
+            for streamed in [false, true] {
+                let (mut wire, _) = model.accept().unwrap();
+                let request = mock_model_request(&mut wire);
+                let prompt = if streamed {
+                    "finalized voice words"
+                } else {
+                    "first text turn"
+                };
+                assert!(request.to_string().contains(prompt));
+                if streamed {
+                    let body = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"voice answer\"}}]}\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+                    write!(wire, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+                } else {
+                    mock_model_response(
+                        &mut wire,
+                        serde_json::json!({"choices":[{"message":{"content":"text answer"}}]}),
+                    );
+                }
+            }
+        });
+        let mut config = Arc::try_unwrap(test_config()).ok().unwrap();
+        config.endpoint = endpoint;
+        let engine = Arc::clone(&config.engine);
+        let server = RunningServer::with_config(Arc::new(config));
+        let (brain_epoch, first_chat, first_chat_epoch) = match server.request(&Request::ChatStatus)
+        {
+            Response::ChatStatus {
+                brain: BrainId::General,
+                brain_epoch,
+                chat,
+                chat_epoch,
+            } => (brain_epoch, chat.id, chat_epoch),
+            other => panic!("{other:?}"),
+        };
+        let second_chat = match server.request(&Request::ChatCreate {
+            brain: BrainId::General,
+            epoch: brain_epoch,
+            title: "Second".into(),
+        }) {
+            Response::ChatCreated { chat, .. } => chat.id,
+            other => panic!("{other:?}"),
+        };
+        let second_epoch = match server.request(&Request::ChatSelect {
+            brain: BrainId::General,
+            epoch: brain_epoch,
+            chat_id: second_chat.clone(),
+            expected_chat_epoch: first_chat_epoch,
+        }) {
+            Response::ChatStatus {
+                chat, chat_epoch, ..
+            } if chat.id == second_chat => chat_epoch,
+            other => panic!("{other:?}"),
+        };
+        let old_scope = Request::ScopedAsk {
+            brain: BrainId::General,
+            epoch: brain_epoch,
+            chat: Some(crate::protocol::ChatRef {
+                id: first_chat.clone(),
+                epoch: first_chat_epoch,
+            }),
+            turn_key: None,
+            prompt: "stale client".into(),
+            read_path: None,
+            write_path: None,
+            model: None,
+            image_path: None,
+            private: false,
+        };
+        assert!(matches!(server.request(&old_scope), Response::Error { .. }));
+        let text_key = "a".repeat(32);
+        let text = Request::ScopedAsk {
+            brain: BrainId::General,
+            epoch: brain_epoch,
+            chat: Some(crate::protocol::ChatRef {
+                id: second_chat.clone(),
+                epoch: second_epoch,
+            }),
+            turn_key: Some(text_key.clone()),
+            prompt: "first text turn".into(),
+            read_path: None,
+            write_path: None,
+            model: None,
+            image_path: None,
+            private: false,
+        };
+        assert!(
+            matches!(server.request(&text), Response::Message { text } if text == "text answer")
+        );
+        assert!(
+            matches!(server.request(&text), Response::Message { text } if text == "text answer")
+        );
+        let wrong_prompt = Request::ScopedAsk {
+            brain: BrainId::General,
+            epoch: brain_epoch,
+            chat: Some(crate::protocol::ChatRef {
+                id: second_chat.clone(),
+                epoch: second_epoch,
+            }),
+            turn_key: Some(text_key.clone()),
+            prompt: "different text".into(),
+            read_path: None,
+            write_path: None,
+            model: None,
+            image_path: None,
+            private: false,
+        };
+        assert!(matches!(
+            server.request(&wrong_prompt),
+            Response::Error { .. }
+        ));
+        let voice_key = "b".repeat(32);
+        let voice = Request::ScopedAskStream {
+            brain: BrainId::General,
+            epoch: brain_epoch,
+            chat: Some(crate::protocol::ChatRef {
+                id: second_chat.clone(),
+                epoch: second_epoch,
+            }),
+            turn_key: Some(voice_key.clone()),
+            turn_id: 99_201,
+            prompt: "finalized voice words".into(),
+            read_path: None,
+            write_path: None,
+            model: None,
+            image_path: None,
+            private: false,
+        };
+        for _ in 0..2 {
+            let result = request_stream_at_with_approval(
+                &voice,
+                &server.socket.path,
+                &mut |_, _| panic!("No action expected"),
+                &mut |_| Ok(()),
+            )
+            .unwrap();
+            assert!(matches!(result, Response::Message { text } if text == "voice answer"));
+        }
+        provider.join().unwrap();
+        let guard = engine.lock().unwrap();
+        for (key, expected_request) in [
+            (text_key, "first text turn"),
+            (voice_key, "finalized voice words"),
+        ] {
+            let (chat_id, exchange) = guard.committed_turn(&key).unwrap().unwrap();
+            assert_eq!(chat_id, second_chat);
+            assert_eq!(exchange.request, expected_request);
+        }
+        assert_eq!(guard.list_chats().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn chat_switch_waits_for_stream_delivery_while_ping_stays_responsive() {
+        use std::sync::mpsc;
+
+        let model = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}/v1/chat/completions", model.local_addr().unwrap());
+        let (provider_ready, ready) = mpsc::channel();
+        let (release, provider_release) = mpsc::channel();
+        let provider = thread::spawn(move || {
+            let (mut wire, _) = model.accept().unwrap();
+            let request = mock_model_request(&mut wire);
+            assert!(request.to_string().contains("still streaming"));
+            provider_ready.send(()).unwrap();
+            provider_release
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
+            let body = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"old chat answer\"}}]}\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+            write!(wire, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        });
+        let mut config = Arc::try_unwrap(test_config()).ok().unwrap();
+        config.endpoint = endpoint;
+        let engine = Arc::clone(&config.engine);
+        let server = RunningServer::with_config(Arc::new(config));
+        let (brain_epoch, old_chat, old_epoch) = match server.request(&Request::ChatStatus) {
+            Response::ChatStatus {
+                brain_epoch,
+                chat,
+                chat_epoch,
+                ..
+            } => (brain_epoch, chat.id, chat_epoch),
+            other => panic!("{other:?}"),
+        };
+        let next_chat = match server.request(&Request::ChatCreate {
+            brain: BrainId::General,
+            epoch: brain_epoch,
+            title: "After stream".into(),
+        }) {
+            Response::ChatCreated { chat, .. } => chat.id,
+            other => panic!("{other:?}"),
+        };
+        let socket = server.socket.path.clone();
+        let old_chat_ref = crate::protocol::ChatRef {
+            id: old_chat.clone(),
+            epoch: old_epoch,
+        };
+        let ask = thread::spawn(move || {
+            request_stream_at_with_approval(
+                &Request::ScopedAskStream {
+                    brain: BrainId::General,
+                    epoch: brain_epoch,
+                    chat: Some(old_chat_ref),
+                    turn_key: Some("c".repeat(32)),
+                    turn_id: 99_202,
+                    prompt: "still streaming".into(),
+                    read_path: None,
+                    write_path: None,
+                    model: None,
+                    image_path: None,
+                    private: false,
+                },
+                &socket,
+                &mut |_, _| panic!("No action expected"),
+                &mut |_| Ok(()),
+            )
+        });
+        ready.recv_timeout(Duration::from_secs(5)).unwrap();
+        let socket = server.socket.path.clone();
+        let next_chat_for_switch = next_chat.clone();
+        let (switched, switch_result) = mpsc::channel();
+        let switch = thread::spawn(move || {
+            let response = request_at(
+                &Request::ChatSelect {
+                    brain: BrainId::General,
+                    epoch: brain_epoch,
+                    chat_id: next_chat_for_switch,
+                    expected_chat_epoch: old_epoch,
+                },
+                &socket,
+            )
+            .unwrap();
+            switched.send(response).unwrap();
+        });
+        assert_eq!(server.request(&Request::Ping), Response::Pong);
+        assert!(
+            switch_result
+                .recv_timeout(Duration::from_millis(100))
+                .is_err()
+        );
+        release.send(()).unwrap();
+        assert!(
+            matches!(ask.join().unwrap().unwrap(), Response::Message { text } if text == "old chat answer")
+        );
+        let selection = switch_result.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(matches!(selection, Response::ChatStatus { chat, .. } if chat.id == next_chat));
+        switch.join().unwrap();
+        provider.join().unwrap();
+        let (chat_id, exchange) = engine
+            .lock()
+            .unwrap()
+            .committed_turn(&"c".repeat(32))
+            .unwrap()
+            .unwrap();
+        assert_eq!(chat_id, old_chat);
+        assert_eq!(exchange.answer, "old chat answer");
+    }
+
+    #[test]
+    fn cancelled_stream_cannot_commit_into_a_later_chat() {
+        use std::sync::mpsc;
+
+        let model = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}/v1/chat/completions", model.local_addr().unwrap());
+        let (provider_ready, ready) = mpsc::channel();
+        let (release, provider_release) = mpsc::channel();
+        let provider = thread::spawn(move || {
+            let (mut wire, _) = model.accept().unwrap();
+            let request = mock_model_request(&mut wire);
+            assert!(request.to_string().contains("cancel this turn"));
+            provider_ready.send(()).unwrap();
+            provider_release
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
+            let body = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"late answer\"}}]}\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+            write!(wire, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        });
+        let mut config = Arc::try_unwrap(test_config()).ok().unwrap();
+        config.endpoint = endpoint;
+        let reasoning = Arc::clone(&config.reasoning);
+        let engine = Arc::clone(&config.engine);
+        let server = RunningServer::with_config(Arc::new(config));
+        let (brain_epoch, old_chat, old_epoch) = match server.request(&Request::ChatStatus) {
+            Response::ChatStatus {
+                brain_epoch,
+                chat,
+                chat_epoch,
+                ..
+            } => (brain_epoch, chat.id, chat_epoch),
+            other => panic!("{other:?}"),
+        };
+        let next_chat = match server.request(&Request::ChatCreate {
+            brain: BrainId::General,
+            epoch: brain_epoch,
+            title: "After cancel".into(),
+        }) {
+            Response::ChatCreated { chat, .. } => chat.id,
+            other => panic!("{other:?}"),
+        };
+        let turn_id = 99_203;
+        let key = "d".repeat(32);
+        let socket = server.socket.path.clone();
+        let ask = thread::spawn(move || {
+            request_stream_at_with_approval(
+                &Request::ScopedAskStream {
+                    brain: BrainId::General,
+                    epoch: brain_epoch,
+                    chat: Some(crate::protocol::ChatRef {
+                        id: old_chat,
+                        epoch: old_epoch,
+                    }),
+                    turn_key: Some(key),
+                    turn_id,
+                    prompt: "cancel this turn".into(),
+                    read_path: None,
+                    write_path: None,
+                    model: None,
+                    image_path: None,
+                    private: false,
+                },
+                &socket,
+                &mut |_, _| panic!("No action expected"),
+                &mut |_| Ok(()),
+            )
+        });
+        ready.recv_timeout(Duration::from_secs(5)).unwrap();
+        let socket = server.socket.path.clone();
+        let next_for_switch = next_chat.clone();
+        let (switched, selection) = mpsc::channel();
+        let switch = thread::spawn(move || {
+            switched
+                .send(
+                    request_at(
+                        &Request::ChatSelect {
+                            brain: BrainId::General,
+                            epoch: brain_epoch,
+                            chat_id: next_for_switch,
+                            expected_chat_epoch: old_epoch,
+                        },
+                        &socket,
+                    )
+                    .unwrap(),
+                )
+                .unwrap()
+        });
+        assert_eq!(server.request(&Request::Ping), Response::Pong);
+        assert!(selection.recv_timeout(Duration::from_millis(100)).is_err());
+        assert!(matches!(
+            server.request(&Request::CancelTurn { turn_id }),
+            Response::TurnStatus { .. }
+        ));
+        release.send(()).unwrap();
+        assert!(!matches!(ask.join().unwrap(), Ok(Response::Message { .. })));
+        provider.join().unwrap();
+        if reasoning.status().unwrap().lane == crate::inference::coordinator::LaneState::Settling {
+            assert!(selection.recv_timeout(Duration::from_millis(100)).is_err());
+            reasoning.confirm_settled().unwrap();
+        }
+        assert!(
+            matches!(selection.recv_timeout(Duration::from_secs(5)).unwrap(), Response::ChatStatus { chat, .. } if chat.id == next_chat)
+        );
+        switch.join().unwrap();
+        assert!(
+            engine
+                .lock()
+                .unwrap()
+                .committed_turn(&"d".repeat(32))
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn uncertain_provider_settlement_keeps_chat_selection_unpublished() {
+        use std::sync::mpsc;
+
+        let config = test_config();
+        let reasoning = Arc::clone(&config.reasoning);
+        let server = RunningServer::with_config(config);
+        let (brain_epoch, old_chat, chat_epoch) = match server.request(&Request::ChatStatus) {
+            Response::ChatStatus {
+                brain_epoch,
+                chat,
+                chat_epoch,
+                ..
+            } => (brain_epoch, chat.id, chat_epoch),
+            other => panic!("{other:?}"),
+        };
+        let next_chat = match server.request(&Request::ChatCreate {
+            brain: BrainId::General,
+            epoch: brain_epoch,
+            title: "Wait for provider".into(),
+        }) {
+            Response::ChatCreated { chat, .. } => chat.id,
+            other => panic!("{other:?}"),
+        };
+        let mut lane = reasoning
+            .enter(crate::inference::coordinator::WorkKind::Interactive, None)
+            .unwrap();
+        lane.provider_started();
+        drop(lane);
+        assert_eq!(
+            reasoning.status().unwrap().lane,
+            crate::inference::coordinator::LaneState::Settling
+        );
+        let socket = server.socket.path.clone();
+        let next_for_switch = next_chat.clone();
+        let (sender, receiver) = mpsc::channel();
+        let switch = thread::spawn(move || {
+            sender
+                .send(
+                    request_at(
+                        &Request::ChatSelect {
+                            brain: BrainId::General,
+                            epoch: brain_epoch,
+                            chat_id: next_for_switch,
+                            expected_chat_epoch: chat_epoch,
+                        },
+                        &socket,
+                    )
+                    .unwrap(),
+                )
+                .unwrap()
+        });
+        assert_eq!(server.request(&Request::Ping), Response::Pong);
+        assert!(receiver.recv_timeout(Duration::from_millis(100)).is_err());
+        assert!(
+            matches!(server.request(&Request::ChatStatus), Response::ChatStatus { chat, .. } if chat.id == old_chat)
+        );
+        reasoning.confirm_settled().unwrap();
+        assert!(
+            matches!(receiver.recv_timeout(Duration::from_secs(5)).unwrap(), Response::ChatStatus { chat, .. } if chat.id == next_chat)
+        );
+        switch.join().unwrap();
+    }
+
     fn raw_request(path: &PathBuf, bytes: &[u8]) -> Response {
         let mut stream = UnixStream::connect(path).unwrap();
         stream
@@ -3504,6 +4167,8 @@ mod tests {
             terminal_grant: None,
             brains: crate::projects::selection::BrainRouter::new(engine.clone()).unwrap(),
             engine,
+            admitted_chat: None,
+            admitted_turn_key: None,
             reasoning: std::sync::Arc::new(
                 crate::inference::coordinator::ReasoningCoordinator::new(),
             ),
@@ -4381,6 +5046,8 @@ mod tests {
         let ask = Request::ScopedAsk {
             brain,
             epoch,
+            chat: None,
+            turn_key: None,
             prompt: "Run the project tests".into(),
             read_path: None,
             write_path: None,
@@ -4488,6 +5155,8 @@ mod tests {
             server.request(&Request::ScopedAsk {
                 brain: BrainId::Project(project.id.clone()),
                 epoch,
+                chat: None,
+                turn_key: None,
                 prompt: "Run project status".into(),
                 read_path: None,
                 write_path: None,
@@ -4498,7 +5167,7 @@ mod tests {
             Response::Error { .. }
         ));
         assert!(matches!(server.request(&Request::ScopedAsk {
-            brain: BrainId::Project(project.id), epoch, prompt: "Continue the lesson".into(),
+            brain: BrainId::Project(project.id), epoch, chat: None, turn_key: None, prompt: "Continue the lesson".into(),
             read_path: None, write_path: None, model: None, image_path: None, private: false
         }), Response::Message { text } if text == "Normal Ask recovered."));
         provider.join().unwrap();
@@ -4569,9 +5238,23 @@ mod tests {
             Response::TerminalStatus { epoch, .. } => epoch,
             other => panic!("{other:?}"),
         };
+        let chat_epoch = match server.request(&Request::ChatStatus) {
+            Response::ChatStatus { chat_epoch, .. } => chat_epoch,
+            other => panic!("{other:?}"),
+        };
+        let next_chat = match server.request(&Request::ChatCreate {
+            brain: brain.clone(),
+            epoch,
+            title: "After approval".into(),
+        }) {
+            Response::ChatCreated { chat, .. } => chat.id,
+            other => panic!("{other:?}"),
+        };
         let ask = Request::ScopedAsk {
             brain: brain.clone(),
             epoch,
+            chat: None,
+            turn_key: None,
             prompt: "Run status".into(),
             read_path: None,
             write_path: None,
@@ -4579,7 +5262,23 @@ mod tests {
             image_path: None,
             private: false,
         };
+        let mut chat_switch = None;
         let result = request_at_with_approval(&ask, &server.socket.path, &mut |_, _| {
+            let socket = server.socket.path.clone();
+            let next_chat = next_chat.clone();
+            let selected_brain = brain.clone();
+            chat_switch = Some(thread::spawn(move || {
+                request_at(
+                    &Request::ChatSelect {
+                        brain: selected_brain,
+                        epoch,
+                        chat_id: next_chat,
+                        expected_chat_epoch: chat_epoch,
+                    },
+                    &socket,
+                )
+                .unwrap()
+            }));
             let pending_switch = request_at_with_approval(
                 &Request::ProjectSelect {
                     id: other.id.clone(),
@@ -4604,6 +5303,13 @@ mod tests {
         })
         .unwrap();
         assert!(matches!(result, Response::Error { .. }));
+        assert!(matches!(
+            chat_switch.take().unwrap().join().unwrap(),
+            Response::Error { .. }
+        ));
+        assert!(
+            matches!(server.request(&Request::ChatStatus), Response::ChatStatus { chat, .. } if chat.id != next_chat)
+        );
         provider.join().unwrap();
         assert!(matches!(server.request(&ask), Response::Error { .. }));
         assert!(matches!(
@@ -4700,6 +5406,8 @@ mod tests {
         let ask = Request::ScopedAsk {
             brain: brain.clone(),
             epoch,
+            chat: None,
+            turn_key: None,
             prompt: "Run the slow test".into(),
             read_path: None,
             write_path: None,
@@ -4838,17 +5546,47 @@ mod tests {
             .unwrap()
             .commit_exchange("landmark GAMMA_SILVER_TOKEN", "stored", false)
             .unwrap();
+        let general_engine = Arc::clone(&config.engine);
         let router = config.brains.clone();
         let server = RunningServer::with_config(Arc::new(config));
         let mut first_epoch = None;
         for project in &projects {
             router.select_project(&registry, &project.id).unwrap();
             let epoch = router.status().unwrap().2;
+            let created_chat = match server.request(&Request::ChatCreate {
+                brain: BrainId::Project(project.id.clone()),
+                epoch,
+                title: format!("{} chat", project.name),
+            }) {
+                Response::ChatCreated { chat, .. } => chat.id,
+                other => panic!("{other:?}"),
+            };
+            assert!(
+                router
+                    .admit()
+                    .unwrap()
+                    .engine
+                    .lock()
+                    .unwrap()
+                    .inspect_chat(&created_chat)
+                    .unwrap()
+                    .is_some()
+            );
+            assert!(
+                general_engine
+                    .lock()
+                    .unwrap()
+                    .inspect_chat(&created_chat)
+                    .unwrap()
+                    .is_none()
+            );
             if let Some(previous) = first_epoch {
                 assert!(matches!(
                     server.request(&Request::ScopedAsk {
                         brain: BrainId::Project(projects[0].id.clone()),
                         epoch: previous,
+                        chat: None,
+                        turn_key: None,
                         prompt: "stale voice text".into(),
                         read_path: None,
                         write_path: None,
@@ -4862,6 +5600,8 @@ mod tests {
                     server.request(&Request::ScopedAskStream {
                         brain: BrainId::Project(projects[0].id.clone()),
                         epoch: previous,
+                        chat: None,
+                        turn_key: None,
                         turn_id: 91_001,
                         prompt: "stale voice transcript".into(),
                         read_path: None,
@@ -4876,13 +5616,13 @@ mod tests {
                 first_epoch = Some(epoch);
             }
             assert!(matches!(server.request(&Request::ScopedAsk {
-                    brain: BrainId::Project(project.id.clone()), epoch,
+                    brain: BrainId::Project(project.id.clone()), epoch, chat: None, turn_key: None,
                     prompt: "What is the landmark?".into(), read_path: None, write_path: None,
                     model: None, image_path: None, private: false,
                 }), Response::Message { text } if text == "fixture answer"));
             if project.id == projects[0].id {
                 assert!(matches!(server.request(&Request::ScopedAsk {
-                    brain: BrainId::Project(project.id.clone()), epoch,
+                    brain: BrainId::Project(project.id.clone()), epoch, chat: None, turn_key: None,
                     prompt: "Private lighthouse question".into(), read_path: None, write_path: None,
                     model: None, image_path: None, private: true,
                 }), Response::Message { text } if text == "fixture answer"));
@@ -4890,7 +5630,7 @@ mod tests {
         }
         router.select_general().unwrap();
         assert!(matches!(server.request(&Request::ScopedAsk {
-                brain: BrainId::General, epoch: router.status().unwrap().2,
+                brain: BrainId::General, epoch: router.status().unwrap().2, chat: None, turn_key: None,
                 prompt: "What is the landmark?".into(), read_path: None, write_path: None,
                 model: None, image_path: None, private: false,
             }), Response::Message { text } if text == "fixture answer"));
@@ -4901,6 +5641,8 @@ mod tests {
             &Request::ScopedAskStream {
                 brain: BrainId::Project(projects[0].id.clone()),
                 epoch: router.status().unwrap().2,
+                chat: None,
+                turn_key: None,
                 turn_id: 91_004,
                 prompt: "What is the landmark?".into(),
                 read_path: None,

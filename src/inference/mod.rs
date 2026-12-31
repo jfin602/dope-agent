@@ -115,6 +115,27 @@ pub(crate) struct AskOutcome {
     pub(crate) authority_epoch: u64,
 }
 
+/// Chat selection is daemon state, never a model argument. The admitted brain
+/// lease prevents a normal switch while a request runs; this check also fails
+/// closed if a future caller bypasses that lease or a store changes beneath it.
+pub(crate) fn check_admitted_chat(config: &AgentConfig) -> io::Result<()> {
+    let Some(expected) = &config.admitted_chat else {
+        return Ok(());
+    };
+    let (active, epoch) = config
+        .engine
+        .lock()
+        .map_err(|_| io::Error::other("Context engine lock poisoned"))?
+        .active_chat()?;
+    if active.id != expected.id || epoch != expected.epoch {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "Chat selection changed during this turn",
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn deliver_ask_if_current(
     config: &AgentConfig,
     authority_epoch: u64,
@@ -135,6 +156,7 @@ pub(crate) fn deliver_ask_if_current(
             "Context changed before final answer delivery",
         ));
     }
+    check_admitted_chat(config)?;
     deliver()
 }
 
@@ -1055,6 +1077,7 @@ fn ask_selected_inner(
         None => TurnLease::start_internal(config)?,
     };
     let cancelled = Some(lease.cancelled.as_ref());
+    check_admitted_chat(config)?;
     let mut reasoning = config.reasoning.enter(WorkKind::Interactive, cancelled)?;
     ensure_active(cancelled)?;
     let image = image_path.map(image::selected_data_url).transpose()?;
@@ -1321,9 +1344,18 @@ fn ask_selected_inner(
                 )
                 .into());
             }
-            engine
-                .commit_exchange(prompt, &answer, tool_used)
-                .map_err(|error| io::Error::other(format!("Context commit failed: {error}")))?;
+            match &config.admitted_chat {
+                Some(chat) => engine.commit_exchange_for_chat(
+                    prompt,
+                    &answer,
+                    tool_used,
+                    &chat.id,
+                    chat.epoch,
+                    config.admitted_turn_key.as_deref(),
+                ),
+                None => engine.commit_exchange(prompt, &answer, tool_used),
+            }
+            .map_err(|error| io::Error::other(format!("Context commit failed: {error}")))?;
             engine.authority_epoch()
         }
     } else {
@@ -1764,6 +1796,7 @@ fn run_agent_with_status(
             };
             let reply = loop {
                 ensure_active(options.cancelled)?;
+                check_admitted_chat(config)?;
                 let timeout = recovery::remaining(deadline)?;
                 if let Some(reasoning) = options.reasoning.as_deref_mut() {
                     reasoning.provider_started();
@@ -2046,7 +2079,9 @@ fn run_agent_with_status(
                                         .root
                                         .display()
                                 );
+                                check_admitted_chat(config)?;
                                 if confirm(&summary)? {
+                                    check_admitted_chat(config)?;
                                     ensure_active(options.cancelled)?;
                                     terminal.check(&config.brains)?;
                                     match run_diagnostic(config, diagnostic, options.cancelled) {
@@ -2073,7 +2108,9 @@ fn run_agent_with_status(
                                 serde_json::json!({"ok":true,"data":crate::tools::inspect::execute_topic(topic)?})
                             }
                             CheckedCall::Open(destination, summary) => {
+                                check_admitted_chat(config)?;
                                 if confirm(&summary)? {
+                                    check_admitted_chat(config)?;
                                     ensure_active(options.cancelled)?;
                                     match crate::tools::open::execute(&destination) {
                                         Ok(message) => {
@@ -2089,7 +2126,9 @@ fn run_agent_with_status(
                             }
                             CheckedCall::Write(proposal, summary) => {
                                 write_attempted = true;
+                                check_admitted_chat(config)?;
                                 if confirm(&summary)? {
+                                    check_admitted_chat(config)?;
                                     ensure_active(options.cancelled)?;
                                     match crate::tools::write::execute(proposal) {
                                         Ok(message) => {
@@ -2372,6 +2411,7 @@ fn emit_while_active(
         .lock()
         .map_err(|_| io::Error::other("Answer emission state poisoned"))?;
     ensure_active(cancelled)?;
+    check_admitted_chat(config)?;
     on_answer(text)
 }
 
@@ -2504,6 +2544,8 @@ mod tests {
             terminal_grant: None,
             brains: crate::projects::selection::BrainRouter::new(engine.clone()).unwrap(),
             engine,
+            admitted_chat: None,
+            admitted_turn_key: None,
             reasoning: Arc::new(coordinator::ReasoningCoordinator::new()),
             context_started: true,
             screen_source: std::sync::Arc::new(crate::screen_capture::FixtureSource),
@@ -4803,6 +4845,8 @@ mod tests {
             terminal_grant: None,
             brains: crate::projects::selection::BrainRouter::new(engine.clone()).unwrap(),
             engine,
+            admitted_chat: None,
+            admitted_turn_key: None,
             reasoning: Arc::new(coordinator::ReasoningCoordinator::new()),
             context_started: true,
             screen_source: std::sync::Arc::new(crate::screen_capture::FixtureSource),
@@ -5005,6 +5049,8 @@ mod tests {
             terminal_grant: None,
             brains: crate::projects::selection::BrainRouter::new(engine.clone()).unwrap(),
             engine,
+            admitted_chat: None,
+            admitted_turn_key: None,
             reasoning: Arc::new(coordinator::ReasoningCoordinator::new()),
             context_started: true,
             screen_source: std::sync::Arc::new(crate::screen_capture::FixtureSource),

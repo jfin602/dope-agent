@@ -29,6 +29,14 @@ use answer_display::{AnswerChunks, AnswerSpeech, render_answer, sentence_count, 
 
 slint::include_modules!();
 
+/// One unpredictable key survives a retry of the same submitted turn. The
+/// daemon stores it with the completed pair, so a lost reply can be replayed.
+fn fresh_turn_key() -> io::Result<String> {
+    let mut bytes = [0_u8; 16];
+    File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
 fn memory_rows(entries: Vec<MemoryEntry>) -> ModelRc<MemoryRow> {
     let rows = entries
         .into_iter()
@@ -1809,6 +1817,17 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
             ui.set_status("Image and model selections are available for normal turns only.".into());
             return;
         }
+        let turn_key = if private {
+            None
+        } else {
+            match fresh_turn_key() {
+                Ok(key) => Some(key),
+                Err(error) => {
+                    ui.set_status(format!("Cannot start this turn: {error}").into());
+                    return;
+                }
+            }
+        };
         ui.set_private_next(false);
         ui.set_read_path("".into());
         ui.set_write_path("".into());
@@ -1876,10 +1895,28 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
                 let write_path = (!write_path.trim().is_empty()).then_some(write_path);
                 let image_path = (!image_path.trim().is_empty()).then_some(image_path);
                 let model = model_override.then_some(selected_model);
+                // Bind the first-party text and finalized voice paths to the
+                // daemon's currently published chat before sending either
+                // kind of Ask. A concurrent switch makes the scoped request
+                // stale instead of silently moving it to the new chat.
+                let chat_scope = if private {
+                    Ok(None)
+                } else {
+                    match crate::ipc::request_with_approval(&Request::ChatStatus, &mut |_, _| Ok(false)) {
+                        Ok(Response::ChatStatus { brain, brain_epoch, chat, chat_epoch })
+                            if brain == scope.id && brain_epoch == scope.epoch =>
+                                Ok(Some(crate::protocol::ChatRef { id: chat.id, epoch: chat_epoch })),
+                        Ok(Response::Error { message }) => Err(io::Error::other(message)),
+                        Ok(_) => Err(io::Error::new(io::ErrorKind::Interrupted, "Selected brain changed before chat admission")),
+                        Err(error) => Err(error),
+                    }
+                };
+                let chat = chat_scope.as_ref().ok().cloned().flatten();
                 let request = if stream_request {
                     Request::ScopedAskStream {
                         brain: scope.id.clone(),
                         epoch: scope.epoch,
+                        chat: chat.clone(), turn_key: turn_key.clone(),
                         turn_id: request_id,
                         prompt,
                         read_path,
@@ -1892,6 +1929,7 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
                     Request::ScopedAsk {
                         brain: scope.id.clone(),
                         epoch: scope.epoch,
+                        chat, turn_key,
                         prompt,
                         read_path,
                         write_path,
@@ -1984,7 +2022,9 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
                 let mut speech_skipped = false;
                 let progress_window = worker_window.clone();
                 let progress_generation = result_generation.clone();
-                let result = if stream_request {
+                let result = if let Err(error) = chat_scope {
+                    Err(error)
+                } else if stream_request {
                     crate::ipc::request_stream_with_provisional(&request, &mut approve, &mut |delta| {
                         if cancelled
                             .as_ref()

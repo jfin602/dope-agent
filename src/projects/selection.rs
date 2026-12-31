@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::context::engine::ContextEngine;
-use crate::protocol::BrainId;
+use crate::protocol::{BrainId, ChatRef, ChatSummary};
 use crate::tools::terminal_sandbox::{self, SandboxRoot};
 
 use super::{Project, Registry, canonical_source};
@@ -71,6 +71,7 @@ struct SelectionState {
     name: String,
     epoch: u64,
     in_flight: usize,
+    switching_chat: bool,
     general: Arc<Mutex<ContextEngine>>,
     project_engines: HashMap<String, Arc<Mutex<ContextEngine>>>,
     root_grant: Option<Arc<RootGrant>>,
@@ -166,6 +167,7 @@ pub(crate) struct BrainLease {
     pub(crate) id: BrainId,
     pub(crate) name: String,
     pub(crate) epoch: u64,
+    pub(crate) chat: ChatRef,
     pub(crate) engine: Arc<Mutex<ContextEngine>>,
     pub(crate) root_grant: Option<Arc<RootGrant>>,
     pub(crate) terminal_grant: Option<Arc<TerminalGrant>>,
@@ -179,8 +181,35 @@ impl Drop for BrainLease {
     }
 }
 
+/// Closes admission while the active chat row changes without holding the
+/// router mutex across SQLite I/O. A failed transaction reopens admission.
+struct ChatSwitchGuard<'a> {
+    router: &'a BrainRouter,
+}
+
+impl Drop for ChatSwitchGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.router.state.lock() {
+            state.switching_chat = false;
+        }
+    }
+}
+
 pub(crate) struct BrainRouter {
     state: Mutex<SelectionState>,
+    select_waiting: AtomicBool,
+}
+
+/// Limits settlement waits to one IPC worker per daemon. Status and Ping
+/// remain available even if several clients request a switch at once.
+pub(crate) struct ChatSelectWaitGuard {
+    router: Arc<BrainRouter>,
+}
+
+impl Drop for ChatSelectWaitGuard {
+    fn drop(&mut self) {
+        self.router.select_waiting.store(false, Ordering::Release);
+    }
 }
 
 impl BrainRouter {
@@ -196,6 +225,7 @@ impl BrainRouter {
                 name: "Dope Agent".into(),
                 epoch: initial_epoch,
                 in_flight: 0,
+                switching_chat: false,
                 general,
                 project_engines: HashMap::new(),
                 root_grant: None,
@@ -204,7 +234,22 @@ impl BrainRouter {
                 refresh_generation: 0,
                 refresh_status: ProjectRefreshStatus::new("inactive", 0),
             }),
+            select_waiting: AtomicBool::new(false),
         }))
+    }
+
+    pub(crate) fn begin_chat_select(self: &Arc<Self>) -> io::Result<ChatSelectWaitGuard> {
+        self.select_waiting
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "A chat switch is already pending",
+                )
+            })?;
+        Ok(ChatSelectWaitGuard {
+            router: Arc::clone(self),
+        })
     }
 
     /// Startup can replace the transient general engine once, before IPC
@@ -226,6 +271,12 @@ impl BrainRouter {
             .state
             .lock()
             .map_err(|_| io::Error::other("Brain router poisoned"))?;
+        if state.switching_chat {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "Chat selection is settling",
+            ));
+        }
         let engine = match &state.active {
             BrainId::General => Arc::clone(&state.general),
             BrainId::Project(id) => Arc::clone(
@@ -242,15 +293,27 @@ impl BrainRouter {
             .in_flight
             .checked_add(1)
             .ok_or_else(|| io::Error::other("Too many requests"))?;
-        Ok(BrainLease {
+        let mut lease = BrainLease {
             router: Arc::clone(self),
             id: state.active.clone(),
             name: state.name.clone(),
             epoch: state.epoch,
+            chat: ChatRef {
+                id: String::new(),
+                epoch: 0,
+            },
             engine,
             root_grant: state.root_grant.clone(),
             terminal_grant: state.terminal_grant.clone(),
-        })
+        };
+        drop(state);
+        let (chat, epoch) = lease
+            .engine
+            .lock()
+            .map_err(|_| io::Error::other("Context engine lock poisoned"))?
+            .active_chat()?;
+        lease.chat = ChatRef { id: chat.id, epoch };
+        Ok(lease)
     }
 
     pub(crate) fn status(&self) -> io::Result<(BrainId, String, u64, Option<PathBuf>)> {
@@ -267,6 +330,59 @@ impl BrainRouter {
             state.epoch,
             state.root_grant.as_ref().map(|grant| grant.root.clone()),
         ))
+    }
+
+    /// Only an idle, still-selected brain may change chats. The IPC caller
+    /// separately rejects an uncertain provider lane before this short fence.
+    pub(crate) fn select_chat(
+        &self,
+        brain: &BrainId,
+        brain_epoch: u64,
+        chat_id: &str,
+        expected_chat_epoch: i64,
+    ) -> io::Result<(ChatSummary, i64, u64)> {
+        let engine = {
+            let mut state = self
+                .state
+                .lock()
+                .map_err(|_| io::Error::other("Brain router poisoned"))?;
+            if &state.active != brain || state.epoch != brain_epoch {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "Brain selection changed; refresh and retry",
+                ));
+            }
+            if state.in_flight != 0 || state.switching_chat {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "Current work is still settling",
+                ));
+            }
+            let engine = match brain {
+                BrainId::General => Arc::clone(&state.general),
+                BrainId::Project(id) => Arc::clone(
+                    state
+                        .project_engines
+                        .get(id)
+                        .ok_or_else(|| io::Error::other("Selected project brain unavailable"))?,
+                ),
+            };
+            state.switching_chat = true;
+            engine
+        };
+        let _switch = ChatSwitchGuard { router: self };
+        let (chat, chat_epoch) = {
+            let mut engine = engine
+                .lock()
+                .map_err(|_| io::Error::other("Context engine lock poisoned"))?;
+            engine.select_chat(chat_id, expected_chat_epoch)?;
+            engine.active_chat()?
+        };
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| io::Error::other("Brain router poisoned"))?;
+        Ok((chat.into(), chat_epoch, state.epoch))
     }
 
     pub(crate) fn terminal_status(
@@ -307,6 +423,7 @@ impl BrainRouter {
             || &state.active != brain
             || state.epoch != epoch
             || state.in_flight != 0
+            || state.switching_chat
         {
             return Err(io::Error::new(
                 io::ErrorKind::Interrupted,
@@ -326,7 +443,11 @@ impl BrainRouter {
             .state
             .lock()
             .map_err(|_| io::Error::other("Brain router poisoned"))?;
-        if &state.active != brain || state.epoch != epoch || state.in_flight != 0 {
+        if &state.active != brain
+            || state.epoch != epoch
+            || state.in_flight != 0
+            || state.switching_chat
+        {
             return Err(io::Error::new(
                 io::ErrorKind::Interrupted,
                 "Document scan yielded to a newer request or project scope",
@@ -370,6 +491,7 @@ impl BrainRouter {
             || state.epoch != epoch
             || state.refresh_generation != generation
             || state.in_flight != 0
+            || state.switching_chat
         {
             return Err(io::Error::new(
                 io::ErrorKind::Interrupted,
@@ -425,6 +547,7 @@ impl BrainRouter {
             || state.epoch != epoch
             || state.refresh_generation != generation
             || state.in_flight != 0
+            || state.switching_chat
         {
             return Err(io::Error::new(
                 io::ErrorKind::Interrupted,
@@ -451,6 +574,7 @@ impl BrainRouter {
             || state.epoch != epoch
             || !matches!(brain, BrainId::Project(_))
             || state.in_flight != 0
+            || state.switching_chat
         {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
@@ -476,7 +600,7 @@ impl BrainRouter {
                 "Selected project changed during terminal approval",
             ));
         }
-        if state.in_flight != 0 {
+        if state.in_flight != 0 || state.switching_chat {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
                 "Current work is still settling",
@@ -550,18 +674,17 @@ impl BrainRouter {
         id: &str,
         preflight: impl FnOnce(&SandboxRoot) -> io::Result<()>,
     ) -> io::Result<u64> {
-        if self
+        let state = self
             .state
             .lock()
-            .map_err(|_| io::Error::other("Brain router poisoned"))?
-            .in_flight
-            != 0
-        {
+            .map_err(|_| io::Error::other("Brain router poisoned"))?;
+        if state.in_flight != 0 || state.switching_chat {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
                 "Current work is still settling",
             ));
         }
+        drop(state);
         let project = registry.read(id)?;
         if !project.active {
             return Err(io::Error::other("Project is inactive"));
@@ -590,7 +713,7 @@ impl BrainRouter {
             .state
             .lock()
             .map_err(|_| io::Error::other("Brain router poisoned"))?;
-        if state.in_flight != 0 {
+        if state.in_flight != 0 || state.switching_chat {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
                 "Current work is still settling",
@@ -633,7 +756,7 @@ impl BrainRouter {
             .state
             .lock()
             .map_err(|_| io::Error::other("Brain router poisoned"))?;
-        if state.in_flight != 0 {
+        if state.in_flight != 0 || state.switching_chat {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
                 "Current work is still settling",
@@ -680,7 +803,10 @@ impl BrainRouter {
             .state
             .lock()
             .map_err(|_| io::Error::other("Brain router poisoned"))?;
-        if state.active == BrainId::Project(id.into()) || state.in_flight != 0 {
+        if state.active == BrainId::Project(id.into())
+            || state.in_flight != 0
+            || state.switching_chat
+        {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
                 "Current work is still settling",
@@ -892,7 +1018,7 @@ mod tests {
             .unwrap()
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 12);
+        assert_eq!(version, 13);
         assert_eq!(fs::read(&a_path).unwrap(), a_before);
     }
 

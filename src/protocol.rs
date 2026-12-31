@@ -9,6 +9,25 @@ pub enum BrainId {
     Project(String),
 }
 
+/// The daemon reports this opaque identity with one selected brain. Clients
+/// echo it on scoped turns so an old window cannot silently target a new chat.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatRef {
+    pub id: String,
+    pub epoch: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatSummary {
+    pub id: String,
+    pub title: String,
+    pub created_at: String,
+    pub updated_at: String,
+    pub archived: bool,
+    pub use_saved_memory: bool,
+    pub completeness: String,
+}
+
 /// Owner-authored learning notes. These labels never assert that a model
 /// response or a file change proved mastery.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -41,6 +60,18 @@ pub enum Request {
     },
     Models,
     BrainStatus,
+    ChatStatus,
+    ChatCreate {
+        brain: BrainId,
+        epoch: u64,
+        title: String,
+    },
+    ChatSelect {
+        brain: BrainId,
+        epoch: u64,
+        chat_id: String,
+        expected_chat_epoch: i64,
+    },
     TerminalStatus,
     TerminalChange {
         brain: BrainId,
@@ -72,6 +103,12 @@ pub enum Request {
     ScopedAsk {
         brain: BrainId,
         epoch: u64,
+        #[serde(default)]
+        chat: Option<ChatRef>,
+        /// Stable across a client retry. Older clients omit this and use the
+        /// selected chat without delivery reconciliation.
+        #[serde(default)]
+        turn_key: Option<String>,
         prompt: String,
         read_path: Option<String>,
         write_path: Option<String>,
@@ -82,6 +119,10 @@ pub enum Request {
     ScopedAskStream {
         brain: BrainId,
         epoch: u64,
+        #[serde(default)]
+        chat: Option<ChatRef>,
+        #[serde(default)]
+        turn_key: Option<String>,
         turn_id: u64,
         prompt: String,
         read_path: Option<String>,
@@ -320,6 +361,17 @@ pub enum Response {
         root: Option<String>,
         epoch: u64,
         read_granted: bool,
+    },
+    ChatStatus {
+        brain: BrainId,
+        brain_epoch: u64,
+        chat: ChatSummary,
+        chat_epoch: i64,
+    },
+    ChatCreated {
+        brain: BrainId,
+        brain_epoch: u64,
+        chat: ChatSummary,
     },
     TerminalStatus {
         brain: BrainId,

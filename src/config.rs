@@ -13,6 +13,7 @@ use crate::context::engine::ContextEngine;
 use crate::inference::coordinator::ReasoningCoordinator;
 use crate::observation::ObservationPolicy;
 use crate::projects::selection::{BrainRouter, RootGrant, TerminalGrant};
+use crate::protocol::ChatRef;
 use crate::screen_capture::{ScreenSource, X11Source};
 use crate::voice::{VoiceConfig, VoiceSettings};
 
@@ -33,6 +34,11 @@ pub(crate) struct AgentConfig {
     /// Exact configured store path for explicit dormant inspection/deletion.
     pub(crate) memory_path: PathBuf,
     pub(crate) engine: Arc<Mutex<ContextEngine>>,
+    /// Frozen by IPC admission. Direct fixture calls use the engine's active
+    /// chat; private turns keep their separate transient engine.
+    pub(crate) admitted_chat: Option<ChatRef>,
+    /// Client retry identity for the currently admitted normal turn.
+    pub(crate) admitted_turn_key: Option<String>,
     pub(crate) brains: Arc<BrainRouter>,
     /// Frozen per-request project read grant; None in General mode.
     pub(crate) workspace_grant: Option<Arc<RootGrant>>,
@@ -226,6 +232,8 @@ impl AgentConfig {
             memory_path: paths.memory_db().to_path_buf(),
             emission_fence: Arc::new(Mutex::new(())),
             engine,
+            admitted_chat: None,
+            admitted_turn_key: None,
             brains,
             workspace_grant: None,
             terminal_grant: None,

@@ -697,6 +697,8 @@ mod tests {
             terminal_grant: None,
             brains: crate::projects::selection::BrainRouter::new(Arc::clone(&engine)).unwrap(),
             engine,
+            admitted_chat: None,
+            admitted_turn_key: None,
             emission_fence: Arc::new(Mutex::new(())),
             reasoning: Arc::new(ReasoningCoordinator::new()),
             observation: Arc::new(Mutex::new(ObservationPolicy::new().unwrap())),

@@ -114,6 +114,31 @@ pub fn ipc_action(request: Request) -> ExitCode {
             ExitCode::SUCCESS
         }
 
+        Ok(Response::ChatStatus {
+            brain,
+            brain_epoch,
+            chat,
+            chat_epoch,
+        }) => {
+            println!(
+                "Chat {}: {} ({brain:?}, brain epoch {brain_epoch}, chat epoch {chat_epoch})",
+                chat.id, chat.title
+            );
+            ExitCode::SUCCESS
+        }
+
+        Ok(Response::ChatCreated {
+            brain,
+            brain_epoch,
+            chat,
+        }) => {
+            println!(
+                "Created chat {}: {} ({brain:?}, brain epoch {brain_epoch})",
+                chat.id, chat.title
+            );
+            ExitCode::SUCCESS
+        }
+
         Ok(Response::ObservationStatus { status }) => {
             println!("{}", observation_status_text(&status));
             ExitCode::SUCCESS

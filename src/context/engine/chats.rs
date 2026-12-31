@@ -8,7 +8,10 @@ use std::io;
 
 use rusqlite::{Connection, OptionalExtension, params};
 
-use super::{CHAT_SCHEMA, ContextEngine, VERSION, db_error, input, invalid};
+use super::{
+    CHAT_SCHEMA, ContextEngine, ExchangeDocument, TURN_KEY_PREVIOUS_VERSION, VERSION, db_error,
+    input, invalid, parse_exchange,
+};
 
 const MAX_CHATS: i64 = 64;
 const MAX_TITLE_BYTES: usize = 256;
@@ -24,7 +27,54 @@ pub(crate) struct ChatInfo {
     pub(crate) completeness: String,
 }
 
+impl From<ChatInfo> for crate::protocol::ChatSummary {
+    fn from(chat: ChatInfo) -> Self {
+        Self {
+            id: chat.id,
+            title: chat.title,
+            created_at: chat.created_at,
+            updated_at: chat.updated_at,
+            archived: chat.archived,
+            use_saved_memory: chat.use_saved_memory,
+            completeness: chat.completeness,
+        }
+    }
+}
+
 impl ContextEngine {
+    /// Direct exchange provenance for a queued maintenance source. Corrections
+    /// and observations are brain scoped and have no transcript membership.
+    pub(crate) fn source_chat_id(&self, exchange_id: i64) -> io::Result<Option<String>> {
+        self.connection
+            .query_row(
+                "SELECT chat_id FROM chat_exchanges WHERE exchange_id = ?1",
+                [exchange_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(db_error)
+    }
+
+    /// Recover the exact committed pair for a request whose reply may have
+    /// been lost after SQLite committed. The caller verifies both chat and
+    /// request before replaying; a key never authorizes a new operation.
+    pub(crate) fn committed_turn(
+        &self,
+        key: &str,
+    ) -> io::Result<Option<(String, ExchangeDocument)>> {
+        if !valid_turn_key(key) {
+            return Err(input("Invalid turn key"));
+        }
+        self.connection.query_row(
+            "SELECT m.chat_id, d.id, d.created_at, d.tool_backed, d.payload FROM chat_exchanges m JOIN documents d ON d.id = m.exchange_id WHERE m.turn_key = ?1",
+            [key],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?, row.get::<_, String>(2)?, row.get::<_, i64>(3)?, row.get::<_, String>(4)?)),
+        ).optional().map_err(db_error)?
+        .map(|(chat_id, id, created_at, tool_backed, payload)| {
+            Ok((chat_id, parse_exchange(id, created_at, tool_backed, &payload)?))
+        }).transpose()
+    }
+
     /// Return the selected chat and its database epoch. The router will add
     /// its brain identity before a client can use this as a request lease.
     pub(crate) fn active_chat(&self) -> io::Result<(ChatInfo, i64)> {
@@ -53,7 +103,8 @@ impl ContextEngine {
         Ok(chats)
     }
 
-    /// Create metadata only. Boundary 02 will own switching and turn leases.
+    /// Create metadata only; selection and turn admission remain separate
+    /// owner operations, so a new chat never redirects an admitted request.
     pub(crate) fn create_chat(&mut self, title: &str) -> io::Result<ChatInfo> {
         validate_title(title)?;
         self.ensure_private()?;
@@ -89,6 +140,66 @@ impl ContextEngine {
             chat_row,
         ).optional().map_err(db_error)
     }
+
+    /// Change only this brain's active chat. The router holds admission closed
+    /// while this short transaction runs; the expected epoch rejects stale UI
+    /// commands and invalidates older prompt snapshots after commit.
+    pub(crate) fn select_chat(&mut self, id: &str, expected_epoch: i64) -> io::Result<i64> {
+        self.ensure_private()?;
+        let next_authority_epoch = self
+            .authority_epoch
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("Context epoch exhausted"))?;
+        let transaction = self.connection.transaction().map_err(db_error)?;
+        let (current_id, current_epoch): (String, i64) = transaction
+            .query_row(
+                "SELECT active_chat_id, epoch FROM chat_state WHERE id = 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .map_err(db_error)?;
+        if current_epoch != expected_epoch {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Chat selection changed; refresh and retry",
+            ));
+        }
+        if current_id == id {
+            return Ok(current_epoch);
+        }
+        let exists: bool = transaction
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM chats WHERE id = ?1)",
+                [id],
+                |row| row.get(0),
+            )
+            .map_err(db_error)?;
+        if !exists {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "Chat is not in this brain",
+            ));
+        }
+        let next_epoch = current_epoch
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("Chat epoch exhausted"))?;
+        transaction
+            .execute(
+                "UPDATE chat_state SET active_chat_id = ?1, epoch = ?2 WHERE id = 1",
+                params![id, next_epoch],
+            )
+            .map_err(db_error)?;
+        transaction.commit().map_err(db_error)?;
+        self.authority_epoch = next_authority_epoch;
+        Ok(next_epoch)
+    }
+}
+
+pub(crate) fn valid_turn_key(key: &str) -> bool {
+    key.len() == 32
+        && key
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
 fn chat_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChatInfo> {
@@ -158,7 +269,8 @@ pub(super) fn initialize_chat(connection: &Connection, migrated: bool) -> io::Re
 /// SQLite's foreign-key check covers missing parents; the equality check also
 /// catches eligible exchanges silently left outside every transcript.
 pub(super) fn validate_chats(connection: &Connection) -> io::Result<()> {
-    if super::database_version(connection)? != VERSION {
+    let version = super::database_version(connection)?;
+    if !matches!(version, TURN_KEY_PREVIOUS_VERSION | VERSION) {
         return Err(invalid("Chat schema version mismatch"));
     }
     let count: i64 = connection
@@ -187,6 +299,15 @@ pub(super) fn validate_chats(connection: &Connection) -> io::Result<()> {
     ).map_err(db_error)?;
     if invalid_memberships != 0 || missing != 0 {
         return Err(invalid("Invalid exchange-chat membership"));
+    }
+    if version == VERSION {
+        let bad_keys: i64 = connection.query_row(
+            "SELECT count(*) FROM chat_exchanges WHERE turn_key IS NOT NULL AND (length(turn_key) != 32 OR turn_key GLOB '*[^0-9a-f]*')",
+            [], |row| row.get(0),
+        ).map_err(db_error)?;
+        if bad_keys != 0 {
+            return Err(invalid("Invalid committed turn key"));
+        }
     }
     let broken_fk: i64 = connection
         .query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |row| {
