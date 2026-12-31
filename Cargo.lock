@@ -1033,6 +1033,7 @@ dependencies = [
 name = "dope-agent"
 version = "0.1.0"
 dependencies = [
+ "arboard",
  "base64",
  "libc",
  "png",

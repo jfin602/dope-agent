@@ -23,6 +23,8 @@ This deliberate product choice keeps settings, database and optional logs togeth
 
 `config.env` and the general `memory.db` are **separate files** with different lifecycles, housed under the same parent. Project brains have additional, separate physical `memory.db` files under `projects/<stable-id>/`, never in source working directories. Project creation explicitly consents to project persistence even if the general memory setting is disabled. See [PROJECTS.md](PROJECTS.md). Do not move configuration into SQLite just to eliminate a file, or write transcript records into the env file.
 
+**Planned chats:** [CHATS.md](CHATS.md) places chat metadata, completed transcripts and retention state inside each existing brain database; it adds no per-chat file or agent-home directory. The per-chat **Use saved memory** choice is distinct from `DOPE_MEMORY_ENABLED`: it controls what enters that chat's prompts and does not create or remove the General database. With General persistence off, General chats remain in bounded `:memory:` and disappear on restart; created project brains retain their own durable chat data. An explicit Markdown export goes only to the user-chosen destination and is an independent copy.
+
 ## Project-brain path policy (2026-12-27; registry implemented in main)
 
 The integrated [project knowledge source](tasks/mentor-mode/project-knowledge/README.md) keeps source metadata and derived facts inside the existing `projects/<id>/memory.db`. Terminal readiness remains a session-only project/root/epoch grant after confirmed selection and sandbox preflight; it is not a persistent `config.env` switch. The [curated-document follow-up](tasks/mentor-mode/project-knowledge/07-curated-context.md) remains planned.

@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use slint::{ComponentHandle, ModelRc, Timer, TimerMode, VecModel};
 
-use super::{AssistantWindow, MemoryRow, ProjectRow};
+use super::{AnswerBlock, AssistantWindow, MemoryRow, ProjectRow};
 use crate::protocol::{BrainId, ProjectEntry, Request, Response};
 
 type PendingConfirmation = Arc<Mutex<Option<mpsc::Sender<bool>>>>;
@@ -106,7 +106,7 @@ fn apply_status(
         ui.set_user_message("".into());
         ui.set_reply("".into());
         ui.set_provisional_reply("".into());
-        ui.set_rendered_answer(slint::StyledText::default());
+        ui.set_answer_blocks(ModelRc::new(VecModel::<AnswerBlock>::from(Vec::new())));
         ui.set_request_progress("".into());
         ui.set_approval_summary("".into());
         if request_active {

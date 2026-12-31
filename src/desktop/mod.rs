@@ -1,4 +1,4 @@
-use slint::{ComponentHandle, ModelRc, StyledText, VecModel};
+use slint::{ComponentHandle, ModelRc, VecModel};
 use std::cell::RefCell;
 use std::fs::File;
 use std::io;
@@ -962,6 +962,29 @@ fn cancel_answer_playback(answer: &AnswerSpeech) {
 
 pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
     let window = AssistantWindow::new()?;
+    let copy_window = window.as_weak();
+    // X11 serves clipboard contents from the owning process, so retain the
+    // handle after a copy instead of dropping it at the end of the callback.
+    let clipboard = Rc::new(RefCell::new(None::<arboard::Clipboard>));
+    window.on_copy_text(move |code| {
+        let mut clipboard = clipboard.borrow_mut();
+        if clipboard.is_none() {
+            *clipboard = arboard::Clipboard::new().ok();
+        }
+        let copied = clipboard
+            .as_mut()
+            .is_some_and(|clipboard| clipboard.set_text(code.as_str()).is_ok());
+        if let Some(ui) = copy_window.upgrade() {
+            ui.set_status(
+                if copied {
+                    "Copied to clipboard"
+                } else {
+                    "Could not copy text"
+                }
+                .into(),
+            );
+        }
+    });
     let generation = Arc::new(AtomicU64::new((std::process::id() as u64) << 32));
     let memory_generation = Arc::new(AtomicU64::new(0));
     let _project_status_timer =
@@ -1805,7 +1828,7 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
         ui.set_user_message(prompt.clone().into());
         ui.set_reply("".into());
         ui.set_provisional_reply("".into());
-        ui.set_rendered_answer(StyledText::default());
+        ui.set_answer_blocks(ModelRc::new(VecModel::<AnswerBlock>::from(Vec::new())));
         ui.set_answer_speak_ready(false);
         ui.set_answer_speaking(false);
         ui.set_status("".into());
@@ -1991,7 +2014,7 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
                                     progress_cancelled.as_ref().is_some_and(|flag| flag.load(Ordering::Acquire)),
                                 ) {
                                     ui.set_request_progress("Receiving answer text...".into());
-                                    ui.set_rendered_answer(render_answer(&visible));
+                                    ui.set_answer_blocks(render_answer(&visible));
                                     ui.set_provisional_reply(visible.into());
                                     ui.set_answer_speak_ready(speak_ready);
                                 }
@@ -2073,7 +2096,7 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
                     ) {
                         ui.set_request_progress("".into());
                         ui.set_provisional_reply("".into());
-                        ui.set_rendered_answer(render_answer(&text));
+                        ui.set_answer_blocks(render_answer(&text));
                         ui.set_reply(text.into());
                         ui.set_answer_speak_ready(final_speak_ready);
                         ui.set_inference_state(if uncertain { "settling" } else { state }.into());
@@ -2203,7 +2226,7 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
             ui.set_request_progress("".into());
             ui.set_provisional_reply("".into());
             let message = format!("Could not start request: {error}");
-            ui.set_rendered_answer(StyledText::from_plain_text(&message));
+            ui.set_answer_blocks(render_answer(&message));
             ui.set_reply(message.into());
         }
     });

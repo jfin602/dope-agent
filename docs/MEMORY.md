@@ -10,11 +10,15 @@ The proposed [Mentor online research tool](tasks/mentor-mode/google-ai-overview-
 
 ## User experience and invariants
 
-The assistant is one continuous experience, not a list of chats. Summoning or dismissing the popup never selects, creates or destroys a context. Normal context now comes from the daemon-owned engine; enabled exchanges survive restart. Later, topic and episode IDs may allow unrelated discussions to be suspended and resumed without a user-facing chat selector. Fresh context is not deletion; forgetting is a distinct operation.
-
-The desktop's selected model, file path, image bytes and mute state are client or request controls, not separate memory records. Normal turns still commit only the validated user request and final answer. Recent saved display descriptions enter the bounded prompt as uncertain background evidence; private turns remain isolated and legacy explicit grounded screen turns remain transient.
+**Current source behavior:** the assistant is one continuous conversation without a chat list. Summoning or dismissing the popup does not reset it. MVP 1 began with a five-exchange working history; the integrated engine now stores eligible exchanges and retrieves bounded context from the selected brain. **Approved follow-up, not implemented:** [CHATS.md](CHATS.md) replaces the no-chat-list rule with named chats inside each brain. A new chat resets conversational context without deleting the earlier transcript; forgetting remains a separate operation.
 
 Persistent data is not the model's context window. Rust builds a new bounded request for each turn. Recall is best-effort and should acknowledge uncertainty instead of inventing history.
+
+## Planned chats and transcript lifecycle
+
+The [chat contract](CHATS.md) governs chat identity, per-chat saved-memory choice, same-chat raw history, one-turn cross-chat reference, private RAM chats, migration, retention and Idea Miner export. Each brain's existing SQLite context engine remains the only durable authority. Chat metadata and exchange membership do not create a second memory store or permit General/project cross-reading. The current source has no chat IDs or export; the current 500-pair pruning must be replaced with visible bounded retention before transcripts are described as dependable or complete. Keep old schema/retention statements below as current-source or historical descriptions until the implementation stack passes its gates.
+
+Chat deletion must invalidate dependent corrections, FTS, facts, summaries and queued maintenance, including claims used in a curated logical document. Saved memory on/off for one chat controls prompt use, not database deletion or the brain's persistence setting. A previously exported Markdown file remains outside this deletion boundary. [The prepared stack](tasks/chats/README.md) is not permission to run a migration on the owner's database.
 
 ## Logical memory layers (same engine/schema per brain, not parallel stores)
 
@@ -108,7 +112,7 @@ After successful turns, enqueue bounded jobs to summarize older episodes, propos
 - Provide inspect/search, correct, forget, clear working context and delete-all controls before automatic fact extraction is enabled. Explicit forget must invalidate relevant raw records, facts, summaries, search indexes and cached prompts, including queued job snapshots; prevent resurrection via stale maintenance. Explain limits of deletion from backups, logs or filesystem recovery.
 - No raw audio retention, screenshots, clipboard harvesting, credentials or secret capture by default. Screen monitor is off by default; its Settings checkbox permits bounded, periodic full-display screenshots for background observation. Question wording does not trigger a new screenshot. Raw frames remain transient; saved text observations and episodes are uncertain background memory. Turning the checkbox off and applying Settings stops new capture and invalidates pending work. Automatic interpretation requires provider vision proof and two parallel request slots; the compaction timer produces durable minimized episodes from current-grant observations and one bounded text-only memory proposal while idle. A timed-out background model call remains in its separate Settling lane and needs qualified recovery before more model maintenance.
 - Enforce per-user file permissions, redact logs and minimize stored data. Memory is never authorization to run actions. An explicit saved preference cannot override security policy.
-- No hidden mandatory chat UI. Optional diagnostic history and context inspector show source IDs, budget, selected topic, inclusion/exclusion reasons and memory status without exposing sensitive text by default.
+- The planned Chats page is an explicit owner control; ordinary voice use does not require opening it. The diagnostic context inspector still shows source IDs, budget, selected chat/topic, inclusion/exclusion reasons and memory status without exposing sensitive text by default.
 
 ## Later acceptance fixtures
 

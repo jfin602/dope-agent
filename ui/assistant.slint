@@ -82,6 +82,13 @@ export struct ProjectRow {
     active: bool,
 }
 
+export struct AnswerBlock {
+    is-code: bool,
+    text: styled-text,
+    code: string,
+    language: string,
+}
+
 export component AssistantWindow inherits Window {
     title: root.active-brain-name;
     width: 460px;
@@ -92,6 +99,7 @@ export component AssistantWindow inherits Window {
 
     callback submit(string);
     callback speak-answer();
+    callback copy-text(string);
     callback stop-answer-speech();
     callback approve-action();
     callback deny-action();
@@ -196,7 +204,7 @@ export component AssistantWindow inherits Window {
     in-out property <string> inference-state: "idle";
     in-out property <string> reply: "";
     in-out property <string> provisional-reply: "";
-    in-out property <styled-text> rendered-answer: @markdown("");
+    in-out property <[AnswerBlock]> answer-blocks: [];
     in-out property <bool> answer-speak-ready: false;
     in-out property <bool> answer-speaking: false;
     in-out property <string> request-progress: "";
@@ -295,7 +303,7 @@ export component AssistantWindow inherits Window {
     changed transcript-text => {
         if (root.follow-transcript) { scroll-bottom-timer.running = true; }
     }
-    changed rendered-answer => {
+    changed answer-blocks => {
         if (root.follow-transcript) { scroll-bottom-timer.running = true; }
     }
     scroll-bottom-timer := Timer {
@@ -668,7 +676,7 @@ export component AssistantWindow inherits Window {
                 if root.reply != "" || root.provisional-reply != "": VerticalLayout {
                     spacing: 4px;
                     HorizontalLayout {
-                        width: 100px;
+                        width: 122px;
                         spacing: 6px;
                         Text {
                             text: "DOPE AGENT";
@@ -695,15 +703,85 @@ export component AssistantWindow inherits Window {
                                 vertical-alignment: center;
                             }
                         }
+                        TouchArea {
+                            width: 18px;
+                            height: 18px;
+                            horizontal-stretch: 0;
+                            accessible-role: button;
+                            accessible-label: "Copy answer";
+                            accessible-action-default => { root.copy-text(root.reply != "" ? root.reply : root.provisional-reply); }
+                            clicked => { root.copy-text(root.reply != "" ? root.reply : root.provisional-reply); }
+                            Text {
+                                width: parent.width;
+                                height: parent.height;
+                                text: "▢";
+                                color: #b4b4ae;
+                                font-size: 17px;
+                            }
+                        }
                     }
-                    StyledText {
-                        width: parent.width;
-                        height: self.preferred-height;
-                        text: root.rendered-answer;
-                        default-color: #efefec;
-                        default-font-size: 13px;
-                        link-color: #8bbcff;
-                        selectable: true;
+                    VerticalLayout {
+                        spacing: 10px;
+                        for block in root.answer-blocks: VerticalLayout {
+                            if !block.is-code: StyledText {
+                                width: parent.width;
+                                height: self.preferred-height;
+                                text: block.text;
+                                default-color: #efefec;
+                                default-font-size: 13px;
+                                link-color: #8bbcff;
+                                selectable: true;
+                            }
+                            if block.is-code: Rectangle {
+                                width: parent.width;
+                                height: code-text.preferred-height + 54px;
+                                background: #303030;
+                                border-color: #454545;
+                                border-width: 1px;
+                                border-radius: 12px;
+
+                                Text {
+                                    x: 14px;
+                                    y: 11px;
+                                    text: "‹/›  " + (block.language == "rust" ? "Rust" : block.language);
+                                    color: #efefec;
+                                    font-size: 12px;
+                                    font-weight: 600;
+                                }
+                                Text {
+                                    x: parent.width - 45px;
+                                    y: 9px;
+                                    width: 30px;
+                                    text: "▢";
+                                    color: #efefec;
+                                    font-size: 18px;
+                                    horizontal-alignment: center;
+                                }
+                                TouchArea {
+                                    x: parent.width - 48px;
+                                    y: 4px;
+                                    width: 38px;
+                                    height: 32px;
+                                    accessible-role: button;
+                                    accessible-label: "Copy code block";
+                                    accessible-action-default => { root.copy-text(block.code); }
+                                    clicked => { root.copy-text(block.code); }
+                                }
+                                code-text := TextInput {
+                                    x: 14px;
+                                    y: 38px;
+                                    width: parent.width - 28px;
+                                    height: self.preferred-height;
+                                    text: block.code;
+                                    color: #e8e3e8;
+                                    font-size: 12px;
+                                    font-family: "monospace";
+                                    read-only: true;
+                                    single-line: false;
+                                    wrap: word-wrap;
+                                }
+                            }
+                        }
                     }
                 }
             }

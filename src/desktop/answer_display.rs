@@ -1,7 +1,8 @@
 //! Presentation of model answers in the desktop window. The raw answer stays
 //! unchanged for memory, speech, and IPC; only this visible copy is styled.
 
-use slint::StyledText;
+use super::AnswerBlock;
+use slint::{ModelRc, StyledText, VecModel};
 use std::sync::{
     Arc, Condvar, Mutex,
     atomic::{AtomicBool, AtomicU64, Ordering},
@@ -175,11 +176,135 @@ pub(super) fn speech_chunks(text: &str) -> Vec<String> {
     chunks
 }
 
-/// Render the Markdown features Slint supports. Its styled text widget does
-/// not support headings or rules, so turn those into bold titles and spacing.
-pub(super) fn render_answer(answer: &str) -> StyledText {
-    let supported = supported_markdown(answer);
-    StyledText::from_markdown(&supported).unwrap_or_else(|_| StyledText::from_plain_text(answer))
+/// Split the visible answer into independently spaced paragraphs and code
+/// panels. The model answer itself remains unchanged for memory and speech.
+pub(super) fn render_answer(answer: &str) -> ModelRc<AnswerBlock> {
+    ModelRc::new(VecModel::from(answer_blocks(answer)))
+}
+
+fn answer_blocks(answer: &str) -> Vec<AnswerBlock> {
+    let mut blocks = Vec::new();
+    let mut list = String::new();
+    let mut code = String::new();
+    let mut language = String::new();
+    let mut fence = None;
+
+    for line in answer.lines() {
+        let trimmed = line.trim();
+        if let Some(marker) = fence {
+            if trimmed.len() >= 3 && trimmed.chars().all(|character| character == marker) {
+                blocks.push(code_block(&code, &language));
+                code.clear();
+                language.clear();
+                fence = None;
+            } else {
+                code.push_str(line);
+                code.push('\n');
+            }
+            continue;
+        }
+
+        if let Some(marker) = trimmed.chars().next().filter(|ch| *ch == '`' || *ch == '~')
+            && trimmed.chars().take_while(|ch| *ch == marker).count() >= 3
+        {
+            push_list(&mut blocks, &mut list);
+            language = trimmed
+                .trim_start_matches(marker)
+                .split_whitespace()
+                .next()
+                .unwrap_or("Code")
+                .chars()
+                .take(24)
+                .collect();
+            fence = Some(marker);
+            continue;
+        }
+
+        if trimmed.is_empty() || matches!(trimmed, "---" | "***" | "___") {
+            push_list(&mut blocks, &mut list);
+        } else if is_list_item(trimmed) {
+            if !list.is_empty() {
+                list.push('\n');
+            }
+            list.push_str(line);
+        } else {
+            push_list(&mut blocks, &mut list);
+            blocks.push(text_block(line));
+        }
+    }
+
+    push_list(&mut blocks, &mut list);
+    if fence.is_some() {
+        blocks.push(code_block(&code, &language));
+    }
+    blocks
+}
+
+fn push_list(blocks: &mut Vec<AnswerBlock>, list: &mut String) {
+    if !list.is_empty() {
+        blocks.push(text_block(list));
+        list.clear();
+    }
+}
+
+fn is_list_item(line: &str) -> bool {
+    line.starts_with("- ")
+        || line.starts_with("* ")
+        || line.split_once(". ").is_some_and(|(number, _)| {
+            !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit())
+        })
+}
+
+fn text_block(text: &str) -> AnswerBlock {
+    let supported = pad_inline_code(&supported_markdown(text));
+    AnswerBlock {
+        is_code: false,
+        text: StyledText::from_markdown(&supported)
+            .unwrap_or_else(|_| StyledText::from_plain_text(text)),
+        code: "".into(),
+        language: "".into(),
+    }
+}
+
+/// Add a small visual margin around inline code without changing the code
+/// characters inside the backticks. Fenced code is handled separately.
+fn pad_inline_code(text: &str) -> String {
+    let mut padded = String::with_capacity(text.len());
+    let mut remaining = text;
+    while let Some(start) = remaining.find('`') {
+        let prefix = &remaining[..start];
+        let after_open = &remaining[start + 1..];
+        if prefix.ends_with('\\') || after_open.starts_with('`') {
+            padded.push_str(&remaining[..start + 1]);
+            remaining = after_open;
+            continue;
+        }
+        let Some(end) = after_open.find('`') else {
+            break;
+        };
+        if end == 0 || after_open[..end].ends_with('\\') || after_open[end + 1..].starts_with('`') {
+            padded.push_str(&remaining[..start + 1]);
+            remaining = after_open;
+            continue;
+        }
+        padded.push_str(prefix);
+        padded.push('\u{2006}');
+        padded.push('`');
+        padded.push_str(&after_open[..end + 1]);
+        padded.push('\u{2006}');
+        remaining = &after_open[end + 1..];
+    }
+    padded.push_str(remaining);
+    padded
+}
+
+fn code_block(code: &str, language: &str) -> AnswerBlock {
+    AnswerBlock {
+        is_code: true,
+        text: StyledText::default(),
+        code: code.into(),
+        language: language.into(),
+    }
 }
 
 fn supported_markdown(answer: &str) -> String {
@@ -291,7 +416,41 @@ mod tests {
             supported,
             "**Core Technology**\n\n* **Engine:** Godot 4.\n\n"
         );
-        assert_ne!(render_answer(source), StyledText::from_plain_text(source));
+        let blocks = answer_blocks(source);
+        assert_eq!(blocks.len(), 2);
+        assert_ne!(
+            blocks[0].text,
+            StyledText::from_plain_text("### Core Technology")
+        );
+    }
+
+    #[test]
+    fn paragraphs_lists_and_fenced_code_keep_their_shape() {
+        let blocks = answer_blocks(
+            "First paragraph.\nSecond paragraph with `x`.\n\n- One\n- Two\n```rust\nfn main() {\n    println!(\"hi\");\n}\n```\nAfter code.",
+        );
+        assert_eq!(blocks.len(), 5);
+        assert!(!blocks[0].is_code);
+        assert!(!blocks[1].is_code);
+        assert!(!blocks[2].is_code);
+        assert_eq!(blocks[3].language.as_str(), "rust");
+        assert_eq!(
+            blocks[3].code.as_str(),
+            "fn main() {\n    println!(\"hi\");\n}\n"
+        );
+        assert!(!blocks[4].is_code);
+    }
+
+    #[test]
+    fn inline_code_has_breathing_room_without_changing_its_text() {
+        assert_eq!(
+            pad_inline_code("Use `fuel` here."),
+            "Use \u{2006}`fuel`\u{2006} here."
+        );
+        assert_eq!(
+            pad_inline_code("An unmatched ` stays literal"),
+            "An unmatched ` stays literal"
+        );
     }
 
     #[test]

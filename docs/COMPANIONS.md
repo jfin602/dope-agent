@@ -6,6 +6,8 @@
 
 Dope Agent is a **voice-first, memory-rich, fast and accurate general computer assistant**. Its final primary presentation is an animated character that users can customize. A separate full **Slint settings and management window** remains available for model/audio configuration, text, history/memory controls, permissions, exact tool confirmations, diagnostics and complex responses. The CLI is another client. **The Rust daemon is the product's persistent intelligence, not the pet window.**
 
+The approved, unimplemented [chat follow-up](CHATS.md) puts chat lists and export controls in that full window and CLI. The pet can show the active chat and offer New Chat without owning chat state or requiring a list interaction for every voice turn.
+
 | Mode | Contract |
 | --- | --- |
 | `persistent` | Pet remains on-screen until hidden; position/monitor, scale, and Pin/Sticky are user-controlled. |
