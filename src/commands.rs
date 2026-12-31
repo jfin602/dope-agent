@@ -1,5 +1,6 @@
 use crate::protocol::{
-    MemoryTarget, ObservationAction, ObservationScope, ObservationStatus, Request, Response,
+    BrainId, MemoryTarget, ObservationAction, ObservationScope, ObservationStatus, Request,
+    Response,
 };
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::process::ExitCode;
@@ -200,6 +201,26 @@ pub fn ipc_action(request: Request) -> ExitCode {
             if let Some(cursor) = next_before {
                 println!("More turns before ID {cursor}");
             }
+            ExitCode::SUCCESS
+        }
+
+        Ok(Response::ChatExportPrepared { ticket }) => {
+            println!(
+                "Export preview ready: {} bytes, SHA-256 {}, {} included turns",
+                ticket.bytes, ticket.sha256, ticket.included_turns
+            );
+            ExitCode::SUCCESS
+        }
+        Ok(Response::ChatExportChunk { text, .. }) => {
+            print!("{text}");
+            ExitCode::SUCCESS
+        }
+        Ok(Response::ChatExportSaved {
+            path,
+            bytes,
+            sha256,
+        }) => {
+            println!("Saved {bytes} bytes to {path} (SHA-256 {sha256})");
             ExitCode::SUCCESS
         }
 
@@ -675,6 +696,12 @@ pub fn chat_action(args: &[String]) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    if args
+        .first()
+        .is_some_and(|action| action == "export-preview" || action == "export-save")
+    {
+        return chat_export_action(args, brain, epoch, chat_epoch);
+    }
     let request = match args {
         [action] if action == "status" => Request::ChatStatus,
         [action] if action == "list" => Request::ChatList {
@@ -793,12 +820,145 @@ pub fn chat_action(args: &[String]) -> ExitCode {
         }
         _ => {
             eprintln!(
-                "Usage: chat status|list [after-id]|search <query>|turns <chat-id> [before-id]|new <title>|select <id>|rename <title>|archive|unarchive|delete <active-id>|clear|memory on|off|private-close|ask-with <chat-id> <turn-id> <revision> <prompt>"
+                "Usage: chat status|list [after-id]|search <query>|turns <chat-id> [before-id]|new <title>|select <id>|rename <title>|archive|unarchive|delete <active-id>|clear|memory on|off|private-close|ask-with <chat-id> <turn-id> <revision> <prompt>|export-preview <chat-id> [id:revision ...] [--include-tools]|export-save <chat-id> <path> [id:revision ...] [--include-tools]"
             );
             return ExitCode::FAILURE;
         }
     };
     ipc_action(request)
+}
+
+/// CLI Save prints the exact preview first and requires an interactive
+/// confirmation. The daemon still rechecks every source and the preview hash.
+fn chat_export_action(args: &[String], brain: BrainId, epoch: u64, chat_epoch: i64) -> ExitCode {
+    let save = args[0] == "export-save";
+    let minimum = if save { 3 } else { 2 };
+    if args.len() < minimum {
+        eprintln!(
+            "Usage: chat export-preview <chat-id> [id:revision ...] [--include-tools] | chat export-save <chat-id> <absolute.md> [id:revision ...] [--include-tools]"
+        );
+        return ExitCode::FAILURE;
+    }
+    let chat_id = args[1].clone();
+    let path = save.then(|| args[2].clone());
+    let raw_turns = &args[minimum..];
+    let include_tool_backed = raw_turns
+        .last()
+        .is_some_and(|part| part == "--include-tools");
+    let raw_turns = if include_tool_backed {
+        &raw_turns[..raw_turns.len() - 1]
+    } else {
+        raw_turns
+    };
+    if raw_turns.len() > 16 {
+        eprintln!("Select at most 16 turns for one export.");
+        return ExitCode::FAILURE;
+    }
+    let mut turns = Vec::new();
+    for raw in raw_turns {
+        let Some((id, revision)) = raw.split_once(':') else {
+            eprintln!("Use exact turn IDs as id:revision from chat turns.");
+            return ExitCode::FAILURE;
+        };
+        let (Ok(exchange_id), Ok(revision)) = (id.parse::<i64>(), revision.parse::<i64>()) else {
+            eprintln!("Use exact positive turn IDs and revisions.");
+            return ExitCode::FAILURE;
+        };
+        turns.push(crate::protocol::ChatTurnRef {
+            chat_id: chat_id.clone(),
+            exchange_id,
+            revision,
+        });
+    }
+    let response = crate::ipc::request_with_approval(
+        &Request::ChatExportPreview {
+            brain,
+            epoch,
+            chat_id,
+            expected_chat_epoch: chat_epoch,
+            turns,
+            include_tool_backed,
+        },
+        &mut |_, _| Ok(false),
+    );
+    let ticket = match response {
+        Ok(Response::ChatExportPrepared { ticket }) => ticket,
+        Ok(Response::Error { message }) => {
+            eprintln!("{message}");
+            return ExitCode::FAILURE;
+        }
+        Ok(other) => {
+            eprintln!("Unexpected export preview: {other:?}");
+            return ExitCode::FAILURE;
+        }
+        Err(error) => {
+            eprintln!("Could not preview export: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let mut markdown = String::with_capacity(ticket.bytes);
+    let mut offset = 0;
+    loop {
+        let response = crate::ipc::request_with_approval(
+            &Request::ChatExportRead {
+                ticket: ticket.clone(),
+                offset,
+            },
+            &mut |_, _| Ok(false),
+        );
+        match response {
+            Ok(Response::ChatExportChunk {
+                offset: returned,
+                text,
+                next_offset,
+            }) if returned == offset => {
+                markdown.push_str(&text);
+                match next_offset {
+                    Some(next) if next > offset => offset = next,
+                    None => break,
+                    _ => {
+                        eprintln!("Invalid export preview chunk");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
+            Ok(Response::Error { message }) => {
+                eprintln!("{message}");
+                return ExitCode::FAILURE;
+            }
+            Ok(other) => {
+                eprintln!("Unexpected export chunk: {other:?}");
+                return ExitCode::FAILURE;
+            }
+            Err(error) => {
+                eprintln!("Could not read export preview: {error}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    use sha2::{Digest, Sha256};
+    if markdown.len() != ticket.bytes
+        || format!("{:x}", Sha256::digest(markdown.as_bytes())) != ticket.sha256
+    {
+        eprintln!("Export preview changed; preview again.");
+        return ExitCode::FAILURE;
+    }
+    print!("{markdown}");
+    if !save {
+        return ExitCode::SUCCESS;
+    }
+    let path = path.expect("save path checked above");
+    if !io::stdin().is_terminal() {
+        eprintln!("Interactive review is required before saving an export.");
+        return ExitCode::FAILURE;
+    }
+    println!("\nSave this exact preview to {path}? Type yes to continue:");
+    let mut answer = String::new();
+    if io::stdin().read_line(&mut answer).is_err() || answer.trim() != "yes" {
+        eprintln!("Export was not saved.");
+        return ExitCode::FAILURE;
+    }
+    ipc_action(Request::ChatExportSave { ticket, path })
 }
 
 pub fn help() {
@@ -812,6 +972,7 @@ pub fn help() {
             "ask --file <path> <message>  Ask about a selected file\n",
             "ask --private <message>      Continue an isolated RAM chat until close or switch\n",
             "chat status|list|search|turns|new|select|rename|archive|unarchive|delete|clear|memory|private-close|ask-with  Manage the selected brain's chats\n",
+            "chat export-preview|export-save  Review selected completed turns as Markdown, then save to a chosen .md path\n",
             "memory list [before-id]  Show bounded context previews\n",
             "memory search <query>    Search active context, including uncertain records\n",
             "memory inspect <id>     Show source, scope, uncertainty and provenance\n",

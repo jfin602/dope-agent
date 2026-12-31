@@ -59,6 +59,25 @@ pub struct ChatTurnSummary {
     pub tool_backed: bool,
 }
 
+/// Stateless preview identity. Each read and save re-renders authoritative
+/// rows and compares the SHA-256, so changed sources require a new preview.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatExportTicket {
+    pub brain: BrainId,
+    pub brain_epoch: u64,
+    pub chat_id: String,
+    pub expected_chat_epoch: i64,
+    pub turns: Vec<ChatTurnRef>,
+    pub include_tool_backed: bool,
+    pub exported_at: String,
+    pub sha256: String,
+    pub bytes: usize,
+    pub included_turns: usize,
+    pub omitted_tool_backed: usize,
+    pub omitted_ineligible: usize,
+    pub completeness: String,
+}
+
 /// Owner-authored learning notes. These labels never assert that a model
 /// response or a file change proved mastery.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -148,6 +167,22 @@ pub enum Request {
         epoch: u64,
         chat_id: String,
         expected_chat_epoch: i64,
+    },
+    ChatExportPreview {
+        brain: BrainId,
+        epoch: u64,
+        chat_id: String,
+        expected_chat_epoch: i64,
+        turns: Vec<ChatTurnRef>,
+        include_tool_backed: bool,
+    },
+    ChatExportRead {
+        ticket: ChatExportTicket,
+        offset: usize,
+    },
+    ChatExportSave {
+        ticket: ChatExportTicket,
+        path: String,
     },
     PrivateChatClose,
     TerminalStatus,
@@ -469,6 +504,19 @@ pub enum Response {
         chat_id: String,
         entries: Vec<ChatTurnSummary>,
         next_before: Option<i64>,
+    },
+    ChatExportPrepared {
+        ticket: ChatExportTicket,
+    },
+    ChatExportChunk {
+        offset: usize,
+        text: String,
+        next_offset: Option<usize>,
+    },
+    ChatExportSaved {
+        path: String,
+        bytes: usize,
+        sha256: String,
     },
     TerminalStatus {
         brain: BrainId,

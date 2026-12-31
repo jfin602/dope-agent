@@ -1,6 +1,8 @@
 //! Owner chat controls for the existing Slint window. Labels change only
 //! after the daemon returns the authoritative brain/chat status.
 
+mod export;
+
 use std::io;
 use std::sync::{
     Arc,
@@ -426,6 +428,7 @@ fn run_action(window: slint::Weak<AssistantWindow>, action: String) {
 }
 
 pub(super) fn wire(window: &AssistantWindow) -> Timer {
+    export::wire(window);
     let busy = Arc::new(AtomicBool::new(false));
     let status_window = window.as_weak();
     refresh_status(status_window.clone(), busy.clone());

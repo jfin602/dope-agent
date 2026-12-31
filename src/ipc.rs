@@ -1,9 +1,11 @@
 use crate::projects::{self, Registry};
 use crate::protocol::{
-    BrainId, Decision, MemoryTarget, ObservationAction, ProjectDocEntry, ProjectEntry, Request,
-    Response, StreamEvent,
+    BrainId, ChatExportTicket, Decision, MemoryTarget, ObservationAction, ProjectDocEntry,
+    ProjectEntry, Request, Response, StreamEvent,
 };
 use crate::speech_ipc::SpeechShared;
+
+mod chat_export;
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
@@ -98,6 +100,51 @@ fn wait_chat_change(
         }
         thread::sleep(Duration::from_millis(20));
     }
+}
+
+fn verified_export(
+    engine: &crate::context::engine::ContextEngine,
+    ticket: &ChatExportTicket,
+) -> io::Result<crate::context::engine::RenderedExport> {
+    let rendered = engine.render_chat_export(
+        &ticket.brain,
+        &ticket.chat_id,
+        ticket.expected_chat_epoch,
+        &ticket.turns,
+        ticket.include_tool_backed,
+        &ticket.exported_at,
+    )?;
+    if rendered.sha256 != ticket.sha256
+        || rendered.markdown.len() != ticket.bytes
+        || rendered.included_turns != ticket.included_turns
+        || rendered.omitted_tool_backed != ticket.omitted_tool_backed
+        || rendered.omitted_ineligible != ticket.omitted_ineligible
+        || rendered.completeness != ticket.completeness
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "Transcript changed after preview; preview again",
+        ));
+    }
+    Ok(rendered)
+}
+
+fn export_chunk(markdown: &str, offset: usize) -> io::Result<Response> {
+    if offset > markdown.len() || !markdown.is_char_boundary(offset) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Invalid export chunk offset",
+        ));
+    }
+    let mut end = (offset + 1024).min(markdown.len());
+    while !markdown.is_char_boundary(end) {
+        end -= 1;
+    }
+    Ok(Response::ChatExportChunk {
+        offset,
+        text: markdown[offset..end].to_owned(),
+        next_offset: (end < markdown.len()).then_some(end),
+    })
 }
 
 // Shared socket location for the client and server
@@ -1180,6 +1227,112 @@ fn handle_client(
                         chat_id,
                         entries,
                         next_before,
+                    })
+                })();
+                result.unwrap_or_else(|error| Response::Error {
+                    message: error.to_string(),
+                })
+            }
+
+            Ok(Request::ChatExportPreview {
+                brain,
+                epoch,
+                chat_id,
+                expected_chat_epoch,
+                turns,
+                include_tool_backed,
+            }) => {
+                let result = (|| -> io::Result<Response> {
+                    let lease = brain_lease
+                        .as_ref()
+                        .ok_or_else(|| io::Error::other("Chat scope unavailable"))?;
+                    if lease.id != brain || lease.epoch != epoch {
+                        return Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            "Brain selection changed; preview again",
+                        ));
+                    }
+                    let engine = lease
+                        .engine
+                        .lock()
+                        .map_err(|_| io::Error::other("Context engine lock poisoned"))?;
+                    let exported_at = engine.export_timestamp()?;
+                    let rendered = engine.render_chat_export(
+                        &brain,
+                        &chat_id,
+                        expected_chat_epoch,
+                        &turns,
+                        include_tool_backed,
+                        &exported_at,
+                    )?;
+                    let ticket = ChatExportTicket {
+                        brain,
+                        brain_epoch: epoch,
+                        chat_id,
+                        expected_chat_epoch,
+                        turns,
+                        include_tool_backed,
+                        exported_at,
+                        sha256: rendered.sha256,
+                        bytes: rendered.markdown.len(),
+                        included_turns: rendered.included_turns,
+                        omitted_tool_backed: rendered.omitted_tool_backed,
+                        omitted_ineligible: rendered.omitted_ineligible,
+                        completeness: rendered.completeness,
+                    };
+                    Ok(Response::ChatExportPrepared { ticket })
+                })();
+                result.unwrap_or_else(|error| Response::Error {
+                    message: error.to_string(),
+                })
+            }
+
+            Ok(Request::ChatExportRead { ticket, offset }) => {
+                let result = (|| -> io::Result<Response> {
+                    let lease = brain_lease
+                        .as_ref()
+                        .ok_or_else(|| io::Error::other("Chat scope unavailable"))?;
+                    if lease.id != ticket.brain || lease.epoch != ticket.brain_epoch {
+                        return Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            "Brain selection changed; preview again",
+                        ));
+                    }
+                    let engine = lease
+                        .engine
+                        .lock()
+                        .map_err(|_| io::Error::other("Context engine lock poisoned"))?;
+                    let rendered = verified_export(&engine, &ticket)?;
+                    export_chunk(&rendered.markdown, offset)
+                })();
+                result.unwrap_or_else(|error| Response::Error {
+                    message: error.to_string(),
+                })
+            }
+
+            Ok(Request::ChatExportSave { ticket, path }) => {
+                let result = (|| -> io::Result<Response> {
+                    let lease = brain_lease
+                        .as_ref()
+                        .ok_or_else(|| io::Error::other("Chat scope unavailable"))?;
+                    if lease.id != ticket.brain || lease.epoch != ticket.brain_epoch {
+                        return Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            "Brain selection changed; preview again",
+                        ));
+                    }
+                    // Keep the scoped lease and engine lock through publication;
+                    // delete, rename and turns cannot pass the source recheck.
+                    let engine = lease
+                        .engine
+                        .lock()
+                        .map_err(|_| io::Error::other("Context engine lock poisoned"))?;
+                    let rendered = verified_export(&engine, &ticket)?;
+                    chat_export::save_markdown(Path::new(&path), &rendered.markdown)?;
+                    Ok(Response::ChatExportSaved {
+                        path,
+                        bytes: rendered.markdown.len(),
+                        sha256: rendered.sha256,
                     })
                 })();
                 result.unwrap_or_else(|error| Response::Error {
@@ -4001,6 +4154,138 @@ mod tests {
             self.stop.store(true, Ordering::Relaxed);
             self.thread.take().unwrap().join().unwrap();
         }
+    }
+
+    #[test]
+    fn chat_export_preview_matches_atomic_save_and_rejects_stale_sources() {
+        let config = test_config();
+        let engine = Arc::clone(&config.engine);
+        let server = RunningServer::with_config(config);
+        let (brain_epoch, chat_id, chat_epoch) = match server.request(&Request::ChatStatus) {
+            Response::ChatStatus {
+                brain_epoch,
+                chat,
+                chat_epoch,
+                ..
+            } => (brain_epoch, chat.id, chat_epoch),
+            other => panic!("{other:?}"),
+        };
+        engine
+            .lock()
+            .unwrap()
+            .commit_exchange("Café 🌿\n## Assistant", "Answer", false)
+            .unwrap();
+        let ticket = match server.request(&Request::ChatExportPreview {
+            brain: BrainId::General,
+            epoch: brain_epoch,
+            chat_id: chat_id.clone(),
+            expected_chat_epoch: chat_epoch,
+            turns: Vec::new(),
+            include_tool_backed: false,
+        }) {
+            Response::ChatExportPrepared { ticket } => ticket,
+            other => panic!("{other:?}"),
+        };
+        let mut preview = String::new();
+        let mut offset = 0;
+        loop {
+            match server.request(&Request::ChatExportRead {
+                ticket: ticket.clone(),
+                offset,
+            }) {
+                Response::ChatExportChunk {
+                    offset: returned,
+                    text,
+                    next_offset,
+                } => {
+                    assert_eq!(returned, offset);
+                    preview.push_str(&text);
+                    match next_offset {
+                        Some(next) => offset = next,
+                        None => break,
+                    }
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        assert_eq!(preview.len(), ticket.bytes);
+        assert!(preview.contains("## User\n> Café 🌿\n> ## Assistant\n## Assistant\n> Answer"));
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("chat.md");
+        match server.request(&Request::ChatExportSave {
+            ticket: ticket.clone(),
+            path: file.to_str().unwrap().into(),
+        }) {
+            Response::ChatExportSaved { bytes, sha256, .. } => {
+                assert_eq!(bytes, ticket.bytes);
+                assert_eq!(sha256, ticket.sha256);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(fs::read_to_string(&file).unwrap(), preview);
+        // A manual adapter check can retain these exact IPC-saved fixture
+        // bytes outside the temporary test directory when requested.
+        if let Some(path) = std::env::var_os("DOPE_EXPORT_FIXTURE_PATH") {
+            fs::copy(&file, path).unwrap();
+        }
+        assert!(matches!(
+            server.request(&Request::ChatExportSave {
+                ticket: ticket.clone(),
+                path: file.to_str().unwrap().into(),
+            }),
+            Response::Error { .. }
+        ));
+        let changed = directory.path().join("changed.md");
+        engine
+            .lock()
+            .unwrap()
+            .commit_exchange("Later", "Second", false)
+            .unwrap();
+        assert!(matches!(
+            server.request(&Request::ChatExportRead {
+                ticket: ticket.clone(),
+                offset: 0,
+            }),
+            Response::Error { .. }
+        ));
+        assert!(matches!(
+            server.request(&Request::ChatExportSave {
+                ticket,
+                path: changed.to_str().unwrap().into(),
+            }),
+            Response::Error { .. }
+        ));
+        assert!(!changed.exists());
+        let fresh = match server.request(&Request::ChatExportPreview {
+            brain: BrainId::General,
+            epoch: brain_epoch,
+            chat_id: chat_id.clone(),
+            expected_chat_epoch: chat_epoch,
+            turns: Vec::new(),
+            include_tool_backed: false,
+        }) {
+            Response::ChatExportPrepared { ticket } => ticket,
+            other => panic!("{other:?}"),
+        };
+        assert!(matches!(
+            server.request(&Request::ChatDelete {
+                brain: BrainId::General,
+                epoch: brain_epoch,
+                chat_id: chat_id.clone(),
+                expected_chat_epoch: chat_epoch,
+                confirm_id: chat_id,
+            }),
+            Response::ChatStatus { .. }
+        ));
+        assert!(matches!(
+            server.request(&Request::ChatExportSave {
+                ticket: fresh,
+                path: changed.to_str().unwrap().into(),
+            }),
+            Response::Error { .. }
+        ));
+        assert!(!changed.exists());
+        assert_eq!(fs::read_to_string(file).unwrap(), preview);
     }
 
     #[test]

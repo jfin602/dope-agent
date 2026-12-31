@@ -18,6 +18,8 @@ use crate::config::AgentPaths;
 
 mod derived;
 mod diagnostic;
+mod export;
+pub(crate) use export::RenderedExport;
 mod project_source;
 // Some owner-facing chat operations are intentionally wired by later bounds.
 #[allow(dead_code)]

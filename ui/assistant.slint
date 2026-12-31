@@ -133,6 +133,8 @@ export component AssistantWindow inherits Window {
     callback load-chats();
     callback chat-action(string);
     callback load-chat-turns();
+    callback preview-chat-export();
+    callback save-chat-export();
     callback correct-memory();
     callback record-learning();
     callback delete-memory();
@@ -253,6 +255,18 @@ export component AssistantWindow inherits Window {
     in-out property <bool> chat-selected-archived: false;
     in-out property <bool> chat-selected-memory: true;
     in-out property <bool> chat-confirming: false;
+    in-out property <bool> chat-export-open: false;
+    in-out property <bool> chat-export-include-tools: false;
+    in-out property <bool> chat-export-only-turn: false;
+    in-out property <string> chat-export-turn-id: "";
+    in-out property <string> chat-export-turn-revision: "";
+    in-out property <string> chat-export-preview: "";
+    in-out property <bool> chat-export-ready: false;
+    in-out property <string> chat-export-status: "";
+    changed chat-export-include-tools => { root.chat-export-ready = false; root.chat-export-preview = ""; }
+    changed chat-export-only-turn => { root.chat-export-ready = false; root.chat-export-preview = ""; }
+    changed chat-export-turn-id => { root.chat-export-ready = false; root.chat-export-preview = ""; }
+    changed chat-selected-id => { root.chat-export-ready = false; root.chat-export-preview = ""; root.chat-export-only-turn = false; root.chat-export-turn-id = ""; }
     in-out property <[ChatRow]> chat-rows: [];
     in-out property <[ChatTurnRow]> chat-turn-rows: [];
     in-out property <string> chat-turn-before: "";
@@ -1484,7 +1498,7 @@ export component AssistantWindow inherits Window {
     if root.chats-open: Rectangle {
         x: 10px; y: 72px; width: root.width - 20px; height: root.height - 82px;
         background: #262626; border-color: #484848; border-width: 1px; border-radius: 3px; clip: true;
-        VerticalLayout {
+        if !root.chat-export-open: VerticalLayout {
             x: 10px; y: 8px; width: parent.width - 20px; height: parent.height - 16px; spacing: 5px;
             HorizontalLayout {
                 height: 24px; spacing: 6px;
@@ -1560,17 +1574,44 @@ export component AssistantWindow inherits Window {
                         Text { x: 5px; y: 2px; width: parent.width - 10px; height: 16px; text: turn.exchange-id + " · " + turn.user-preview; color: #efefec; font-size: 10px; overflow: elide; }
                         Text { x: 5px; y: 19px; width: parent.width - 10px; height: 16px; text: turn.answer-preview + (turn.tool-backed ? " · tool-backed" : ""); color: #b4b4ae; font-size: 10px; overflow: elide; }
                         TouchArea {
-                            enabled: !turn.tool-backed && turn.chat-id != root.active-chat-id;
                             clicked => {
-                                root.chat-reference-chat-id = turn.chat-id; root.chat-reference-id = turn.exchange-id;
-                                root.chat-reference-revision = turn.revision;
-                                root.chats-status = "Selected turn " + turn.exchange-id + " for the next request only.";
+                                root.chat-export-turn-id = turn.exchange-id;
+                                root.chat-export-turn-revision = turn.revision;
+                                root.chats-status = "Selected turn " + turn.exchange-id + " for export.";
+                                if (!turn.tool-backed && turn.chat-id != root.active-chat-id) {
+                                    root.chat-reference-chat-id = turn.chat-id; root.chat-reference-id = turn.exchange-id;
+                                    root.chat-reference-revision = turn.revision;
+                                    root.chats-status = "Selected turn " + turn.exchange-id + " for export or the next request.";
+                                }
                             }
                         }
                     }
                 }
             }
             NamedButton { text: "More turns"; enabled: !root.chats-busy && root.chat-turn-before != ""; clicked => { root.chat-action("more-turns"); } }
+            NamedButton { text: "Export selected chat"; enabled: !root.chats-busy && root.chat-selected-id != ""; clicked => { root.chat-export-open = true; root.chat-export-ready = false; root.chat-export-preview = ""; } }
+        }
+        if root.chat-export-open: VerticalLayout {
+            x: 10px; y: 8px; width: parent.width - 20px; height: parent.height - 16px; spacing: 7px;
+            HorizontalLayout {
+                height: 27px; spacing: 6px;
+                Text { text: "Export · " + root.chat-selected-title; color: #efefec; font-size: 14px; font-weight: 700; overflow: elide; vertical-alignment: center; }
+                NamedButton { text: "Back"; enabled: !root.chats-busy; clicked => { root.chat-export-open = false; root.chat-export-ready = false; root.chat-export-preview = ""; } }
+            }
+            Text { height: 42px; text: "Preview exact Markdown before saving. Tool-backed answers may quote private files; they are omitted unless you include them for this export."; color: #c7d0df; font-size: 11px; wrap: word-wrap; }
+            CheckBox { text: "Include tool-backed turns after review"; checked <=> root.chat-export-include-tools; enabled: !root.chats-busy; }
+            CheckBox { text: root.chat-export-turn-id == "" ? "Select a turn in the chat list first" : "Only turn " + root.chat-export-turn-id; checked <=> root.chat-export-only-turn; enabled: root.chat-export-turn-id != "" && !root.chats-busy; }
+            HorizontalLayout {
+                height: 30px; spacing: 6px;
+                NamedButton { text: "Preview"; enabled: !root.chats-busy && root.chat-selected-id != ""; clicked => { root.preview-chat-export(); } }
+                NamedButton { text: "Save..."; enabled: root.chat-export-ready && !root.chats-busy; clicked => { root.save-chat-export(); } }
+            }
+            Text { height: 38px; text: root.chat-export-status == "" ? "The file is an independent copy. Deleting this chat later does not delete it." : root.chat-export-status; color: #ffb15c; font-size: 10px; wrap: word-wrap; }
+            ScrollView {
+                vertical-stretch: 1;
+                TextInput { width: parent.width - 8px; height: max(self.preferred-height, parent.visible-height); text: root.chat-export-preview;
+                    color: #efefec; font-size: 11px; font-family: "monospace"; read-only: true; single-line: false; wrap: word-wrap; }
+            }
         }
     }
 
