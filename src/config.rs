@@ -39,6 +39,7 @@ pub(crate) struct AgentConfig {
     pub(crate) admitted_chat: Option<ChatRef>,
     /// Client retry identity for the currently admitted normal turn.
     pub(crate) admitted_turn_key: Option<String>,
+    pub(crate) admitted_references: Vec<crate::protocol::ChatTurnRef>,
     pub(crate) brains: Arc<BrainRouter>,
     /// Frozen per-request project read grant; None in General mode.
     pub(crate) workspace_grant: Option<Arc<RootGrant>>,
@@ -234,6 +235,7 @@ impl AgentConfig {
             engine,
             admitted_chat: None,
             admitted_turn_key: None,
+            admitted_references: Vec::new(),
             brains,
             workspace_grant: None,
             terminal_grant: None,

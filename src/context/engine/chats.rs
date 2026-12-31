@@ -7,10 +7,11 @@
 use std::io;
 
 use rusqlite::{Connection, OptionalExtension, params};
+use std::collections::HashSet;
 
 use super::{
-    CHAT_SCHEMA, ContextEngine, ExchangeDocument, TURN_KEY_PREVIOUS_VERSION, VERSION, db_error,
-    input, invalid, parse_exchange,
+    CHAT_SCHEMA, ContextEngine, ExchangeDocument, RecallEvidence, TURN_KEY_PREVIOUS_VERSION,
+    VERSION, db_error, input, invalid, parse_exchange,
 };
 
 const MAX_CHATS: i64 = 64;
@@ -42,6 +43,128 @@ impl From<ChatInfo> for crate::protocol::ChatSummary {
 }
 
 impl ContextEngine {
+    /// Copy only explicitly selected, completed, non-tool turns from another
+    /// chat in this same engine. No durable link is written. The caller runs
+    /// this again while assembling the prompt, so deletion or expiry between
+    /// admission and snapshot construction fails visibly.
+    pub(crate) fn selected_chat_turns(
+        &self,
+        references: &[crate::protocol::ChatTurnRef],
+    ) -> io::Result<Vec<RecallEvidence>> {
+        if references.len() > 4 {
+            return Err(input("Select at most four other-chat turns"));
+        }
+        let (active_chat, _) = self.active_chat_policy()?;
+        let mut seen = HashSet::new();
+        let mut evidence = Vec::with_capacity(references.len());
+        for reference in references {
+            if reference.exchange_id <= 0
+                || reference.revision != 1
+                || reference.chat_id == active_chat
+                || !seen.insert(reference.exchange_id)
+            {
+                return Err(input("Invalid or repeated other-chat turn selection"));
+            }
+            let row = self.connection.query_row(
+                "SELECT d.created_at, d.tool_backed, d.payload FROM chat_exchanges m JOIN documents d ON d.id = m.exchange_id JOIN chats c ON c.id = m.chat_id WHERE m.exchange_id = ?1 AND m.chat_id = ?2 AND d.kind = 'exchange' AND d.scope = 'normal' AND d.source = 'user_turn' AND d.revision = ?3 AND d.lifecycle = 'active' AND d.tool_backed = 0 AND (d.expires_at IS NULL OR (strftime('%Y-%m-%dT%H:%M:%fZ', d.expires_at) = d.expires_at AND d.expires_at > strftime('%Y-%m-%dT%H:%M:%fZ', 'now')))",
+                params![reference.exchange_id, reference.chat_id, reference.revision],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?, row.get::<_, String>(2)?)),
+            ).optional().map_err(db_error)?;
+            let Some((created_at, tool_backed, payload)) = row else {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "Selected other-chat turn is no longer eligible; refresh the selection",
+                ));
+            };
+            let turn = parse_exchange(
+                reference.exchange_id,
+                created_at.clone(),
+                tool_backed,
+                &payload,
+            )?;
+            evidence.push(RecallEvidence {
+                id: turn.id,
+                revision: 1,
+                created_at,
+                request: format!(
+                    "Selected other-chat turn {}. User excerpt: {} Assistant excerpt: {}",
+                    reference.chat_id,
+                    bounded_excerpt(&turn.request),
+                    bounded_excerpt(&turn.answer),
+                ),
+                tool_backed: false,
+                source: "explicit_other_chat_turn",
+                source_id: None,
+                source_revision: None,
+                sources: Vec::new(),
+                kind: "exchange",
+                uncertainty: "unverified",
+                scope: "one_request".into(),
+                source_reference: None,
+                screen_roots: Vec::new(),
+            });
+        }
+        Ok(evidence)
+    }
+
+    /// Return the selected chat's saved-memory choice from the same SQLite
+    /// authority that owns its exchange membership.
+    pub(crate) fn active_chat_policy(&self) -> io::Result<(String, bool)> {
+        self.connection
+            .query_row(
+                "SELECT c.id, c.use_saved_memory FROM chat_state s JOIN chats c ON c.id = s.active_chat_id WHERE s.id = 1",
+                [],
+                |row| Ok((row.get(0)?, row.get::<_, i64>(1)? != 0)),
+            )
+            .map_err(db_error)
+    }
+
+    /// Change the active chat's memory choice and invalidate snapshots made
+    /// under the older policy. The owner-facing IPC is added with controls.
+    pub(crate) fn set_active_saved_memory(
+        &mut self,
+        expected_chat_epoch: i64,
+        enabled: bool,
+    ) -> io::Result<i64> {
+        self.ensure_private()?;
+        let next_authority = self
+            .authority_epoch
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("Context epoch exhausted"))?;
+        let transaction = self.connection.transaction().map_err(db_error)?;
+        let (id, epoch): (String, i64) = transaction
+            .query_row(
+                "SELECT active_chat_id, epoch FROM chat_state WHERE id = 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .map_err(db_error)?;
+        if epoch != expected_chat_epoch {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Chat selection changed; refresh and retry",
+            ));
+        }
+        transaction
+            .execute(
+                "UPDATE chats SET use_saved_memory = ?1 WHERE id = ?2",
+                params![i64::from(enabled), id],
+            )
+            .map_err(db_error)?;
+        let next_epoch = epoch
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("Chat epoch exhausted"))?;
+        transaction
+            .execute(
+                "UPDATE chat_state SET epoch = ?1 WHERE id = 1",
+                [next_epoch],
+            )
+            .map_err(db_error)?;
+        transaction.commit().map_err(db_error)?;
+        self.authority_epoch = next_authority;
+        Ok(next_epoch)
+    }
+
     /// Direct exchange provenance for a queued maintenance source. Corrections
     /// and observations are brain scoped and have no transcript membership.
     pub(crate) fn source_chat_id(&self, exchange_id: i64) -> io::Result<Option<String>> {
@@ -192,6 +315,17 @@ impl ContextEngine {
         transaction.commit().map_err(db_error)?;
         self.authority_epoch = next_authority_epoch;
         Ok(next_epoch)
+    }
+}
+
+fn bounded_excerpt(text: &str) -> String {
+    let mut chars = text.chars();
+    let excerpt: String = chars.by_ref().take(512).collect();
+    let excerpt = excerpt.replace(['\r', '\n'], " ");
+    if chars.next().is_some() {
+        format!("{excerpt}… [truncated]")
+    } else {
+        excerpt
     }
 }
 

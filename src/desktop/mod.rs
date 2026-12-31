@@ -1916,7 +1916,7 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
                     Request::ScopedAskStream {
                         brain: scope.id.clone(),
                         epoch: scope.epoch,
-                        chat: chat.clone(), turn_key: turn_key.clone(),
+                        chat: chat.clone(), turn_key: turn_key.clone(), references: Vec::new(),
                         turn_id: request_id,
                         prompt,
                         read_path,
@@ -1929,7 +1929,7 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
                     Request::ScopedAsk {
                         brain: scope.id.clone(),
                         epoch: scope.epoch,
-                        chat, turn_key,
+                        chat, turn_key, references: Vec::new(),
                         prompt,
                         read_path,
                         write_path,

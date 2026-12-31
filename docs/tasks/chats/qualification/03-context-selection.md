@@ -1,0 +1,17 @@
+# Chats 03 — bounded same-chat context and saved memory
+
+Status: **source/fixture PASS**, 2026-12-31. Base: `c46fd25` (`chats 02`). Head: the `chats 03: select bounded chat context and saved memory` commit containing this receipt on `codex/chats-transcripts`.
+
+## Change and ownership
+
+- Recent exchange history joins authoritative chat membership and the active chat state. Raw FTS recall and activity routing revalidate each exchange against that active chat before prompt assembly. Corrections can cross chats only as eligible saved knowledge while the selected chat's saved-memory choice is on. Existing lifecycle, expiry, tool-backed and revision checks still apply.
+- The saved-memory choice lives on each chat row. Changing it checks the active epoch, updates SQLite atomically and invalidates older prompt snapshots. Off suppresses earlier corrections, derived facts, display activity and curated diagnostic knowledge; active-chat dialogue, trusted project Mentor policy and authorized current-turn file evidence remain. The owner control is wired in boundary 05; this boundary provides the policy and engine operation without a partial UI.
+- A scoped Ask can carry up to four exact turn IDs and revisions from another chat in the same brain for one request. IPC validates them before model work and the snapshot rechecks them. Only active, completed, non-tool pairs qualify. Their user and assistant excerpts are each capped at 512 characters, flattened to prevent heading imitation and labeled untrusted. They are not copied to the active transcript. Prompt selection logs IDs, reasons and exclusion counts without logging text; optional evidence yields to the complete latest request under the existing body budget.
+
+## Assertions and checks
+
+- Fake-provider IPC captures for A→B→A showed A's raw request absent from B's normal text and streamed finalized-voice inputs, present for one explicit reference, absent from the next B request, and present again only on return to A. A same-brain correction appeared while B's saved memory was on and disappeared when off. B's own previous request stayed available. Existing selected-file fixture passed with saved memory off and still required the authorized `read` tool.
+- Engine fixtures rejected a wrong brain/chat identity, stale revision, tool-backed turn, expired turn and forgotten turn. IPC rejected a private reference and a deleted reference before provider work. A near-budget snapshot discarded the optional other-chat excerpt while retaining the whole latest request. The earlier General/project A/B IPC isolation test remains in the full gate.
+- `CARGO_TARGET_DIR=/home/jfin/dev/dope-agent/target cargo test context::engine::tests -- --quiet`: 37 passed. Focused provider-input and selected-file tests passed. `CARGO_TARGET_DIR=/home/jfin/dev/dope-agent/target make verify`: formatting, all-target check, strict Clippy and **428 passed, 9 ignored**. `git diff --check`: passed. Two direct-SQL fixtures were updated to attach the chat membership required by schema 13.
+
+Evidence tier: source/fixture PASS. Native Slint, loaded-model, physical voice, installed service and owner-profile behavior remain **OPEN**. No real profile database, device, installed daemon, remote or deployment was used. Boundary 04 must replace legacy unkeyed pruning and add private multi-turn chats; boundary 05 must expose the saved-memory choice and reference selection to the owner. Boundaries 06–07 remain open.

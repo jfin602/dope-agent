@@ -918,10 +918,15 @@ pub(crate) fn grounded_ask_with_provenance(
             engine.recheck_project_sources(root)?;
         }
         let projection = engine.project_activity(prompt, true)?;
-        let derived = engine.derived_recall(
-            prompt,
-            visual_storage.as_ref().map(|storage| (&lease, storage)),
-        )?;
+        let (_, use_saved_memory) = engine.active_chat_policy()?;
+        let derived = if use_saved_memory {
+            engine.derived_recall(
+                prompt,
+                visual_storage.as_ref().map(|storage| (&lease, storage)),
+            )?
+        } else {
+            Vec::new()
+        };
         let mut evidence = projection.evidence;
         evidence.extend(derived);
         AgentContext::from_stored(projection.exchanges)
@@ -1151,11 +1156,13 @@ fn ask_selected_inner(
             || workspace_enabled
             || terminal_enabled);
     let (messages, snapshot_epoch) = {
-        let (projection, recent_activity, derived, epoch) = match private_engine.as_ref() {
+        let (projection, recent_activity, derived, selected, epoch) = match private_engine.as_ref()
+        {
             Some(engine) => (
                 engine.project_activity(prompt, !tool_turn)?,
                 engine.recent_display_activity()?,
                 engine.derived_recall(prompt, None)?,
+                Vec::new(),
                 None,
             ),
             None => {
@@ -1168,12 +1175,21 @@ fn ask_selected_inner(
                 if let Some(root) = &config.workspace_grant {
                     engine.recheck_project_sources(root)?;
                 }
+                let (_, use_saved_memory) = engine.active_chat_policy()?;
                 (
                     engine.project_activity(prompt, !tool_turn)?,
-                    engine.recent_display_activity()?,
+                    if use_saved_memory {
+                        engine.recent_display_activity()?
+                    } else {
+                        Vec::new()
+                    },
                     {
-                        let mut evidence = engine.derived_recall(prompt, None)?;
-                        if let Some(grant) = &config.workspace_grant {
+                        let mut evidence = if use_saved_memory {
+                            engine.derived_recall(prompt, None)?
+                        } else {
+                            Vec::new()
+                        };
+                        if use_saved_memory && let Some(grant) = &config.workspace_grant {
                             evidence.extend(engine.diagnostic_recall(
                                 prompt,
                                 &grant.root,
@@ -1182,6 +1198,7 @@ fn ask_selected_inner(
                         }
                         evidence
                     },
+                    engine.selected_chat_turns(&config.admitted_references)?,
                     Some(engine.authority_epoch()),
                 )
             }
@@ -1232,7 +1249,9 @@ fn ask_selected_inner(
         if write_path.is_some() {
             possible_tools.push("write");
         }
-        let mut evidence = projection.evidence;
+        tracing::debug!(selected_turn_ids = ?selected.iter().map(|item| item.id).collect::<Vec<_>>(), "One-request chat evidence selected");
+        let mut evidence = selected;
+        evidence.extend(projection.evidence);
         evidence.extend(recent_activity);
         evidence.extend(derived);
         let messages =
@@ -2546,6 +2565,7 @@ mod tests {
             engine,
             admitted_chat: None,
             admitted_turn_key: None,
+            admitted_references: Vec::new(),
             reasoning: Arc::new(coordinator::ReasoningCoordinator::new()),
             context_started: true,
             screen_source: std::sync::Arc::new(crate::screen_capture::FixtureSource),
@@ -2806,6 +2826,13 @@ mod tests {
         fs::write(&path, "F1 selected content").unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let config = test_config(&listener);
+        let epoch = config.engine.lock().unwrap().active_chat().unwrap().1;
+        config
+            .engine
+            .lock()
+            .unwrap()
+            .set_active_saved_memory(epoch, false)
+            .unwrap();
         let server = thread::spawn(move || {
             let (mut wire, _) = listener.accept().unwrap();
             let body = mock_request(&mut wire);
@@ -4847,6 +4874,7 @@ mod tests {
             engine,
             admitted_chat: None,
             admitted_turn_key: None,
+            admitted_references: Vec::new(),
             reasoning: Arc::new(coordinator::ReasoningCoordinator::new()),
             context_started: true,
             screen_source: std::sync::Arc::new(crate::screen_capture::FixtureSource),
@@ -5051,6 +5079,7 @@ mod tests {
             engine,
             admitted_chat: None,
             admitted_turn_key: None,
+            admitted_references: Vec::new(),
             reasoning: Arc::new(coordinator::ReasoningCoordinator::new()),
             context_started: true,
             screen_source: std::sync::Arc::new(crate::screen_capture::FixtureSource),

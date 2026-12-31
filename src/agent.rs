@@ -699,6 +699,7 @@ mod tests {
             engine,
             admitted_chat: None,
             admitted_turn_key: None,
+            admitted_references: Vec::new(),
             emission_fence: Arc::new(Mutex::new(())),
             reasoning: Arc::new(ReasoningCoordinator::new()),
             observation: Arc::new(Mutex::new(ObservationPolicy::new().unwrap())),

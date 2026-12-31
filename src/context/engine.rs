@@ -819,7 +819,7 @@ impl ContextEngine {
         self.ensure_private()?;
         let now = now_utc(&self.connection)?;
         let mut statement = self.connection.prepare(
-            "SELECT id, created_at, tool_backed, payload FROM documents WHERE kind = 'exchange' AND scope = 'normal' AND source = 'user_turn' AND revision = 1 AND lifecycle = 'active' AND id > (SELECT clear_cutoff FROM context_meta WHERE id = 1) AND (expires_at IS NULL OR (strftime('%Y-%m-%dT%H:%M:%fZ', expires_at) = expires_at AND expires_at > ?1)) ORDER BY id DESC LIMIT ?2"
+            "SELECT d.id, d.created_at, d.tool_backed, d.payload FROM documents d JOIN chat_exchanges m ON m.exchange_id = d.id JOIN chat_state s ON s.active_chat_id = m.chat_id AND s.id = 1 WHERE d.kind = 'exchange' AND d.scope = 'normal' AND d.source = 'user_turn' AND d.revision = 1 AND d.lifecycle = 'active' AND d.id > (SELECT clear_cutoff FROM context_meta WHERE id = 1) AND (d.expires_at IS NULL OR (strftime('%Y-%m-%dT%H:%M:%fZ', d.expires_at) = d.expires_at AND d.expires_at > ?1)) ORDER BY d.id DESC LIMIT ?2"
         ).map_err(db_error)?;
         let rows = statement
             .query_map(params![now, MAX_RECENT], |row| {
@@ -930,8 +930,19 @@ impl ContextEngine {
                 target = Some(parsed);
             }
             if row.kind == "exchange" {
-                return if row.source == "user_turn" && row.revision == 1 {
-                    Ok(target)
+                if row.source != "user_turn" || row.revision != 1 {
+                    return Ok(None);
+                }
+                let (active_chat, saved_memory) = self.active_chat_policy()?;
+                let Some(item) = target else { return Ok(None) };
+                // Raw dialogue is eligible only in its own chat. An explicit
+                // correction is saved knowledge, so it may cross chats only
+                // while this chat's saved-memory choice is on.
+                return if (item.kind == "exchange"
+                    && self.source_chat_id(row.id)?.as_deref() == Some(active_chat.as_str()))
+                    || (item.kind == "correction" && saved_memory)
+                {
+                    Ok(Some(item))
                 } else {
                     Ok(None)
                 };
@@ -3026,6 +3037,8 @@ mod tests {
         );
         assert!(engine.connection.execute("INSERT INTO documents (kind, scope, source, revision, lifecycle, tool_backed, payload) VALUES ('exchange','normal','user_turn',1,'active',0,'not json')", []).is_err());
         engine.connection.execute("INSERT INTO documents (kind, scope, source, revision, lifecycle, tool_backed, payload) VALUES ('exchange','normal','user_turn',1,'active',0,'{}')", []).unwrap();
+        let malformed_id = engine.connection.last_insert_rowid();
+        engine.connection.execute("INSERT INTO chat_exchanges(exchange_id, chat_id) SELECT ?1, active_chat_id FROM chat_state WHERE id = 1", [malformed_id]).unwrap();
         assert!(engine.recent_exchanges().is_err());
     }
 
@@ -3623,6 +3636,135 @@ mod tests {
     }
 
     #[test]
+    fn active_chat_filters_raw_recall_and_saved_memory_controls_shared_corrections() {
+        let mut engine = ContextEngine::transient().unwrap();
+        let (first, first_epoch) = engine.active_chat().unwrap();
+        let raw = engine
+            .commit_exchange("violet starlight", "first answer", false)
+            .unwrap();
+        let corrected = engine
+            .commit_exchange("river source", "old answer", false)
+            .unwrap();
+        engine
+            .correct(corrected, 1, "river corrected shared fact")
+            .unwrap();
+        let tool = engine
+            .commit_exchange("tool secret", "tool answer", true)
+            .unwrap();
+        let second = engine.create_chat("Second").unwrap();
+        engine.select_chat(&second.id, first_epoch).unwrap();
+
+        assert!(engine.recent_exchanges().unwrap().is_empty());
+        assert!(engine.search_recall("violet", true).unwrap().is_empty());
+        assert_eq!(
+            engine.search_recall("river corrected", true).unwrap().len(),
+            1
+        );
+        let selected = crate::protocol::ChatTurnRef {
+            chat_id: first.id.clone(),
+            exchange_id: raw,
+            revision: 1,
+        };
+        let excerpts = engine
+            .selected_chat_turns(std::slice::from_ref(&selected))
+            .unwrap();
+        assert_eq!(excerpts.len(), 1);
+        assert!(excerpts[0].request.contains("first answer"));
+        let latest = "current request ".repeat(200);
+        let baseline = crate::context::agent_context::AgentContext::new()
+            .build_snapshot(&latest, &[], true, |_| Ok(true))
+            .unwrap();
+        let cap = serde_json::to_vec(&baseline).unwrap().len() + 4;
+        let trimmed = crate::context::agent_context::AgentContext::new()
+            .build_snapshot(&latest, &excerpts, true, |messages| {
+                Ok(serde_json::to_vec(messages).unwrap().len() <= cap)
+            })
+            .unwrap();
+        assert_eq!(trimmed.len(), 2);
+        assert_eq!(
+            serde_json::to_value(&trimmed).unwrap()[1]["content"],
+            latest
+        );
+        assert!(
+            ContextEngine::transient()
+                .unwrap()
+                .selected_chat_turns(std::slice::from_ref(&selected))
+                .is_err()
+        );
+        let stale = crate::protocol::ChatTurnRef {
+            revision: 2,
+            ..selected.clone()
+        };
+        assert!(engine.selected_chat_turns(&[stale]).is_err());
+        assert!(
+            engine
+                .selected_chat_turns(&[crate::protocol::ChatTurnRef {
+                    chat_id: first.id.clone(),
+                    exchange_id: tool,
+                    revision: 1,
+                }])
+                .is_err()
+        );
+        let epoch = engine.active_chat().unwrap().1;
+        engine.set_active_saved_memory(epoch, false).unwrap();
+        assert!(
+            engine
+                .search_recall("river corrected", true)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            engine
+                .selected_chat_turns(std::slice::from_ref(&selected))
+                .unwrap()
+                .len(),
+            1
+        );
+        engine
+            .connection
+            .execute(
+                "UPDATE documents SET expires_at = '2000-01-01T00:00:00.000Z' WHERE id = ?1",
+                [raw],
+            )
+            .unwrap();
+        assert!(
+            engine
+                .selected_chat_turns(std::slice::from_ref(&selected))
+                .is_err()
+        );
+        engine
+            .connection
+            .execute(
+                "UPDATE documents SET expires_at = NULL WHERE id = ?1",
+                [raw],
+            )
+            .unwrap();
+        let second_raw = engine
+            .commit_exchange("violet in second", "second answer", false)
+            .unwrap();
+        assert_eq!(
+            engine
+                .recent_exchanges()
+                .unwrap()
+                .iter()
+                .map(|item| item.id)
+                .collect::<Vec<_>>(),
+            [second_raw]
+        );
+        engine.forget(raw).unwrap();
+        assert!(engine.selected_chat_turns(&[selected]).is_err());
+        let second_epoch = engine.active_chat().unwrap().1;
+        engine.select_chat(&first.id, second_epoch).unwrap();
+        assert!(
+            engine
+                .recent_exchanges()
+                .unwrap()
+                .iter()
+                .all(|item| item.id != second_raw)
+        );
+    }
+
+    #[test]
     fn failed_retention_rolls_back_insert() {
         let mut engine = ContextEngine::transient().unwrap();
         engine.commit_exchange("old", "answer", false).unwrap();
@@ -4043,6 +4185,10 @@ mod tests {
                     params![id, request],
                 )
                 .unwrap();
+            transaction.execute(
+                "INSERT INTO chat_exchanges(exchange_id, chat_id) SELECT ?1, active_chat_id FROM chat_state WHERE id = 1",
+                [id],
+            ).unwrap();
         }
         transaction.commit().unwrap();
         let search_started = std::time::Instant::now();

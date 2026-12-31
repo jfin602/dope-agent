@@ -676,6 +676,49 @@ fn handle_client(
             },
         );
     }
+    let selected_references = match decoded.as_ref() {
+        Ok(
+            Request::ScopedAsk {
+                references,
+                private,
+                ..
+            }
+            | Request::ScopedAskStream {
+                references,
+                private,
+                ..
+            },
+        ) => Some((references, *private)),
+        _ => None,
+    };
+    if let Some((references, private)) = selected_references {
+        if private && !references.is_empty() {
+            return write_response(
+                &mut stream,
+                &Response::Error {
+                    message: "Private turns cannot attach saved chat history".into(),
+                },
+            );
+        }
+        if !references.is_empty() {
+            let lease = brain_lease
+                .as_ref()
+                .ok_or_else(|| io::Error::other("Brain lease missing"))?;
+            if let Err(error) = lease
+                .engine
+                .lock()
+                .map_err(|_| io::Error::other("Context engine lock poisoned"))?
+                .selected_chat_turns(references)
+            {
+                return write_response(
+                    &mut stream,
+                    &Response::Error {
+                        message: error.to_string(),
+                    },
+                );
+            }
+        }
+    }
     let keyed_turn = match decoded.as_ref() {
         Ok(Request::ScopedAsk {
             turn_key: Some(key),
@@ -890,6 +933,9 @@ fn handle_client(
         selected_config.engine = Arc::clone(&lease.engine);
         selected_config.admitted_chat = Some(lease.chat.clone());
         selected_config.admitted_turn_key = keyed_turn.map(|(key, _, _, _)| key.to_owned());
+        selected_config.admitted_references = selected_references
+            .map(|(references, _)| references.clone())
+            .unwrap_or_default();
         selected_config.workspace_grant = lease.root_grant.clone();
         selected_config.terminal_grant = lease.terminal_grant.clone();
         if matches!(lease.id, BrainId::Project(_)) {
@@ -3764,6 +3810,7 @@ mod tests {
                 epoch: first_chat_epoch,
             }),
             turn_key: None,
+            references: Vec::new(),
             prompt: "stale client".into(),
             read_path: None,
             write_path: None,
@@ -3781,6 +3828,7 @@ mod tests {
                 epoch: second_epoch,
             }),
             turn_key: Some(text_key.clone()),
+            references: Vec::new(),
             prompt: "first text turn".into(),
             read_path: None,
             write_path: None,
@@ -3802,6 +3850,7 @@ mod tests {
                 epoch: second_epoch,
             }),
             turn_key: Some(text_key.clone()),
+            references: Vec::new(),
             prompt: "different text".into(),
             read_path: None,
             write_path: None,
@@ -3822,6 +3871,7 @@ mod tests {
                 epoch: second_epoch,
             }),
             turn_key: Some(voice_key.clone()),
+            references: Vec::new(),
             turn_id: 99_201,
             prompt: "finalized voice words".into(),
             read_path: None,
@@ -3851,6 +3901,253 @@ mod tests {
             assert_eq!(exchange.request, expected_request);
         }
         assert_eq!(guard.list_chats().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn provider_inputs_obey_chat_history_memory_choice_and_one_request_reference() {
+        let model = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}/v1/chat/completions", model.local_addr().unwrap());
+        let provider = thread::spawn(move || {
+            let mut bodies = Vec::new();
+            for round in 0..7 {
+                let (mut wire, _) = model.accept().unwrap();
+                bodies.push(mock_model_request(&mut wire).to_string());
+                if round == 5 {
+                    let body = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"fixture stream answer\"}}]}\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+                    write!(wire, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+                } else {
+                    mock_model_response(
+                        &mut wire,
+                        serde_json::json!({
+                            "choices":[{"message":{"content":"fixture answer"}}]
+                        }),
+                    );
+                }
+            }
+            bodies
+        });
+        let mut config = Arc::try_unwrap(test_config()).ok().unwrap();
+        config.endpoint = endpoint;
+        let engine = Arc::clone(&config.engine);
+        let server = RunningServer::with_config(Arc::new(config));
+        let (brain_epoch, first, first_epoch) = match server.request(&Request::ChatStatus) {
+            Response::ChatStatus {
+                brain_epoch,
+                chat,
+                chat_epoch,
+                ..
+            } => (brain_epoch, chat.id, chat_epoch),
+            other => panic!("{other:?}"),
+        };
+        let ask =
+            |chat_id: &str,
+             chat_epoch: i64,
+             key: char,
+             prompt: &str,
+             references: Vec<crate::protocol::ChatTurnRef>| Request::ScopedAsk {
+                brain: BrainId::General,
+                epoch: brain_epoch,
+                chat: Some(crate::protocol::ChatRef {
+                    id: chat_id.into(),
+                    epoch: chat_epoch,
+                }),
+                turn_key: Some(key.to_string().repeat(32)),
+                references,
+                prompt: prompt.into(),
+                read_path: None,
+                write_path: None,
+                model: None,
+                image_path: None,
+                private: false,
+            };
+        assert!(matches!(
+            server.request(&ask(
+                &first,
+                first_epoch,
+                '1',
+                "lunarbridge old question",
+                Vec::new()
+            )),
+            Response::Message { .. }
+        ));
+        let first_turn = engine
+            .lock()
+            .unwrap()
+            .committed_turn(&"1".repeat(32))
+            .unwrap()
+            .unwrap()
+            .1
+            .id;
+        {
+            let mut guard = engine.lock().unwrap();
+            let source = guard
+                .commit_exchange("lunarbridge source", "old", false)
+                .unwrap();
+            guard
+                .correct(source, 1, "lunarbridge CORRECTION_MARKER")
+                .unwrap();
+        }
+        let second = match server.request(&Request::ChatCreate {
+            brain: BrainId::General,
+            epoch: brain_epoch,
+            title: "Second".into(),
+        }) {
+            Response::ChatCreated { chat, .. } => chat.id,
+            other => panic!("{other:?}"),
+        };
+        let second_epoch = match server.request(&Request::ChatSelect {
+            brain: BrainId::General,
+            epoch: brain_epoch,
+            chat_id: second.clone(),
+            expected_chat_epoch: first_epoch,
+        }) {
+            Response::ChatStatus { chat_epoch, .. } => chat_epoch,
+            other => panic!("{other:?}"),
+        };
+        assert!(matches!(
+            server.request(&ask(
+                &second,
+                second_epoch,
+                '2',
+                "lunarbridge current",
+                Vec::new()
+            )),
+            Response::Message { .. }
+        ));
+        let off_epoch = engine
+            .lock()
+            .unwrap()
+            .set_active_saved_memory(second_epoch, false)
+            .unwrap();
+        assert!(matches!(
+            server.request(&ask(
+                &second,
+                off_epoch,
+                '3',
+                "lunarbridge without memory",
+                Vec::new()
+            )),
+            Response::Message { .. }
+        ));
+        let reference = crate::protocol::ChatTurnRef {
+            chat_id: first.clone(),
+            exchange_id: first_turn,
+            revision: 1,
+        };
+        assert!(matches!(
+            server.request(&ask(
+                &second,
+                off_epoch,
+                '4',
+                "lunarbridge with reference",
+                vec![reference.clone()]
+            )),
+            Response::Message { .. }
+        ));
+        assert!(matches!(
+            server.request(&ask(
+                &second,
+                off_epoch,
+                '5',
+                "lunarbridge afterward",
+                Vec::new()
+            )),
+            Response::Message { .. }
+        ));
+        assert!(matches!(
+            server.request(&Request::ScopedAsk {
+                brain: BrainId::General,
+                epoch: brain_epoch,
+                chat: Some(crate::protocol::ChatRef {
+                    id: second.clone(),
+                    epoch: off_epoch
+                }),
+                turn_key: None,
+                references: vec![reference.clone()],
+                prompt: "private reference forbidden".into(),
+                read_path: None,
+                write_path: None,
+                model: None,
+                image_path: None,
+                private: true,
+            }),
+            Response::Error { .. }
+        ));
+        let streamed = Request::ScopedAskStream {
+            brain: BrainId::General,
+            epoch: brain_epoch,
+            chat: Some(crate::protocol::ChatRef {
+                id: second.clone(),
+                epoch: off_epoch,
+            }),
+            turn_key: Some("7".repeat(32)),
+            references: Vec::new(),
+            turn_id: 99_204,
+            prompt: "lunarbridge voice finalized".into(),
+            read_path: None,
+            write_path: None,
+            model: None,
+            image_path: None,
+            private: false,
+        };
+        assert!(matches!(request_stream_at_with_approval(
+            &streamed, &server.socket.path, &mut |_, _| panic!("No action expected"),
+            &mut |_| Ok(()),
+        ).unwrap(), Response::Message { text } if text == "fixture stream answer"));
+        let return_epoch = match server.request(&Request::ChatSelect {
+            brain: BrainId::General,
+            epoch: brain_epoch,
+            chat_id: first.clone(),
+            expected_chat_epoch: off_epoch,
+        }) {
+            Response::ChatStatus { chat_epoch, .. } => chat_epoch,
+            other => panic!("{other:?}"),
+        };
+        assert!(matches!(
+            server.request(&ask(
+                &first,
+                return_epoch,
+                '6',
+                "lunarbridge return",
+                Vec::new()
+            )),
+            Response::Message { .. }
+        ));
+        let bodies = provider.join().unwrap();
+        assert!(bodies[1].contains("CORRECTION_MARKER"));
+        assert!(!bodies[1].contains("lunarbridge old question"));
+        assert!(!bodies[1].contains("lunarbridge source"));
+        assert!(!bodies[2].contains("CORRECTION_MARKER"));
+        assert!(!bodies[2].contains("lunarbridge old question"));
+        assert!(bodies[2].contains("lunarbridge current"));
+        assert!(bodies[3].contains("lunarbridge old question"));
+        assert!(!bodies[3].contains("CORRECTION_MARKER"));
+        assert!(!bodies[4].contains("lunarbridge old question"));
+        assert!(!bodies[4].contains("CORRECTION_MARKER"));
+        assert!(!bodies[5].contains("lunarbridge old question"));
+        assert!(!bodies[5].contains("CORRECTION_MARKER"));
+        assert!(bodies[6].contains("lunarbridge old question"));
+        assert!(!bodies[6].contains("lunarbridge current"));
+        engine.lock().unwrap().forget(first_turn).unwrap();
+        let final_epoch = match server.request(&Request::ChatSelect {
+            brain: BrainId::General,
+            epoch: brain_epoch,
+            chat_id: second.clone(),
+            expected_chat_epoch: return_epoch,
+        }) {
+            Response::ChatStatus { chat_epoch, .. } => chat_epoch,
+            other => panic!("{other:?}"),
+        };
+        assert!(matches!(
+            server.request(&ask(
+                &second,
+                final_epoch,
+                '8',
+                "deleted reference forbidden",
+                vec![reference]
+            )),
+            Response::Error { .. }
+        ));
     }
 
     #[test]
@@ -3905,6 +4202,7 @@ mod tests {
                     epoch: brain_epoch,
                     chat: Some(old_chat_ref),
                     turn_key: Some("c".repeat(32)),
+                    references: Vec::new(),
                     turn_id: 99_202,
                     prompt: "still streaming".into(),
                     read_path: None,
@@ -4013,6 +4311,7 @@ mod tests {
                         epoch: old_epoch,
                     }),
                     turn_key: Some(key),
+                    references: Vec::new(),
                     turn_id,
                     prompt: "cancel this turn".into(),
                     read_path: None,
@@ -4169,6 +4468,7 @@ mod tests {
             engine,
             admitted_chat: None,
             admitted_turn_key: None,
+            admitted_references: Vec::new(),
             reasoning: std::sync::Arc::new(
                 crate::inference::coordinator::ReasoningCoordinator::new(),
             ),
@@ -5048,6 +5348,7 @@ mod tests {
             epoch,
             chat: None,
             turn_key: None,
+            references: Vec::new(),
             prompt: "Run the project tests".into(),
             read_path: None,
             write_path: None,
@@ -5157,6 +5458,7 @@ mod tests {
                 epoch,
                 chat: None,
                 turn_key: None,
+                references: Vec::new(),
                 prompt: "Run project status".into(),
                 read_path: None,
                 write_path: None,
@@ -5167,7 +5469,7 @@ mod tests {
             Response::Error { .. }
         ));
         assert!(matches!(server.request(&Request::ScopedAsk {
-            brain: BrainId::Project(project.id), epoch, chat: None, turn_key: None, prompt: "Continue the lesson".into(),
+            brain: BrainId::Project(project.id), epoch, chat: None, turn_key: None, references: Vec::new(), prompt: "Continue the lesson".into(),
             read_path: None, write_path: None, model: None, image_path: None, private: false
         }), Response::Message { text } if text == "Normal Ask recovered."));
         provider.join().unwrap();
@@ -5255,6 +5557,7 @@ mod tests {
             epoch,
             chat: None,
             turn_key: None,
+            references: Vec::new(),
             prompt: "Run status".into(),
             read_path: None,
             write_path: None,
@@ -5408,6 +5711,7 @@ mod tests {
             epoch,
             chat: None,
             turn_key: None,
+            references: Vec::new(),
             prompt: "Run the slow test".into(),
             read_path: None,
             write_path: None,
@@ -5587,6 +5891,7 @@ mod tests {
                         epoch: previous,
                         chat: None,
                         turn_key: None,
+                        references: Vec::new(),
                         prompt: "stale voice text".into(),
                         read_path: None,
                         write_path: None,
@@ -5602,6 +5907,7 @@ mod tests {
                         epoch: previous,
                         chat: None,
                         turn_key: None,
+                        references: Vec::new(),
                         turn_id: 91_001,
                         prompt: "stale voice transcript".into(),
                         read_path: None,
@@ -5616,13 +5922,13 @@ mod tests {
                 first_epoch = Some(epoch);
             }
             assert!(matches!(server.request(&Request::ScopedAsk {
-                    brain: BrainId::Project(project.id.clone()), epoch, chat: None, turn_key: None,
+                    brain: BrainId::Project(project.id.clone()), epoch, chat: None, turn_key: None, references: Vec::new(),
                     prompt: "What is the landmark?".into(), read_path: None, write_path: None,
                     model: None, image_path: None, private: false,
                 }), Response::Message { text } if text == "fixture answer"));
             if project.id == projects[0].id {
                 assert!(matches!(server.request(&Request::ScopedAsk {
-                    brain: BrainId::Project(project.id.clone()), epoch, chat: None, turn_key: None,
+                    brain: BrainId::Project(project.id.clone()), epoch, chat: None, turn_key: None, references: Vec::new(),
                     prompt: "Private lighthouse question".into(), read_path: None, write_path: None,
                     model: None, image_path: None, private: true,
                 }), Response::Message { text } if text == "fixture answer"));
@@ -5630,7 +5936,7 @@ mod tests {
         }
         router.select_general().unwrap();
         assert!(matches!(server.request(&Request::ScopedAsk {
-                brain: BrainId::General, epoch: router.status().unwrap().2, chat: None, turn_key: None,
+                brain: BrainId::General, epoch: router.status().unwrap().2, chat: None, turn_key: None, references: Vec::new(),
                 prompt: "What is the landmark?".into(), read_path: None, write_path: None,
                 model: None, image_path: None, private: false,
             }), Response::Message { text } if text == "fixture answer"));
@@ -5643,6 +5949,7 @@ mod tests {
                 epoch: router.status().unwrap().2,
                 chat: None,
                 turn_key: None,
+                references: Vec::new(),
                 turn_id: 91_004,
                 prompt: "What is the landmark?".into(),
                 read_path: None,

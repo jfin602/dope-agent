@@ -17,6 +17,15 @@ pub struct ChatRef {
     pub epoch: i64,
 }
 
+/// A one-request owner selection of a completed turn in another chat of the
+/// currently selected brain. The daemon rechecks each field in SQLite.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatTurnRef {
+    pub chat_id: String,
+    pub exchange_id: i64,
+    pub revision: i64,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatSummary {
     pub id: String,
@@ -109,6 +118,8 @@ pub enum Request {
         /// selected chat without delivery reconciliation.
         #[serde(default)]
         turn_key: Option<String>,
+        #[serde(default)]
+        references: Vec<ChatTurnRef>,
         prompt: String,
         read_path: Option<String>,
         write_path: Option<String>,
@@ -123,6 +134,8 @@ pub enum Request {
         chat: Option<ChatRef>,
         #[serde(default)]
         turn_key: Option<String>,
+        #[serde(default)]
+        references: Vec<ChatTurnRef>,
         turn_id: u64,
         prompt: String,
         read_path: Option<String>,
