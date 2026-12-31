@@ -689,6 +689,127 @@ mod tests {
     }
 
     #[test]
+    fn same_named_docs_stay_in_their_own_brains_and_indexes() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        fs::create_dir(&home).unwrap();
+        fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
+        let registry = Registry::new(home.join("dope-agent"));
+        let a_root = temp.path().join("a");
+        let b_root = temp.path().join("b");
+        for root in [&a_root, &b_root] {
+            fs::create_dir(root).unwrap();
+            fs::set_permissions(root, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        fs::write(a_root.join("README.md"), "alpha adapter architecture").unwrap();
+        fs::write(b_root.join("README.md"), "beta pipeline architecture").unwrap();
+        let a = registry.create_existing("A", &a_root).unwrap();
+        let b = registry.create_existing("B", &b_root).unwrap();
+        let router =
+            BrainRouter::new(Arc::new(Mutex::new(ContextEngine::transient().unwrap()))).unwrap();
+
+        router.select_project(&registry, &a.id).unwrap();
+        let lease = router.admit().unwrap();
+        let mut engine = lease.engine.lock().unwrap();
+        let source = engine
+            .sync_project_document(lease.root_grant.as_ref().unwrap(), &a.id, "README.md")
+            .unwrap()
+            .unwrap();
+        let a_epoch = engine.authority_epoch();
+        let a_fact = engine
+            .commit_project_fact(
+                lease.root_grant.as_ref().unwrap(),
+                a_epoch,
+                source,
+                "Architecture uses alpha adapter",
+            )
+            .unwrap();
+        drop(engine);
+        drop(lease);
+
+        router.select_project(&registry, &b.id).unwrap();
+        let lease = router.admit().unwrap();
+        let mut engine = lease.engine.lock().unwrap();
+        let source = engine
+            .sync_project_document(lease.root_grant.as_ref().unwrap(), &b.id, "README.md")
+            .unwrap()
+            .unwrap();
+        let b_epoch = engine.authority_epoch();
+        let b_fact = engine
+            .commit_project_fact(
+                lease.root_grant.as_ref().unwrap(),
+                b_epoch,
+                source,
+                "Architecture uses beta pipeline",
+            )
+            .unwrap();
+        assert_eq!(
+            engine.derived_recall("beta pipeline", None).unwrap()[0].id,
+            b_fact
+        );
+        assert!(
+            engine
+                .derived_recall("alpha adapter", None)
+                .unwrap()
+                .is_empty()
+        );
+        drop(engine);
+        drop(lease);
+
+        router.select_general().unwrap();
+        let general = router.admit().unwrap();
+        assert!(
+            general
+                .engine
+                .lock()
+                .unwrap()
+                .derived_recall("architecture", None)
+                .unwrap()
+                .is_empty()
+        );
+        drop(general);
+
+        router.select_project(&registry, &a.id).unwrap();
+        let lease = router.admit().unwrap();
+        let mut engine = lease.engine.lock().unwrap();
+        assert_eq!(
+            engine.derived_recall("alpha adapter", None).unwrap()[0].id,
+            a_fact
+        );
+        assert!(
+            engine
+                .derived_recall("beta pipeline", None)
+                .unwrap()
+                .is_empty()
+        );
+        fs::write(a_root.join("README.md"), "gamma architecture").unwrap();
+        engine
+            .recheck_project_sources(lease.root_grant.as_ref().unwrap())
+            .unwrap();
+        assert!(
+            engine
+                .derived_recall("alpha adapter", None)
+                .unwrap()
+                .is_empty()
+        );
+        drop(engine);
+        drop(lease);
+
+        router.select_project(&registry, &b.id).unwrap();
+        let lease = router.admit().unwrap();
+        assert_eq!(
+            lease
+                .engine
+                .lock()
+                .unwrap()
+                .derived_recall("beta pipeline", None)
+                .unwrap()[0]
+                .id,
+            b_fact
+        );
+    }
+
+    #[test]
     fn truncated_symlink_and_root_swap_cannot_authorize_a_fact() {
         let (temp, router, project_id) = project();
         let root_path = temp.path().join("source");

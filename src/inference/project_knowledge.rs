@@ -169,10 +169,23 @@ impl ProjectKnowledgeWorker {
             self.advance(config, &key)?;
             return Ok(());
         }
-        if !foreground.idle_for(Duration::from_secs(1))?
-            || (require_parallel && !super::background_parallel_ready(config))
-        {
+        if !foreground.idle_for(Duration::from_secs(1))? {
             self.retry_at = Instant::now() + RETRY_DELAY;
+            return Ok(());
+        }
+        if require_parallel && !super::background_parallel_ready(config) {
+            // This includes an unreachable endpoint, an unloaded exact model
+            // or a provider that has not advertised two parallel slots. Keep
+            // the pass retryable while giving the owner a concrete reason.
+            self.retry_at = Instant::now() + RETRY_DELAY;
+            self.publish(
+                config,
+                &key,
+                "running",
+                Some(
+                    "Waiting for the configured local model to advertise parallel capacity".into(),
+                ),
+            )?;
             return Ok(());
         }
         let mut lane = match config

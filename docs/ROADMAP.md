@@ -1,5 +1,7 @@
 # Dope Agent: voice-first MVP roadmap
 
+**Project knowledge branch, 2026-12-31:** The isolated [follow-up stack](tasks/mentor-mode/project-knowledge/README.md) source-qualifies ready sandbox diagnostics at confirmed project selection, bounded documentation discovery, cited unverified project facts and owner controls. Disposable Slint navigation and local OS sandbox fixtures passed. Loaded-model answer quality, physical voice/screen, current installed service and owner profile migration remain open; these do not advance the learner's MVP 4.1 checkpoint. See the [integrated receipt](tasks/mentor-mode/project-knowledge/qualification/06-integrated.md).
+
 ## Product goal and current baseline
 
 Build one local-first, general-purpose personal assistant for Linux Mint/Cinnamon/X11, not a coding agent. [Voice, Memory, Speed and Accuracy](PRINCIPLES.md) are the core product. A global shortcut summons the same persistent assistant for spoken interaction; text and the current Slint popup remain useful fallbacks. The final planned main presentation is a configurable animated pet with an independent full settings window. The daemon owns conversation state. Clients are replaceable; there is no mandatory chat or session selector. A perpetual daemon does not imply a perpetually recording microphone.

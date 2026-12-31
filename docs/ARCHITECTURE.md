@@ -2,6 +2,8 @@
 
 This document separates observed source behavior, the immediate desktop MVP, and later extensions. See [ROADMAP.md](ROADMAP.md) for milestone gates and [COURSE.md](COURSE.md) for learner exercises.
 
+**Current project-knowledge branch:** One `ContextEngine` implementation now holds source metadata and cited derived facts in each selected project's physical brain. `src/projects/docs.rs` bounds secure document discovery; `src/inference/project_knowledge.rs` schedules lower-priority extraction; `src/projects/selection.rs` binds the brain, root and epoch; `src/desktop/projects.rs` presents confirmed status. Selection prepares Terminal Diagnostics only after OS sandbox preflight, while each command still needs exact approval. [Integrated qualification](tasks/mentor-mode/project-knowledge/qualification/06-integrated.md) separates source, local sandbox and disposable Slint evidence from live-model and installed gates. The table below retains historical MVP 1 components where named.
+
 ## Implemented source behavior
 
 | File | Responsibility today |
@@ -9,12 +11,12 @@ This document separates observed source behavior, the immediate desktop MVP, and
 | `src/main.rs`, `src/commands.rs` | CLI dispatch and output for Ask, selected paths, memory list/delete, status commands and help |
 | `src/agent.rs` | Daemon loop, startup configuration, IPC polling and signal shutdown |
 | `src/ipc.rs`, `src/protocol.rs` | JSON-over-Unix-socket request/response and approval exchange, same-UID peer check, mode-0600 socket, bounded framing, one daemon lock, up to eight workers |
-| `src/context/agent_context.rs`, `src/context/context_budget.rs` | Immutable per-turn prompt snapshot formatting and estimated budget; complete latest request |
-| `src/context/engine.rs`, `src/context/engine/derived.rs` | One version-8 SQLite authority on disk or `:memory:`; exchanges, corrections, typed bounded derived records, evidence edges, consumed-source markers and working-context cutoff. Full-display observations and grouped activity episodes have source fixtures; background model work is gated on exact loaded-provider parallel capacity |
+| `src/context/engine.rs`, `src/context/agent_context.rs`, `src/context/context_budget.rs` | SQLite authority and bounded per-turn formatting; estimated prompt budget; complete latest request |
 | `src/inference/mod.rs`, `src/inference/request.rs`, `src/inference/provider.rs` | Turn ordering, budgeted chat-completion JSON, blocking local HTTP, structured tool parsing, typed preflight and bounded sequential loop |
 | `src/tools/read.rs` | Exact selected-file grant, bounded UTF-8 prefix read and model-argument validation |
 | `src/tools/inspect.rs`, `src/tools/open.rs`, `src/tools/write.rs` | Read-only Linux facts, validated launch targets and scoped text writes |
 | `src/config.rs` | Agent-home path derivation; optional `config.env` reading; defaults, validation and startup configuration |
+| `src/context/engine/project_source.rs`, `src/context/engine/derived.rs` | Validated project source revisions, evidence edges, derived facts, retention, correction and forget |
 | `src/logging.rs`, `Makefile`, `packaging/` | Logging, build/verify, development service controls, and offline Mint installer inputs |
 | `src/desktop/mod.rs`, `ui/assistant.slint` | Desktop Ask, path fields, exact-action approval/denial, optional memory inspector, Pin and close-to-hide |
 | `src/desktop/activation.rs`, `src/desktop/x11_position.rs`, `src/desktop/x11_sticky.rs` | Single-instance activation, X11 corner placement, native-handle Sticky and focus requests |

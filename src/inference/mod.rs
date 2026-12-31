@@ -4495,6 +4495,47 @@ mod tests {
     }
 
     #[test]
+    fn project_refresh_reports_missing_model_capacity_without_sending_source() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let parent = temp.path().join(".config");
+        fs::create_dir(&parent).unwrap();
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+        let root = temp.path().join("source");
+        fs::create_dir(&root).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(root.join("README.md"), "Fixture architecture").unwrap();
+        let registry = crate::projects::Registry::new(parent.join("dope-agent"));
+        let project = registry.create_existing("Fixture", &root).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut config = test_config(&listener);
+        let unused_port = listener.local_addr().unwrap().port();
+        drop(listener);
+        config.endpoint = format!("http://127.0.0.1:{unused_port}/v1/chat/completions");
+        config
+            .brains
+            .select_project(&registry, &project.id)
+            .unwrap();
+        let mut worker = project_knowledge::ProjectKnowledgeWorker::new();
+        std::thread::sleep(Duration::from_millis(1100));
+        worker.tick(&config, &config.reasoning, true).unwrap();
+        let status = config.brains.refresh_status().unwrap().2;
+        assert_eq!(status.phase, "running");
+        assert!(status.error.unwrap().contains("parallel capacity"));
+        let lease = config.brains.admit().unwrap();
+        assert!(
+            lease
+                .engine
+                .lock()
+                .unwrap()
+                .project_fact_previews()
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
     fn project_refresh_stops_after_four_model_units_and_reports_partial() {
         use std::os::unix::fs::PermissionsExt;
 
