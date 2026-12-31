@@ -1,5 +1,7 @@
 # Future Codex execution prompt — Project Mentor Mode
 
+**Historical 01–10 contract:** its separate terminal opt-in describes the original implementation. The owner revised that default on 2026-12-30; use the separate [ready diagnostics and project knowledge orchestrator](project-knowledge/ORCHESTRATOR.md) for the new behavior. Do not rerun this original stack to undo the revision.
+
 **This file is a prompt for a future, separately authorized implementation run. Reading or committing this document does not authorize implementation, MVP 5 work, native devices, installed-service changes, deployment or push.**
 
 ## Mission and fixed product contract

@@ -21,7 +21,9 @@ This deliberate product choice keeps settings, database and optional logs togeth
 
 `config.env` and the general `memory.db` are **separate files** with different lifecycles, housed under the same parent. Project brains have additional, separate physical `memory.db` files under `projects/<stable-id>/`, never in source working directories. Project creation explicitly consents to project persistence even if the general memory setting is disabled. See [PROJECTS.md](PROJECTS.md). Do not move configuration into SQLite just to eliminate a file, or write transcript records into the env file.
 
-## Project-brain path policy (2026-12-27; registry implemented in Mentor integration branch)
+## Project-brain path policy (2026-12-27; registry implemented in main)
+
+The [planned project knowledge follow-up](tasks/mentor-mode/project-knowledge/README.md) keeps source metadata and derived facts inside the existing `projects/<id>/memory.db`. Terminal readiness remains a session-only project/root/epoch grant after confirmed selection and sandbox preflight; it is not a persistent `config.env` switch. The current build still requires a separate enable action.
 
 User-created projects are registered by stable opaque ID with metadata and their own SQLite store inside the same private agent home, under `projects/<id>/`. The project *working path* is different: it points to an explicitly selected external source directory, which must never contain the project's memory database. A DB filename never comes from the project name, shell cwd, or editable working path. Project rename leaves ID and DB unchanged. The registry validates private 0700 directories / 0600 files and rejects unsafe paths. Unregister preserves the entry for restore; separately confirmed deletion removes only an inactive private brain and never the source folder. Project creation opts into durable project memory independently of the general `DOPE_MEMORY_ENABLED` setting. Public selection, bounded file reads and selected-brain desktop UX are source-implemented; the tested native creation and selection flows passed with a disposable profile.
 

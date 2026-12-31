@@ -1,5 +1,7 @@
 # 08 — Separate terminal opt-in and exact diagnostic approvals
 
+**Historical implemented boundary:** the 2026-12-30 owner decision replaces the separate enable step with diagnostics ready at confirmed selection when sandbox preflight succeeds. See [follow-up 01](project-knowledge/01-ready-diagnostics.md). Exact-command approval and the OS sandbox remain required.
+
 ## Objective and visible outcome
 A selected project may explicitly enable Terminal Diagnostics, approve a proposed diagnostic command, and receive its real bounded sandbox result. A project selection alone grants no terminal access; General mode and background observation never advertise the tool.
 

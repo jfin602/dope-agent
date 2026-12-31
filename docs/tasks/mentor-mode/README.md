@@ -1,12 +1,12 @@
 # Project Mentor Mode — implementation prompt stack
 
-The later [online research prompt stack](online-research/README.md) is a separate, unimplemented follow-up. Its Google Search access gate remains unresolved; it does not change the 01–10 Mentor qualification below.
+The later [online research prompt stack](online-research/README.md) is a separate, unimplemented follow-up. Its Google Search access gate remains unresolved; it does not change the 01–10 Mentor qualification below. The [ready diagnostics and project knowledge stack](project-knowledge/README.md) is another separately authorized follow-up; preparing it does not execute it.
 
-**Source implementation is isolated on `codex/mentor-integration`; `main` remains unchanged.** Tasks 01–09 and the cross-brain source and local sandbox work were accepted earlier. Task 10's [2026-12-29 follow-up](qualification/10-follow-up-2026-12-29.md) records 360 passing source tests, native project and screen-startup checks, an installed-binary diagnostic in the OS sandbox, and disposable installed switch measurements. The exact configured model gave a live lesson at a disposable 2048-token limit, and the corrected source-built app recalled a study cue. The owner's installed 512-token release remains unqualified. The owner confirms voice is working; speech interruption, same-session live screen retry, the updated owner-installed release and sustained product resources remain OPEN. Mentor Mode remains **PARTIAL** and this branch must not be integrated as complete. The owner checkout, data and learner checkpoint remain preserved. [PROJECTS.md](../../PROJECTS.md) and [MENTOR.md](../../MENTOR.md) are product authority.
+**The Mentor implementation is now in `main`; its qualification remains PARTIAL.** The earlier 01–09 source and local sandbox work was accepted. Task 10's [2026-12-29 follow-up](qualification/10-follow-up-2026-12-29.md) and [closeout](qualification/10-hands-off-closeout-2026-12-29.md) record source, native, disposable installed and exact-model evidence with open owner-setting, voice, screen and resource gates. A later package was installed, but these receipts do not qualify the new project-knowledge behavior or close all Mentor gates. The learner checkpoint remains unchanged. [PROJECTS.md](../../PROJECTS.md) and [MENTOR.md](../../MENTOR.md) are product authority.
 
 Use the [hands-off Task 10 closeout prompt](10-hands-off-closeout.md) for the remaining authorized qualification run. It carries the owner's local test and guarded installation authorization while preserving the existing evidence boundaries.
 
-## Verified source baseline
+## Historical source baseline for the original 01–10 prompts
 
 Read root [AGENTS.md](../../../AGENTS.md), [PRINCIPLES.md](../../PRINCIPLES.md), [ROADMAP.md](../../ROADMAP.md), [ARCHITECTURE.md](../../ARCHITECTURE.md), [CONTEXT.md](../../CONTEXT.md), [MEMORY.md](../../MEMORY.md), [CONFIG.md](../../CONFIG.md), [TOOLS.md](../../TOOLS.md), [COURSE.md](../../COURSE.md), [VOICE.md](../../VOICE.md), and the [MVP 5 stack](../mvp5/README.md) again before implementation. This baseline describes inspected main source, not feature acceptance.
 
