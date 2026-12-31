@@ -1,10 +1,10 @@
 # Project knowledge and ready diagnostics — follow-up implementation stack
 
-**Status: source stack qualified in an isolated worktree.** The owner authorized execution on 2026-12-30. Boundaries 01–05 implement ready diagnostics, bounded docs, versioned source provenance, cited unverified project-fact refresh and owner controls; each has a receipt under [qualification](qualification/). The [integrated receipt](qualification/06-integrated.md) separates passing source/local-sandbox and disposable native evidence from open loaded-model, physical-device and installed gates. The owner-installed app still requires a second Terminal Diagnostics enable action and has no documentation map or document-backed architecture memories. The existing Mentor qualification remains partial; see [its latest closeout](../qualification/10-hands-off-closeout-2026-12-29.md).
+**Status: 01–06 merged into source; curation follow-up open.** The owner authorized execution on 2026-12-30. Boundaries 01–05 implement ready diagnostics, bounded docs, versioned source provenance, cited unverified project-fact refresh and owner controls; each has a receipt under [qualification](qualification/). The [integrated receipt](qualification/06-integrated.md) separates passing source/local-sandbox and disposable native evidence from open loaded-model, physical-device and installed gates. The broader logical `PROJECT.md` and General `MEMORY.md` requirements remain [07 — Curated context](07-curated-context.md). The existing Mentor qualification remains partial; see [its latest closeout](../qualification/10-hands-off-closeout-2026-12-29.md).
 
 The [Space Factory live test](LIVE-SPACE-FACTORY-TEST.md) is prepared for an already loaded exact local model and a disposable source-built profile. It has not been run.
 
-The [orchestrator](ORCHESTRATOR.md) is the entry point for a separately authorized implementation run. This follow-up builds on the existing project registry, secure workspace reads, sandboxed diagnostics and one SQLite context engine per brain. It does not repeat or retroactively pass the original [Mentor 01–10 stack](../README.md), the learner's MVP 4.1 checkpoint, or open native/live gates.
+The [original orchestrator](ORCHESTRATOR.md) records the authorization and ordered boundaries for 01–06. Those source changes build on the existing project registry, secure workspace reads, sandboxed diagnostics and one SQLite context engine per brain. They do not repeat or retroactively pass the original [Mentor 01–10 stack](../README.md), the learner's MVP 4.1 checkpoint, or open native/live gates. The [07 curated-context follow-up](07-curated-context.md) is not implemented by this merge.
 
 ## Owner-selected behavior
 
@@ -23,6 +23,7 @@ The [orchestrator](ORCHESTRATOR.md) is the entry point for a separately authoriz
 | [04 — Knowledge refresh and recall](04-knowledge-refresh.md) | Bounded source-derived facts become eligible, cited project recall | maintenance, inference and retrieval |
 | [05 — Owner controls](05-owner-controls.md) | Docs/facts/freshness/refresh/correct/forget are visible for the selected project | IPC, CLI and Slint |
 | [06 — Integrated qualification](06-qualification.md) | General/A/B, migration, sandbox, privacy, live and installed tiers adjudicated honestly | tests and receipts |
+| [07 — Curated context](07-curated-context.md) | Planned logical `PROJECT.md` and `MEMORY.md`, idle upkeep and accuracy checks | not implemented by 01–06 |
 
 Execute 01 → 02 → 03 → 04 → 05 → 06 with one source writer per boundary. 02 may use RAM-only metadata but must not invent a second memory authority; 03 owns every schema change before 04 writes source-backed facts. 05 can prepare UI in isolation, but its acceptance follows 04. Each prompt has focused checks, negative cases, a receipt and a scoped commit. Do not implement later boundaries to make an earlier one appear complete.
 
