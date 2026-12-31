@@ -618,14 +618,33 @@ fn handle_client(
             | Request::ProjectGeneral
             | Request::BrainStatus
             | Request::ChatSelect { .. }
+            | Request::ChatDelete { .. }
+            | Request::PrivateChatClose
             | Request::TerminalStatus
             | Request::ProjectDocs { .. }
             | Request::ProjectKnowledgeRefresh { .. }
             | Request::TerminalChange { .. })
     );
+    let private_request = matches!(
+        decoded.as_ref(),
+        Ok(Request::PrivateAsk { .. }
+            | Request::PrivateAskStream { .. }
+            | Request::ScopedAsk { private: true, .. }
+            | Request::ScopedAskStream { private: true, .. })
+    );
     let brain_lease = if line.ends_with(b"\n") && !management && decoded.is_ok() {
         match config.brains.admit() {
-            Ok(lease) => Some(lease),
+            Ok(mut lease) => {
+                if private_request && let Err(error) = config.brains.bind_private_chat(&mut lease) {
+                    return write_response(
+                        &mut stream,
+                        &Response::Error {
+                            message: error.to_string(),
+                        },
+                    );
+                }
+                Some(lease)
+            }
             Err(error) => {
                 return write_response(
                     &mut stream,
@@ -936,6 +955,7 @@ fn handle_client(
         selected_config.admitted_references = selected_references
             .map(|(references, _)| references.clone())
             .unwrap_or_default();
+        selected_config.private_engine = lease.private_engine.clone();
         selected_config.workspace_grant = lease.root_grant.clone();
         selected_config.terminal_grant = lease.terminal_grant.clone();
         if matches!(lease.id, BrainId::Project(_)) {
@@ -1032,16 +1052,20 @@ fn handle_client(
                     let lease = brain_lease
                         .as_ref()
                         .ok_or_else(|| io::Error::other("Chat scope unavailable"))?;
-                    let (chat, chat_epoch) = lease
+                    let engine = lease
                         .engine
                         .lock()
-                        .map_err(|_| io::Error::other("Context engine lock poisoned"))?
-                        .active_chat()?;
+                        .map_err(|_| io::Error::other("Context engine lock poisoned"))?;
+                    let (chat, chat_epoch) = engine.active_chat()?;
+                    let usage = engine.transcript_usage()?;
+                    let private_active = config.brains.private_chat_active()?;
                     Ok(Response::ChatStatus {
                         brain: lease.id.clone(),
                         brain_epoch: lease.epoch,
                         chat: chat.into(),
                         chat_epoch,
+                        usage,
+                        private_active,
                     })
                 })();
                 result.unwrap_or_else(|error| Response::Error {
@@ -1102,12 +1126,14 @@ fn handle_client(
                                 &chat_id,
                                 expected_chat_epoch,
                             ) {
-                                Ok((chat, chat_epoch, brain_epoch)) => {
+                                Ok((chat, chat_epoch, brain_epoch, usage)) => {
                                     return Ok(Response::ChatStatus {
                                         brain,
                                         brain_epoch,
                                         chat,
                                         chat_epoch,
+                                        usage,
+                                        private_active: config.brains.private_chat_active()?,
                                     });
                                 }
                                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
@@ -1127,6 +1153,69 @@ fn handle_client(
                     message: error.to_string(),
                 })
             }
+
+            Ok(Request::ChatDelete {
+                brain,
+                epoch,
+                chat_id,
+                expected_chat_epoch,
+                confirm_id,
+            }) => {
+                let result = (|| -> io::Result<Response> {
+                    if chat_id != confirm_id {
+                        return Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            "Exact chat ID confirmation is required for deletion",
+                        ));
+                    }
+                    let _waiting = config.brains.begin_chat_select()?;
+                    let deadline = Instant::now() + Duration::from_secs(30);
+                    loop {
+                        if config.reasoning.status()?.lane
+                            != crate::inference::coordinator::LaneState::Settling
+                        {
+                            match config.brains.delete_chat(
+                                &brain,
+                                epoch,
+                                &chat_id,
+                                expected_chat_epoch,
+                            ) {
+                                Ok((chat, chat_epoch, brain_epoch, usage)) => {
+                                    return Ok(Response::ChatStatus {
+                                        brain,
+                                        brain_epoch,
+                                        chat,
+                                        chat_epoch,
+                                        usage,
+                                        private_active: config.brains.private_chat_active()?,
+                                    });
+                                }
+                                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                                Err(error) => return Err(error),
+                            }
+                        }
+                        if Instant::now() >= deadline {
+                            return Err(io::Error::new(
+                                io::ErrorKind::WouldBlock,
+                                "Current turn or provider transport has not safely settled; chat was not deleted",
+                            ));
+                        }
+                        thread::sleep(Duration::from_millis(20));
+                    }
+                })();
+                result.unwrap_or_else(|error| Response::Error {
+                    message: error.to_string(),
+                })
+            }
+
+            Ok(Request::PrivateChatClose) => match config.brains.close_private_chat() {
+                Ok(()) => Response::Message {
+                    text: "Private chat closed; its RAM history is gone".into(),
+                },
+                Err(error) => Response::Error {
+                    message: error.to_string(),
+                },
+            },
 
             Ok(Request::TerminalStatus) => terminal_status_response(&config),
             Ok(Request::TerminalChange {
@@ -2903,6 +2992,7 @@ fn request_at_with_approval(
         | Request::ProjectUnregister { .. }
         | Request::ProjectDeleteBrain { .. }
         | Request::ChatSelect { .. }
+        | Request::ChatDelete { .. }
         | Request::TerminalChange { enable: true, .. } => Duration::from_secs(180),
         Request::ObservationChange {
             action: ObservationAction::Grant { .. },
@@ -3780,6 +3870,7 @@ mod tests {
                 brain_epoch,
                 chat,
                 chat_epoch,
+                ..
             } => (brain_epoch, chat.id, chat_epoch),
             other => panic!("{other:?}"),
         };
@@ -3888,7 +3979,10 @@ mod tests {
                 &mut |_| Ok(()),
             )
             .unwrap();
-            assert!(matches!(result, Response::Message { text } if text == "voice answer"));
+            assert!(
+                matches!(&result, Response::Message { text } if text == "voice answer"),
+                "{result:?}"
+            );
         }
         provider.join().unwrap();
         let guard = engine.lock().unwrap();
@@ -4469,6 +4563,7 @@ mod tests {
             admitted_chat: None,
             admitted_turn_key: None,
             admitted_references: Vec::new(),
+            private_engine: None,
             reasoning: std::sync::Arc::new(
                 crate::inference::coordinator::ReasoningCoordinator::new(),
             ),
@@ -7007,6 +7102,279 @@ mod tests {
             matches!(server.request(&Request::MemoryList { before_id: None }),
             Response::MemoryPage { entries, .. } if entries.is_empty())
         );
+    }
+
+    #[test]
+    fn private_chat_reuses_only_ram_history_until_close() {
+        let model = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}/v1/chat/completions", model.local_addr().unwrap());
+        let provider = thread::spawn(move || {
+            let mut bodies = Vec::new();
+            for _ in 0..4 {
+                let (mut wire, _) = model.accept().unwrap();
+                bodies.push(mock_model_request(&mut wire).to_string());
+                mock_model_response(
+                    &mut wire,
+                    serde_json::json!({
+                        "choices":[{"message":{"content":"private fixture answer"}}]
+                    }),
+                );
+            }
+            bodies
+        });
+        let dir = tempfile::tempdir().unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let path = dir.path().join("memory.db");
+        let mut config = Arc::try_unwrap(test_config()).ok().unwrap();
+        config.endpoint = endpoint;
+        let durable = Arc::new(std::sync::Mutex::new(
+            ContextEngine::open_at(&path).unwrap(),
+        ));
+        config.brains.set_general(Arc::clone(&durable)).unwrap();
+        config.engine = Arc::clone(&durable);
+        config.memory_enabled = true;
+        let server = RunningServer::with_config(Arc::new(config));
+        let private = |prompt: &str| Request::PrivateAsk {
+            prompt: prompt.into(),
+            read_path: None,
+            write_path: None,
+        };
+        assert!(matches!(
+            server.request(&private("lighthouse SECRET_PRIVATE_FIRST")),
+            Response::Message { .. }
+        ));
+        assert!(matches!(
+            server.request(&Request::ChatStatus),
+            Response::ChatStatus {
+                private_active: true,
+                ..
+            }
+        ));
+        assert!(matches!(
+            server.request(&private("lighthouse private followup")),
+            Response::Message { .. }
+        ));
+        let (epoch, chat) = match server.request(&Request::ChatStatus) {
+            Response::ChatStatus {
+                brain_epoch, chat, ..
+            } => (brain_epoch, chat.id),
+            other => panic!("{other:?}"),
+        };
+        assert!(matches!(
+            server.request(&Request::ScopedAsk {
+                brain: BrainId::General,
+                epoch,
+                chat: None,
+                turn_key: Some("e".repeat(32)),
+                references: Vec::new(),
+                prompt: "lighthouse normal turn".into(),
+                read_path: None,
+                write_path: None,
+                model: None,
+                image_path: None,
+                private: false,
+            }),
+            Response::Message { .. }
+        ));
+        assert!(matches!(
+            server.request(&Request::PrivateChatClose),
+            Response::Message { .. }
+        ));
+        assert!(matches!(
+            server.request(&Request::ChatStatus),
+            Response::ChatStatus {
+                private_active: false,
+                ..
+            }
+        ));
+        assert!(matches!(
+            server.request(&private("lighthouse private after close")),
+            Response::Message { .. }
+        ));
+        let bodies = provider.join().unwrap();
+        assert!(bodies[1].contains("SECRET_PRIVATE_FIRST"));
+        assert!(!bodies[2].contains("SECRET_PRIVATE_FIRST"));
+        assert!(!bodies[3].contains("SECRET_PRIVATE_FIRST"));
+        assert!(
+            matches!(server.request(&Request::MemoryList { before_id: None }),
+            Response::MemoryPage { entries, .. } if entries.len() == 1)
+        );
+        drop(server);
+        drop(durable);
+        let reopened = ContextEngine::open_at(&path).unwrap();
+        assert_eq!(reopened.list_chats().unwrap()[0].id, chat);
+        assert_eq!(reopened.recent_exchanges().unwrap().len(), 1);
+        let inspect = rusqlite::Connection::open(&path).unwrap();
+        assert_eq!(inspect.query_row(
+            "SELECT count(*) FROM document_fts WHERE document_fts MATCH 'SECRET_PRIVATE_FIRST'", [],
+            |row| row.get::<_, i64>(0)).unwrap(), 0);
+    }
+
+    #[test]
+    fn full_transcript_returns_answer_marked_not_saved_without_pruning() {
+        let model = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}/v1/chat/completions", model.local_addr().unwrap());
+        let provider = thread::spawn(move || {
+            let (mut wire, _) = model.accept().unwrap();
+            assert!(
+                mock_model_request(&mut wire)
+                    .to_string()
+                    .contains("capacity test")
+            );
+            mock_model_response(
+                &mut wire,
+                serde_json::json!({
+                    "choices":[{"message":{"content":"CAPACITY_ANSWER"}}]
+                }),
+            );
+        });
+        let dir = tempfile::tempdir().unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let path = dir.path().join("memory.db");
+        let mut config = Arc::try_unwrap(test_config()).ok().unwrap();
+        config.endpoint = endpoint;
+        config.brains.configure_transcript_turn_limit(10).unwrap();
+        let durable = Arc::new(std::sync::Mutex::new(
+            ContextEngine::open_at(&path).unwrap(),
+        ));
+        config.brains.set_general(Arc::clone(&durable)).unwrap();
+        config.engine = Arc::clone(&durable);
+        config.memory_enabled = true;
+        let (first, second) = {
+            let mut engine = durable.lock().unwrap();
+            let (first, epoch) = engine.active_chat().unwrap();
+            for index in 0..5 {
+                engine
+                    .commit_exchange(&format!("first {index}"), "answer", false)
+                    .unwrap();
+            }
+            let second = engine.create_chat("Second").unwrap();
+            engine.select_chat(&second.id, epoch).unwrap();
+            for index in 0..5 {
+                engine
+                    .commit_exchange(&format!("second {index}"), "answer", false)
+                    .unwrap();
+            }
+            (first.id, second.id)
+        };
+        let server = RunningServer::with_config(Arc::new(config));
+        let (brain_epoch, chat_epoch) = match server.request(&Request::ChatStatus) {
+            Response::ChatStatus {
+                brain_epoch,
+                chat,
+                chat_epoch,
+                usage,
+                ..
+            } => {
+                assert_eq!(chat.id, second);
+                assert_eq!((usage.retained_turns, usage.turn_limit), (10, 10));
+                (brain_epoch, chat_epoch)
+            }
+            other => panic!("{other:?}"),
+        };
+        let response = server.request(&Request::ScopedAsk {
+            brain: BrainId::General,
+            epoch: brain_epoch,
+            chat: Some(crate::protocol::ChatRef {
+                id: second.clone(),
+                epoch: chat_epoch,
+            }),
+            turn_key: Some("f".repeat(32)),
+            references: Vec::new(),
+            prompt: "capacity test".into(),
+            read_path: None,
+            write_path: None,
+            model: None,
+            image_path: None,
+            private: false,
+        });
+        assert!(
+            matches!(&response, Response::Message { text } if text.contains("CAPACITY_ANSWER") && text.contains("Not saved to this chat")),
+            "{response:?}"
+        );
+        provider.join().unwrap();
+        assert!(
+            matches!(server.request(&Request::ChatStatus), Response::ChatStatus {
+            chat, usage, ..
+        } if chat.completeness == "incomplete" && usage.active_chat_unsaved_gaps == 1 && usage.retained_turns == 10)
+        );
+        assert!(
+            durable
+                .lock()
+                .unwrap()
+                .committed_turn(&"f".repeat(32))
+                .unwrap()
+                .is_none()
+        );
+        drop(server);
+        drop(durable);
+        let reopened = ContextEngine::open_at(&path).unwrap();
+        assert_eq!(reopened.list_chats().unwrap().len(), 2);
+        assert!(reopened.inspect_chat(&first).unwrap().is_some());
+        assert_eq!(reopened.active_chat().unwrap().0.completeness, "incomplete");
+        assert_eq!(reopened.recent_exchanges().unwrap().len(), 5);
+        let inspect = rusqlite::Connection::open(&path).unwrap();
+        assert_eq!(
+            inspect
+                .query_row(
+                    "SELECT count(*) FROM document_fts WHERE document_fts MATCH 'capacity'",
+                    [],
+                    |row| row.get::<_, i64>(0)
+                )
+                .unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn chat_delete_requires_exact_confirmation_and_cannot_reuse_stale_epoch() {
+        let config = test_config();
+        let engine = Arc::clone(&config.engine);
+        let server = RunningServer::with_config(config);
+        let (brain_epoch, first, epoch) = match server.request(&Request::ChatStatus) {
+            Response::ChatStatus {
+                brain_epoch,
+                chat,
+                chat_epoch,
+                ..
+            } => (brain_epoch, chat.id, chat_epoch),
+            other => panic!("{other:?}"),
+        };
+        let source = engine
+            .lock()
+            .unwrap()
+            .commit_exchange("delete marker", "answer", false)
+            .unwrap();
+        let second = match server.request(&Request::ChatCreate {
+            brain: BrainId::General,
+            epoch: brain_epoch,
+            title: "Keep".into(),
+        }) {
+            Response::ChatCreated { chat, .. } => chat.id,
+            other => panic!("{other:?}"),
+        };
+        let delete = |confirmation: &str| Request::ChatDelete {
+            brain: BrainId::General,
+            epoch: brain_epoch,
+            chat_id: first.clone(),
+            expected_chat_epoch: epoch,
+            confirm_id: confirmation.into(),
+        };
+        assert!(matches!(
+            server.request(&delete("wrong")),
+            Response::Error { .. }
+        ));
+        assert_eq!(engine.lock().unwrap().active_chat().unwrap().0.id, first);
+        assert!(
+            matches!(server.request(&delete(&first)), Response::ChatStatus { chat, .. }
+            if chat.id == second)
+        );
+        assert!(engine.lock().unwrap().inspect_document(source).is_err());
+        assert!(matches!(
+            server.request(&delete(&first)),
+            Response::Error { .. }
+        ));
+        assert_eq!(server.request(&Request::Ping), Response::Pong);
     }
 
     #[test]

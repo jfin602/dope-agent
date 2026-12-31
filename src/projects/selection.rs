@@ -7,11 +7,11 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, Read};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::context::engine::ContextEngine;
-use crate::protocol::{BrainId, ChatRef, ChatSummary};
+use crate::protocol::{BrainId, ChatRef, ChatSummary, ChatUsage};
 use crate::tools::terminal_sandbox::{self, SandboxRoot};
 
 use super::{Project, Registry, canonical_source};
@@ -72,6 +72,7 @@ struct SelectionState {
     epoch: u64,
     in_flight: usize,
     switching_chat: bool,
+    private_chat: Option<PrivateChat>,
     general: Arc<Mutex<ContextEngine>>,
     project_engines: HashMap<String, Arc<Mutex<ContextEngine>>>,
     root_grant: Option<Arc<RootGrant>>,
@@ -79,6 +80,15 @@ struct SelectionState {
     terminal_state: String,
     refresh_generation: u64,
     refresh_status: ProjectRefreshStatus,
+}
+
+/// One disposable conversation for the currently selected brain and chat.
+/// It never opens a profile path, and one turn at a time owns its history.
+struct PrivateChat {
+    brain: BrainId,
+    chat_id: String,
+    engine: Arc<Mutex<ContextEngine>>,
+    busy: bool,
 }
 
 /// The daemon publishes only bounded progress for the selected project's
@@ -168,6 +178,7 @@ pub(crate) struct BrainLease {
     pub(crate) name: String,
     pub(crate) epoch: u64,
     pub(crate) chat: ChatRef,
+    pub(crate) private_engine: Option<Arc<Mutex<ContextEngine>>>,
     pub(crate) engine: Arc<Mutex<ContextEngine>>,
     pub(crate) root_grant: Option<Arc<RootGrant>>,
     pub(crate) terminal_grant: Option<Arc<TerminalGrant>>,
@@ -177,6 +188,11 @@ impl Drop for BrainLease {
     fn drop(&mut self) {
         if let Ok(mut state) = self.router.state.lock() {
             state.in_flight = state.in_flight.saturating_sub(1);
+            if self.private_engine.is_some()
+                && let Some(private) = state.private_chat.as_mut()
+            {
+                private.busy = false;
+            }
         }
     }
 }
@@ -198,6 +214,7 @@ impl Drop for ChatSwitchGuard<'_> {
 pub(crate) struct BrainRouter {
     state: Mutex<SelectionState>,
     select_waiting: AtomicBool,
+    transcript_turn_limit: AtomicI64,
 }
 
 /// Limits settlement waits to one IPC worker per daemon. Status and Ping
@@ -226,6 +243,7 @@ impl BrainRouter {
                 epoch: initial_epoch,
                 in_flight: 0,
                 switching_chat: false,
+                private_chat: None,
                 general,
                 project_engines: HashMap::new(),
                 root_grant: None,
@@ -235,7 +253,31 @@ impl BrainRouter {
                 refresh_status: ProjectRefreshStatus::new("inactive", 0),
             }),
             select_waiting: AtomicBool::new(false),
+            transcript_turn_limit: AtomicI64::new(500),
         }))
+    }
+
+    /// Set the validated daemon policy before serving requests. Each opened
+    /// brain receives the same per-brain limit without sharing its contents.
+    pub(crate) fn configure_transcript_turn_limit(&self, limit: i64) -> io::Result<()> {
+        let general = {
+            let state = self
+                .state
+                .lock()
+                .map_err(|_| io::Error::other("Brain router poisoned"))?;
+            if state.in_flight != 0 || !state.project_engines.is_empty() {
+                return Err(io::Error::other(
+                    "Transcript limit must be set before serving",
+                ));
+            }
+            Arc::clone(&state.general)
+        };
+        general
+            .lock()
+            .map_err(|_| io::Error::other("General brain poisoned"))?
+            .configure_transcript_turn_limit(limit)?;
+        self.transcript_turn_limit.store(limit, Ordering::Release);
+        Ok(())
     }
 
     pub(crate) fn begin_chat_select(self: &Arc<Self>) -> io::Result<ChatSelectWaitGuard> {
@@ -255,6 +297,10 @@ impl BrainRouter {
     /// Startup can replace the transient general engine once, before IPC
     /// admission begins. No project grant or context is restored on restart.
     pub(crate) fn set_general(&self, engine: Arc<Mutex<ContextEngine>>) -> io::Result<()> {
+        engine
+            .lock()
+            .map_err(|_| io::Error::other("General brain poisoned"))?
+            .configure_transcript_turn_limit(self.transcript_turn_limit.load(Ordering::Acquire))?;
         let mut state = self
             .state
             .lock()
@@ -302,6 +348,7 @@ impl BrainRouter {
                 id: String::new(),
                 epoch: 0,
             },
+            private_engine: None,
             engine,
             root_grant: state.root_grant.clone(),
             terminal_grant: state.terminal_grant.clone(),
@@ -314,6 +361,74 @@ impl BrainRouter {
             .active_chat()?;
         lease.chat = ChatRef { id: chat.id, epoch };
         Ok(lease)
+    }
+
+    /// Bind a private Ask to one RAM engine for this selected scope. Existing
+    /// private history is reused only after the preceding private turn ended.
+    pub(crate) fn bind_private_chat(&self, lease: &mut BrainLease) -> io::Result<()> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| io::Error::other("Brain router poisoned"))?;
+        if state.active != lease.id || state.epoch != lease.epoch || state.switching_chat {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "Private chat scope changed",
+            ));
+        }
+        let replace = state
+            .private_chat
+            .as_ref()
+            .is_none_or(|private| private.brain != lease.id || private.chat_id != lease.chat.id);
+        if replace {
+            let mut engine = ContextEngine::transient()?;
+            engine.configure_transcript_turn_limit(16)?;
+            state.private_chat = Some(PrivateChat {
+                brain: lease.id.clone(),
+                chat_id: lease.chat.id.clone(),
+                engine: Arc::new(Mutex::new(engine)),
+                busy: false,
+            });
+        }
+        let private = state
+            .private_chat
+            .as_mut()
+            .expect("private chat initialized");
+        if private.busy {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "Another private turn is still running",
+            ));
+        }
+        private.busy = true;
+        lease.private_engine = Some(Arc::clone(&private.engine));
+        Ok(())
+    }
+
+    pub(crate) fn private_chat_active(&self) -> io::Result<bool> {
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| io::Error::other("Brain router poisoned"))?;
+        Ok(state
+            .private_chat
+            .as_ref()
+            .is_some_and(|private| private.brain == state.active && !private.chat_id.is_empty()))
+    }
+
+    pub(crate) fn close_private_chat(&self) -> io::Result<()> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| io::Error::other("Brain router poisoned"))?;
+        if state.in_flight != 0 || state.switching_chat {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "Current work is still settling",
+            ));
+        }
+        state.private_chat = None;
+        Ok(())
     }
 
     pub(crate) fn status(&self) -> io::Result<(BrainId, String, u64, Option<PathBuf>)> {
@@ -340,7 +455,31 @@ impl BrainRouter {
         brain_epoch: u64,
         chat_id: &str,
         expected_chat_epoch: i64,
-    ) -> io::Result<(ChatSummary, i64, u64)> {
+    ) -> io::Result<(ChatSummary, i64, u64, ChatUsage)> {
+        self.change_chat(brain, brain_epoch, |engine| {
+            engine.select_chat(chat_id, expected_chat_epoch)?;
+            Ok(())
+        })
+    }
+
+    pub(crate) fn delete_chat(
+        &self,
+        brain: &BrainId,
+        brain_epoch: u64,
+        chat_id: &str,
+        expected_chat_epoch: i64,
+    ) -> io::Result<(ChatSummary, i64, u64, ChatUsage)> {
+        self.change_chat(brain, brain_epoch, |engine| {
+            engine.delete_active_chat(chat_id, expected_chat_epoch)
+        })
+    }
+
+    fn change_chat(
+        &self,
+        brain: &BrainId,
+        brain_epoch: u64,
+        change: impl FnOnce(&mut ContextEngine) -> io::Result<()>,
+    ) -> io::Result<(ChatSummary, i64, u64, ChatUsage)> {
         let engine = {
             let mut state = self
                 .state
@@ -371,18 +510,25 @@ impl BrainRouter {
             engine
         };
         let _switch = ChatSwitchGuard { router: self };
-        let (chat, chat_epoch) = {
+        let (chat, chat_epoch, usage, changed) = {
             let mut engine = engine
                 .lock()
                 .map_err(|_| io::Error::other("Context engine lock poisoned"))?;
-            engine.select_chat(chat_id, expected_chat_epoch)?;
-            engine.active_chat()?
+            let before = engine.active_chat()?.0.id;
+            change(&mut engine)?;
+            let (chat, chat_epoch) = engine.active_chat()?;
+            let usage = engine.transcript_usage()?;
+            let changed = before != chat.id;
+            (chat, chat_epoch, usage, changed)
         };
-        let state = self
+        let mut state = self
             .state
             .lock()
             .map_err(|_| io::Error::other("Brain router poisoned"))?;
-        Ok((chat.into(), chat_epoch, state.epoch))
+        if changed {
+            state.private_chat = None;
+        }
+        Ok((chat.into(), chat_epoch, state.epoch, usage))
     }
 
     pub(crate) fn terminal_status(
@@ -693,7 +839,10 @@ impl BrainRouter {
         crate::tools::workspace_read::verify_root(&root_grant)?;
         let database = registry.database_path(id)?;
         ContextEngine::check_current_at(&database)?;
-        let engine = Arc::new(Mutex::new(ContextEngine::open_existing_at(&database)?));
+        let mut opened = ContextEngine::open_existing_at(&database)?;
+        opened
+            .configure_transcript_turn_limit(self.transcript_turn_limit.load(Ordering::Acquire))?;
+        let engine = Arc::new(Mutex::new(opened));
         engine
             .lock()
             .map_err(|_| io::Error::other("Project brain poisoned"))?
@@ -746,6 +895,7 @@ impl BrainRouter {
         state.refresh_generation = state.refresh_generation.wrapping_add(1);
         state.refresh_status = ProjectRefreshStatus::new("pending", state.refresh_generation);
         state.active = BrainId::Project(id.into());
+        state.private_chat = None;
         state.name = project.name;
         state.root_grant = Some(root_grant);
         Ok(state.epoch)
@@ -772,6 +922,7 @@ impl BrainRouter {
         state.terminal_state = "inactive".into();
         state.refresh_status = ProjectRefreshStatus::new("inactive", state.refresh_generation);
         state.active = BrainId::General;
+        state.private_chat = None;
         state.name = "Dope Agent".into();
         state.root_grant = None;
         Ok(state.epoch)
@@ -857,6 +1008,54 @@ mod tests {
             .unwrap();
         let router = BrainRouter::new(general).unwrap();
         (temp, registry, a, b, router)
+    }
+
+    #[test]
+    fn private_ram_chat_ends_on_chat_and_brain_switch() {
+        let (_temp, registry, project, _other, router) = fixture();
+        let mut private_lease = router.admit().unwrap();
+        router.bind_private_chat(&mut private_lease).unwrap();
+        let private_engine = Arc::clone(private_lease.private_engine.as_ref().unwrap());
+        private_engine
+            .lock()
+            .unwrap()
+            .commit_exchange("private switch secret", "reply", false)
+            .unwrap();
+        drop(private_lease);
+
+        let lease = router.admit().unwrap();
+        let brain_epoch = lease.epoch;
+        let (original, chat_epoch) = lease.engine.lock().unwrap().active_chat().unwrap();
+        let next = lease.engine.lock().unwrap().create_chat("Next").unwrap();
+        drop(lease);
+        router
+            .select_chat(&BrainId::General, brain_epoch, &next.id, chat_epoch)
+            .unwrap();
+        assert!(!router.private_chat_active().unwrap());
+        let mut fresh = router.admit().unwrap();
+        router.bind_private_chat(&mut fresh).unwrap();
+        assert!(
+            fresh
+                .private_engine
+                .as_ref()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .recent_exchanges()
+                .unwrap()
+                .is_empty()
+        );
+        drop(fresh);
+
+        let current_epoch = router.admit().unwrap().chat.epoch;
+        router
+            .select_chat(&BrainId::General, brain_epoch, &original.id, current_epoch)
+            .unwrap();
+        let mut private_lease = router.admit().unwrap();
+        router.bind_private_chat(&mut private_lease).unwrap();
+        drop(private_lease);
+        router.select_project(&registry, &project.id).unwrap();
+        assert!(!router.private_chat_active().unwrap());
     }
 
     #[test]
@@ -997,7 +1196,7 @@ mod tests {
         let b_path = registry.database_path(&b.id).unwrap();
         let a_before = fs::read(&a_path).unwrap();
         let connection = rusqlite::Connection::open(&b_path).unwrap();
-        connection.execute_batch("DROP TABLE chat_exchanges; DROP TABLE chat_state; DROP TABLE chats; PRAGMA user_version = 9").unwrap();
+        connection.execute_batch("DROP TABLE chat_lifecycle; DROP TABLE chat_exchanges; DROP TABLE chat_state; DROP TABLE chats; PRAGMA user_version = 9").unwrap();
         drop(connection);
 
         router.select_project(&registry, &b.id).unwrap();
@@ -1018,7 +1217,7 @@ mod tests {
             .unwrap()
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 13);
+        assert_eq!(version, 14);
         assert_eq!(fs::read(&a_path).unwrap(), a_before);
     }
 

@@ -436,6 +436,7 @@ mod tests {
             admitted_chat: None,
             admitted_turn_key: None,
             admitted_references: Vec::new(),
+            private_engine: None,
             reasoning: Arc::new(crate::inference::coordinator::ReasoningCoordinator::new()),
             observation: Arc::new(Mutex::new(ObservationPolicy::new().unwrap())),
             screen_source: Arc::new(FixtureSource),

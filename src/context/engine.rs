@@ -31,7 +31,8 @@ use derived::{
 };
 pub(crate) use diagnostic::VerifiedDiagnostic;
 
-const VERSION: i64 = 13;
+const VERSION: i64 = 14;
+const LIFECYCLE_PREVIOUS_VERSION: i64 = 13;
 const TURN_KEY_PREVIOUS_VERSION: i64 = 12;
 const CHAT_PREVIOUS_VERSION: i64 = 11;
 const PROJECT_SOURCE_PREVIOUS_VERSION: i64 = 10;
@@ -93,6 +94,10 @@ CREATE TABLE chat_exchanges (exchange_id INTEGER PRIMARY KEY REFERENCES document
 CREATE INDEX chat_exchanges_chat_id ON chat_exchanges(chat_id, exchange_id)";
 const TURN_KEY_SCHEMA: &str = "ALTER TABLE chat_exchanges ADD COLUMN turn_key TEXT;\
 CREATE UNIQUE INDEX chat_exchanges_turn_key ON chat_exchanges(turn_key) WHERE turn_key IS NOT NULL";
+/// One bounded metadata row per chat records working-context reset and any
+/// acknowledged unsaved gap. It contains no dialogue or copied answer text.
+const CHAT_LIFECYCLE_SCHEMA: &str = "CREATE TABLE chat_lifecycle (chat_id TEXT PRIMARY KEY REFERENCES chats(id) ON DELETE CASCADE, working_cutoff INTEGER NOT NULL DEFAULT 0 CHECK(working_cutoff >= 0), gap_count INTEGER NOT NULL DEFAULT 0 CHECK(gap_count >= 0));\
+INSERT INTO chat_lifecycle(chat_id) SELECT id FROM chats";
 const MAX_REQUEST_BYTES: usize = 4096;
 const MAX_ANSWER_BYTES: usize = 32 * 1024;
 const MAX_CORRECTION_BYTES: usize = 2048;
@@ -161,6 +166,9 @@ impl Deref for MigrationTransaction<'_> {
 pub(crate) struct ContextEngine {
     connection: Connection,
     path: Option<PathBuf>,
+    /// Per-brain completed-turn capacity. The hard schema bound remains 500;
+    /// a lower configured value never deletes existing rows on startup.
+    transcript_turn_limit: i64,
     /// In-process mutation fence for request snapshots; never a second store.
     authority_epoch: u64,
 }
@@ -282,6 +290,16 @@ struct RecallRow {
 }
 
 impl ContextEngine {
+    /// Startup-only policy; lower limits fail future saves without pruning
+    /// historical rows. The hard ceiling keeps existing scans bounded.
+    pub(crate) fn configure_transcript_turn_limit(&mut self, limit: i64) -> io::Result<()> {
+        if !(10..=MAX_DOCUMENTS).contains(&limit) {
+            return Err(input("Transcript turn limit must be between 10 and 500"));
+        }
+        self.transcript_turn_limit = limit;
+        Ok(())
+    }
+
     /// Make a disposable engine with the same schema and validation as disk mode.
     pub(crate) fn transient() -> io::Result<Self> {
         let mut connection = Connection::open_in_memory().map_err(db_error)?;
@@ -293,6 +311,7 @@ impl ContextEngine {
         Ok(Self {
             connection,
             path: None,
+            transcript_turn_limit: MAX_DOCUMENTS,
             authority_epoch: 0,
         })
     }
@@ -359,6 +378,7 @@ impl ContextEngine {
         if !matches!(
             database_version(&readonly)?,
             VERSION
+                | LIFECYCLE_PREVIOUS_VERSION
                 | TURN_KEY_PREVIOUS_VERSION
                 | CHAT_PREVIOUS_VERSION
                 | PROJECT_SOURCE_PREVIOUS_VERSION
@@ -447,6 +467,7 @@ impl ContextEngine {
         Ok(Self {
             connection,
             path: Some(path.to_path_buf()),
+            transcript_turn_limit: MAX_DOCUMENTS,
             authority_epoch: 0,
         })
     }
@@ -473,7 +494,8 @@ impl ContextEngine {
         now_utc(&self.connection)
     }
 
-    /// Atomically insert one verified answer and enforce bounded retention.
+    /// Atomically insert one verified answer. Capacity never silently evicts
+    /// an older chat; callers surface a failed save beside the answer.
     pub(crate) fn commit_exchange(
         &mut self,
         request: &str,
@@ -539,6 +561,19 @@ impl ContextEngine {
         if turn_key.is_some_and(|key| !chats::valid_turn_key(key)) {
             return Err(input("Invalid committed turn key"));
         }
+        let retained_turns: i64 = transaction.query_row(
+            "SELECT count(*) FROM documents WHERE kind = 'exchange' AND scope = 'normal' AND source = 'user_turn'",
+            [], |row| row.get(0),
+        ).map_err(db_error)?;
+        if retained_turns >= self.transcript_turn_limit {
+            return Err(io::Error::new(
+                io::ErrorKind::StorageFull,
+                format!(
+                    "Transcript turn limit reached ({}); answer was not saved",
+                    self.transcript_turn_limit
+                ),
+            ));
+        }
         transaction.execute(
             "INSERT INTO documents (kind, scope, source, revision, lifecycle, tool_backed, payload) VALUES ('exchange', 'normal', 'user_turn', 1, 'active', ?1, ?2)",
             params![i64::from(tool_backed), encoded],
@@ -560,34 +595,6 @@ impl ContextEngine {
             "UPDATE chats SET updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = (SELECT active_chat_id FROM chat_state WHERE id = 1)",
             [],
         ).map_err(db_error)?;
-        // Retry identities are durable for as long as this brain exists. The
-        // legacy 500-pair limit may discard old unkeyed rows, but it must not
-        // erase a keyed receipt and silently run a retried action again.
-        let count: i64 = transaction
-            .query_row(
-                "SELECT count(*) FROM documents WHERE kind = 'exchange'",
-                [],
-                |row| row.get(0),
-            )
-            .map_err(db_error)?;
-        let excess = (count - MAX_DOCUMENTS).max(0);
-        let mut old = transaction.prepare(
-            "SELECT d.id FROM documents d JOIN chat_exchanges m ON m.exchange_id = d.id WHERE d.kind = 'exchange' AND m.turn_key IS NULL AND d.id != ?1 ORDER BY d.id LIMIT ?2"
-        ).map_err(db_error)?;
-        let old_ids = old
-            .query_map(params![id, excess], |row| row.get::<_, i64>(0))
-            .map_err(db_error)?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(db_error)?;
-        drop(old);
-        if old_ids.len() as i64 != excess {
-            return Err(io::Error::other(
-                "Chat transcript limit reached; exchange was not saved",
-            ));
-        }
-        for old_id in old_ids {
-            delete_subtree(&transaction, old_id)?;
-        }
         check_payload_budget(&transaction)?;
         transaction.commit().map_err(db_error)?;
         self.authority_epoch = next_epoch;
@@ -819,7 +826,7 @@ impl ContextEngine {
         self.ensure_private()?;
         let now = now_utc(&self.connection)?;
         let mut statement = self.connection.prepare(
-            "SELECT d.id, d.created_at, d.tool_backed, d.payload FROM documents d JOIN chat_exchanges m ON m.exchange_id = d.id JOIN chat_state s ON s.active_chat_id = m.chat_id AND s.id = 1 WHERE d.kind = 'exchange' AND d.scope = 'normal' AND d.source = 'user_turn' AND d.revision = 1 AND d.lifecycle = 'active' AND d.id > (SELECT clear_cutoff FROM context_meta WHERE id = 1) AND (d.expires_at IS NULL OR (strftime('%Y-%m-%dT%H:%M:%fZ', d.expires_at) = d.expires_at AND d.expires_at > ?1)) ORDER BY d.id DESC LIMIT ?2"
+            "SELECT d.id, d.created_at, d.tool_backed, d.payload FROM documents d JOIN chat_exchanges m ON m.exchange_id = d.id JOIN chat_state s ON s.active_chat_id = m.chat_id AND s.id = 1 JOIN chat_lifecycle l ON l.chat_id = m.chat_id WHERE d.kind = 'exchange' AND d.scope = 'normal' AND d.source = 'user_turn' AND d.revision = 1 AND d.lifecycle = 'active' AND d.id > (SELECT clear_cutoff FROM context_meta WHERE id = 1) AND d.id > l.working_cutoff AND (d.expires_at IS NULL OR (strftime('%Y-%m-%dT%H:%M:%fZ', d.expires_at) = d.expires_at AND d.expires_at > ?1)) ORDER BY d.id DESC LIMIT ?2"
         ).map_err(db_error)?;
         let rows = statement
             .query_map(params![now, MAX_RECENT], |row| {
@@ -939,7 +946,8 @@ impl ContextEngine {
                 // correction is saved knowledge, so it may cross chats only
                 // while this chat's saved-memory choice is on.
                 return if (item.kind == "exchange"
-                    && self.source_chat_id(row.id)?.as_deref() == Some(active_chat.as_str()))
+                    && self.source_chat_id(row.id)?.as_deref() == Some(active_chat.as_str())
+                    && row.id > self.active_working_cutoff()?)
                     || (item.kind == "correction" && saved_memory)
                 {
                     Ok(Some(item))
@@ -1232,6 +1240,7 @@ fn upgrade_to_chat_schema_steps(
             | DIAGNOSTIC_PREVIOUS_VERSION
             | PROJECT_SOURCE_PREVIOUS_VERSION
             | CHAT_PREVIOUS_VERSION
+            | LIFECYCLE_PREVIOUS_VERSION
             | TURN_KEY_PREVIOUS_VERSION => {}
             _ => return Err(invalid("Unsupported context database version")),
         }
@@ -1255,6 +1264,9 @@ fn upgrade_to_chat_schema_steps(
         }
         if database_version(connection)? == TURN_KEY_PREVIOUS_VERSION {
             upgrade_v12(connection)?;
+        }
+        if database_version(connection)? == LIFECYCLE_PREVIOUS_VERSION {
+            upgrade_v13(connection)?;
         }
         validate_existing(connection)?;
         validate_v9_index(connection)?;
@@ -1457,7 +1469,10 @@ fn check_payload_budget(connection: &Connection) -> io::Result<()> {
         )
         .map_err(db_error)?;
     if bytes > MAX_TOTAL_PAYLOAD_BYTES {
-        return Err(input("Context payload budget exceeded"));
+        return Err(io::Error::new(
+            io::ErrorKind::StorageFull,
+            "Context payload budget exceeded; answer was not saved",
+        ));
     }
     Ok(())
 }
@@ -1732,9 +1747,14 @@ fn create_schema_for_version(connection: &mut Connection, version: i64) -> io::R
     if version >= TURN_KEY_PREVIOUS_VERSION {
         chats::initialize_chat(&transaction, false)?;
     }
-    if version >= VERSION {
+    if version >= LIFECYCLE_PREVIOUS_VERSION {
         transaction
             .execute_batch(TURN_KEY_SCHEMA)
+            .map_err(db_error)?;
+    }
+    if version >= VERSION {
+        transaction
+            .execute_batch(CHAT_LIFECYCLE_SCHEMA)
             .map_err(db_error)?;
     }
     transaction
@@ -1843,6 +1863,9 @@ fn migrate_v1_steps(
         .execute_batch(TURN_KEY_SCHEMA)
         .map_err(db_error)?;
     transaction
+        .execute_batch(CHAT_LIFECYCLE_SCHEMA)
+        .map_err(db_error)?;
+    transaction
         .execute_batch("DROP TABLE exchanges")
         .map_err(db_error)?;
     transaction
@@ -1914,6 +1937,7 @@ fn validate_existing(connection: &Connection) -> io::Result<()> {
             | PROJECT_SOURCE_PREVIOUS_VERSION
             | CHAT_PREVIOUS_VERSION
             | TURN_KEY_PREVIOUS_VERSION
+            | LIFECYCLE_PREVIOUS_VERSION
             | VERSION
     ) {
         return Err(invalid("Unsupported context database version"));
@@ -1924,6 +1948,7 @@ fn validate_existing(connection: &Connection) -> io::Result<()> {
     if matches!(
         version,
         VERSION
+            | LIFECYCLE_PREVIOUS_VERSION
             | TURN_KEY_PREVIOUS_VERSION
             | CHAT_PREVIOUS_VERSION
             | PROJECT_SOURCE_PREVIOUS_VERSION
@@ -2481,9 +2506,34 @@ fn upgrade_v12(connection: &mut Connection) -> io::Result<()> {
         .execute_batch(TURN_KEY_SCHEMA)
         .map_err(db_error)?;
     transaction
+        .execute_batch(&format!(
+            "PRAGMA user_version = {LIFECYCLE_PREVIOUS_VERSION}"
+        ))
+        .map_err(db_error)?;
+    chats::validate_chats(&transaction)?;
+    transaction.commit().map_err(db_error)
+}
+
+/// Version 14 adds bounded per-chat reset and gap metadata without touching
+/// existing payloads, IDs or the v13 retry keys.
+fn upgrade_v13(connection: &mut Connection) -> io::Result<()> {
+    upgrade_v13_steps(connection, || Ok(()))
+}
+
+fn upgrade_v13_steps(
+    connection: &mut Connection,
+    before_commit: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    validate_v9_index(connection)?;
+    let transaction = MigrationTransaction::begin(connection).map_err(db_error)?;
+    transaction
+        .execute_batch(CHAT_LIFECYCLE_SCHEMA)
+        .map_err(db_error)?;
+    transaction
         .execute_batch(&format!("PRAGMA user_version = {VERSION}"))
         .map_err(db_error)?;
     chats::validate_chats(&transaction)?;
+    before_commit()?;
     transaction.commit().map_err(db_error)
 }
 
@@ -2749,16 +2799,23 @@ mod tests {
     }
 
     #[test]
-    fn retention_and_private_turns_do_not_leave_durable_search_text() {
+    fn full_transcript_preserves_old_search_and_private_turns_leave_no_durable_text() {
         let dir = private_dir();
         let path = dir.path().join("memory.db");
         let mut durable = ContextEngine::open_at(&path).unwrap();
         durable
             .commit_exchange("uniqueold", "answer", false)
             .unwrap();
-        for _ in 0..MAX_DOCUMENTS {
+        for _ in 1..MAX_DOCUMENTS {
             durable.commit_exchange("routine", "answer", false).unwrap();
         }
+        assert_eq!(
+            durable
+                .commit_exchange("overflow", "answer", false)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::StorageFull
+        );
         assert_eq!(
             durable
                 .connection
@@ -2768,7 +2825,7 @@ mod tests {
                     |row| row.get::<_, i64>(0)
                 )
                 .unwrap(),
-            0
+            1
         );
         assert_eq!(
             durable
@@ -3330,7 +3387,7 @@ mod tests {
             engine
                 .connection
                 .execute_batch(&format!(
-                    "DROP TABLE chat_exchanges; DROP TABLE chat_state; DROP TABLE chats; PRAGMA user_version = {PROJECT_SOURCE_PREVIOUS_VERSION}"
+                    "DROP TABLE chat_lifecycle; DROP TABLE chat_exchanges; DROP TABLE chat_state; DROP TABLE chats; PRAGMA user_version = {PROJECT_SOURCE_PREVIOUS_VERSION}"
                 ))
                 .unwrap();
             drop(engine);
@@ -3370,7 +3427,7 @@ mod tests {
         // Recreate the exact v11 layout while retaining the v11-compatible
         // document and index rows produced above.
         engine.connection.execute_batch(&format!(
-            "DROP TABLE chat_exchanges; DROP TABLE chat_state; DROP TABLE chats; PRAGMA user_version = {CHAT_PREVIOUS_VERSION}"
+            "DROP TABLE chat_lifecycle; DROP TABLE chat_exchanges; DROP TABLE chat_state; DROP TABLE chats; PRAGMA user_version = {CHAT_PREVIOUS_VERSION}"
         )).unwrap();
         drop(engine);
         let original_bytes = fs::read(&path).unwrap();
@@ -3562,6 +3619,57 @@ mod tests {
     }
 
     #[test]
+    fn v13_lifecycle_upgrade_preserves_keys_and_rolls_back_on_late_failure() {
+        let directory = private_dir();
+        let path = directory.path().join("v13.db");
+        let mut connection = Connection::open(&path).unwrap();
+        create_schema_for_version(&mut connection, LIFECYCLE_PREVIOUS_VERSION).unwrap();
+        let payload =
+            serde_json::to_string(&ExchangePayload::new("known request", "known answer").unwrap())
+                .unwrap();
+        connection.execute("INSERT INTO documents(id, kind, scope, source, revision, lifecycle, tool_backed, payload) VALUES (41, 'exchange', 'normal', 'user_turn', 1, 'active', 0, ?1)", [payload]).unwrap();
+        connection
+            .execute(
+                "INSERT INTO document_fts(rowid, request_text) VALUES (41, 'known request')",
+                [],
+            )
+            .unwrap();
+        connection.execute("INSERT INTO chat_exchanges(exchange_id, chat_id, turn_key) SELECT 41, active_chat_id, ?1 FROM chat_state WHERE id = 1", ["a".repeat(32)]).unwrap();
+        let before = primary_rows(&connection);
+        drop(connection);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let original = fs::read(&path).unwrap();
+        let mut connection = Connection::open(&path).unwrap();
+        assert!(
+            upgrade_v13_steps(&mut connection, || Err(io::Error::other(
+                "injected late failure"
+            )))
+            .is_err()
+        );
+        assert_eq!(
+            database_version(&connection).unwrap(),
+            LIFECYCLE_PREVIOUS_VERSION
+        );
+        assert_eq!(primary_rows(&connection), before);
+        drop(connection);
+        assert_eq!(fs::read(&path).unwrap(), original);
+        let upgraded = ContextEngine::open_at(&path).unwrap();
+        assert_eq!(database_version(&upgraded.connection).unwrap(), VERSION);
+        assert_eq!(primary_rows(&upgraded.connection), before);
+        assert_eq!(
+            upgraded
+                .committed_turn(&"a".repeat(32))
+                .unwrap()
+                .unwrap()
+                .1
+                .id,
+            41
+        );
+        assert_eq!(upgraded.transcript_usage().unwrap().retained_turns, 1);
+        assert_eq!(upgraded.active_chat().unwrap().0.completeness, "complete");
+    }
+
+    #[test]
     fn keyed_turn_survives_legacy_pair_limit_and_overflow_rolls_back() {
         let mut engine = ContextEngine::transient().unwrap();
         let (chat, epoch) = engine.active_chat().unwrap();
@@ -3574,7 +3682,13 @@ mod tests {
                 .commit_exchange(&format!("unkeyed {index}"), "answer", false)
                 .unwrap();
         }
-        engine.commit_exchange("one more", "answer", false).unwrap();
+        assert_eq!(
+            engine
+                .commit_exchange("one more", "answer", false)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::StorageFull
+        );
         assert_eq!(
             engine
                 .committed_turn(&first_key)
@@ -3594,9 +3708,8 @@ mod tests {
             .unwrap();
         assert_eq!(retained, MAX_DOCUMENTS);
 
-        // A full keyed transcript cannot be trimmed without losing retry
-        // protection. The next commit fails atomically until lifecycle policy
-        // can make room, rather than reporting a saved answer that vanished.
+        // A full transcript cannot be trimmed, whether keyed or not. The
+        // next commit fails atomically until the owner makes room.
         let mut keyed = ContextEngine::transient().unwrap();
         let (chat, epoch) = keyed.active_chat().unwrap();
         for index in 0..MAX_DOCUMENTS {
@@ -3761,6 +3874,160 @@ mod tests {
                 .unwrap()
                 .iter()
                 .all(|item| item.id != second_raw)
+        );
+    }
+
+    #[test]
+    fn chat_capacity_clear_archive_and_delete_preserve_survivors() {
+        let mut engine = ContextEngine::transient().unwrap();
+        engine.configure_transcript_turn_limit(10).unwrap();
+        let (first, first_epoch) = engine.active_chat().unwrap();
+        let source = engine
+            .commit_exchange("amber source", "first", false)
+            .unwrap();
+        let candidate = DerivedCandidate {
+            kind: DerivedKind::Knowledge,
+            text: "amber derived claim".into(),
+            attribution: Attribution::UncertainInference,
+            origin: None,
+            sources: vec![(source, 1)],
+        };
+        let derived = engine
+            .commit_consolidation(engine.authority_epoch(), &candidate, None, None)
+            .unwrap()
+            .unwrap();
+        for index in 1..5 {
+            engine
+                .commit_exchange(&format!("amber {index}"), "answer", false)
+                .unwrap();
+        }
+        let second = engine.create_chat("Second").unwrap();
+        let second_epoch = engine.select_chat(&second.id, first_epoch).unwrap();
+        let survivor = engine
+            .commit_exchange("cobalt survivor", "second", false)
+            .unwrap();
+        for index in 1..5 {
+            engine
+                .commit_exchange(&format!("cobalt {index}"), "answer", false)
+                .unwrap();
+        }
+        let before: i64 = engine
+            .connection
+            .query_row(
+                "SELECT count(*) FROM documents WHERE kind = 'exchange'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(before, 10);
+        assert_eq!(
+            engine
+                .commit_exchange("overflow", "not stored", false)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::StorageFull
+        );
+        engine.record_unsaved_gap(&second.id, second_epoch).unwrap();
+        assert_eq!(engine.active_chat().unwrap().0.completeness, "incomplete");
+        assert_eq!(engine.transcript_usage().unwrap().retained_turns, 10);
+        assert_eq!(
+            engine
+                .connection
+                .query_row(
+                    "SELECT count(*) FROM documents WHERE kind = 'exchange'",
+                    [],
+                    |row| row.get::<_, i64>(0)
+                )
+                .unwrap(),
+            before
+        );
+        let archived_epoch = engine
+            .archive_active_chat(&second.id, second_epoch, true)
+            .unwrap();
+        assert!(engine.active_chat().unwrap().0.archived);
+        assert_eq!(engine.recent_exchanges().unwrap().len(), 5);
+        let cleared_epoch = engine
+            .clear_active_chat_context(&second.id, archived_epoch)
+            .unwrap();
+        assert!(engine.recent_exchanges().unwrap().is_empty());
+        assert!(engine.inspect_document(survivor).is_ok());
+
+        // A failed descendant deletion rolls back both the replacement
+        // selection and every primary and FTS row.
+        engine.connection.execute_batch("CREATE TRIGGER reject_chat_delete BEFORE DELETE ON documents BEGIN SELECT RAISE(ABORT, 'blocked'); END").unwrap();
+        assert!(
+            engine
+                .delete_active_chat(&second.id, cleared_epoch)
+                .is_err()
+        );
+        assert_eq!(engine.active_chat().unwrap().0.id, second.id);
+        assert!(engine.inspect_document(survivor).is_ok());
+        engine
+            .connection
+            .execute_batch("DROP TRIGGER reject_chat_delete")
+            .unwrap();
+        let stale_epoch = engine.authority_epoch();
+        engine
+            .delete_active_chat(&second.id, cleared_epoch)
+            .unwrap();
+        assert_eq!(engine.active_chat().unwrap().0.id, first.id);
+        assert!(engine.inspect_chat(&second.id).unwrap().is_none());
+        assert!(engine.inspect_document(survivor).is_err());
+        assert!(engine.inspect_document(source).is_ok());
+        assert!(engine.inspect_document(derived).is_ok());
+        assert_eq!(
+            engine
+                .connection
+                .query_row(
+                    "SELECT count(*) FROM document_fts WHERE document_fts MATCH 'cobalt'",
+                    [],
+                    |row| row.get::<_, i64>(0)
+                )
+                .unwrap(),
+            0
+        );
+        assert!(
+            engine
+                .commit_consolidation(
+                    stale_epoch,
+                    &DerivedCandidate {
+                        kind: DerivedKind::Knowledge,
+                        text: "stale cobalt".into(),
+                        attribution: Attribution::UncertainInference,
+                        origin: None,
+                        sources: vec![(survivor, 1)],
+                    },
+                    None,
+                    None
+                )
+                .is_err()
+        );
+        let first_epoch = engine.active_chat().unwrap().1;
+        engine.delete_active_chat(&first.id, first_epoch).unwrap();
+        assert!(engine.inspect_document(source).is_err());
+        assert!(engine.inspect_document(derived).is_err());
+        assert_eq!(engine.list_chats().unwrap().len(), 1);
+        assert_eq!(
+            engine
+                .connection
+                .query_row(
+                    "SELECT count(*) FROM document_fts WHERE document_fts MATCH 'amber'",
+                    [],
+                    |row| row.get::<_, i64>(0)
+                )
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            engine
+                .connection
+                .query_row(
+                    "SELECT count(*) FROM derived_fts WHERE derived_fts MATCH 'amber'",
+                    [],
+                    |row| row.get::<_, i64>(0)
+                )
+                .unwrap(),
+            0
         );
     }
 

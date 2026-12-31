@@ -37,6 +37,15 @@ pub struct ChatSummary {
     pub completeness: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatUsage {
+    pub retained_turns: i64,
+    pub turn_limit: i64,
+    pub payload_bytes: i64,
+    pub payload_limit_bytes: i64,
+    pub active_chat_unsaved_gaps: i64,
+}
+
 /// Owner-authored learning notes. These labels never assert that a model
 /// response or a file change proved mastery.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -81,6 +90,14 @@ pub enum Request {
         chat_id: String,
         expected_chat_epoch: i64,
     },
+    ChatDelete {
+        brain: BrainId,
+        epoch: u64,
+        chat_id: String,
+        expected_chat_epoch: i64,
+        confirm_id: String,
+    },
+    PrivateChatClose,
     TerminalStatus,
     TerminalChange {
         brain: BrainId,
@@ -380,6 +397,8 @@ pub enum Response {
         brain_epoch: u64,
         chat: ChatSummary,
         chat_epoch: i64,
+        usage: ChatUsage,
+        private_active: bool,
     },
     ChatCreated {
         brain: BrainId,

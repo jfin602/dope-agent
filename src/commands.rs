@@ -119,11 +119,22 @@ pub fn ipc_action(request: Request) -> ExitCode {
             brain_epoch,
             chat,
             chat_epoch,
+            usage,
+            private_active,
         }) => {
             println!(
-                "Chat {}: {} ({brain:?}, brain epoch {brain_epoch}, chat epoch {chat_epoch})",
-                chat.id, chat.title
+                "Chat {}: {} ({brain:?}, brain epoch {brain_epoch}, chat epoch {chat_epoch}; {}/{} turns, {}/{} payload bytes, {} unsaved gaps)",
+                chat.id,
+                chat.title,
+                usage.retained_turns,
+                usage.turn_limit,
+                usage.payload_bytes,
+                usage.payload_limit_bytes,
+                usage.active_chat_unsaved_gaps
             );
+            if private_active {
+                println!("Private RAM chat is active");
+            }
             ExitCode::SUCCESS
         }
 

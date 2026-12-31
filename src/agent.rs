@@ -700,6 +700,7 @@ mod tests {
             admitted_chat: None,
             admitted_turn_key: None,
             admitted_references: Vec::new(),
+            private_engine: None,
             emission_fence: Arc::new(Mutex::new(())),
             reasoning: Arc::new(ReasoningCoordinator::new()),
             observation: Arc::new(Mutex::new(ObservationPolicy::new().unwrap())),

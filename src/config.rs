@@ -40,6 +40,8 @@ pub(crate) struct AgentConfig {
     /// Client retry identity for the currently admitted normal turn.
     pub(crate) admitted_turn_key: Option<String>,
     pub(crate) admitted_references: Vec<crate::protocol::ChatTurnRef>,
+    /// One RAM-only private conversation captured by IPC admission.
+    pub(crate) private_engine: Option<Arc<Mutex<ContextEngine>>>,
     pub(crate) brains: Arc<BrainRouter>,
     /// Frozen per-request project read grant; None in General mode.
     pub(crate) workspace_grant: Option<Arc<RootGrant>>,
@@ -74,6 +76,7 @@ impl AgentConfig {
         let mut output_tokens = 512;
         let mut headroom_tokens = 512;
         let mut memory_enabled = true;
+        let mut transcript_turn_limit = 500_i64;
         let mut screen_capture_interval_secs = 15;
         let mut context_compaction_interval_secs = 300;
         let mut voice = VoiceSettings::default();
@@ -148,6 +151,20 @@ impl AgentConfig {
                         }
                     };
                 }
+                "DOPE_TRANSCRIPT_TURN_LIMIT" => {
+                    transcript_turn_limit = value.parse::<i64>().map_err(|_| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "DOPE_TRANSCRIPT_TURN_LIMIT must be a whole number",
+                        )
+                    })?;
+                    if !(10..=500).contains(&transcript_turn_limit) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "DOPE_TRANSCRIPT_TURN_LIMIT must be between 10 and 500",
+                        ));
+                    }
+                }
                 "DOPE_SCREEN_MONITOR_ENABLED" => {
                     // Accept older profiles, but a saved value cannot grant
                     // screen capture after a daemon restart.
@@ -221,6 +238,7 @@ impl AgentConfig {
 
         let engine = Arc::new(Mutex::new(ContextEngine::transient()?));
         let brains = BrainRouter::new(Arc::clone(&engine))?;
+        brains.configure_transcript_turn_limit(transcript_turn_limit)?;
         Ok(Self {
             model,
             endpoint,
@@ -236,6 +254,7 @@ impl AgentConfig {
             admitted_chat: None,
             admitted_turn_key: None,
             admitted_references: Vec::new(),
+            private_engine: None,
             brains,
             workspace_grant: None,
             terminal_grant: None,

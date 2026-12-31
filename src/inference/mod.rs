@@ -1099,8 +1099,16 @@ fn ask_selected_inner(
         image::verify_provider(config, Some(&mut reasoning))?;
         ensure_active(cancelled)?;
     }
-    // This instance is scoped to one request and cannot see or mutate normal records.
-    let mut private_engine = private.then(ContextEngine::transient).transpose()?;
+    // IPC binds private turns to one RAM engine for the selected chat. Direct
+    // fixture calls without an IPC lease still get an isolated single turn.
+    let private_engine = if private {
+        Some(match &config.private_engine {
+            Some(engine) => Arc::clone(engine),
+            None => Arc::new(Mutex::new(ContextEngine::transient()?)),
+        })
+    } else {
+        None
+    };
     let local_capabilities = image.is_none()
         && (capability_question(prompt)
             || (config.workspace_grant.is_none()
@@ -1158,13 +1166,18 @@ fn ask_selected_inner(
     let (messages, snapshot_epoch) = {
         let (projection, recent_activity, derived, selected, epoch) = match private_engine.as_ref()
         {
-            Some(engine) => (
-                engine.project_activity(prompt, !tool_turn)?,
-                engine.recent_display_activity()?,
-                engine.derived_recall(prompt, None)?,
-                Vec::new(),
-                None,
-            ),
+            Some(engine) => {
+                let engine = engine
+                    .lock()
+                    .map_err(|_| io::Error::other("Private context lock poisoned"))?;
+                (
+                    engine.project_activity(prompt, !tool_turn)?,
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    None,
+                )
+            }
             None => {
                 // Project eligible source IDs while holding one short engine
                 // lock. No provider or approval work runs under this lock.
@@ -1271,7 +1284,7 @@ fn ask_selected_inner(
     let mut workspace_used = false;
     let mut tool_used = false;
     let mut verified_diagnostic = None;
-    let (answer, persistable) = if local_capabilities {
+    let (mut answer, persistable) = if local_capabilities {
         (
             if config.workspace_grant.is_some() {
                 request::project_capability_answer()
@@ -1348,8 +1361,19 @@ fn ask_selected_inner(
             Ok(engine.authority_epoch())
         })?
     } else if persistable {
-        if let Some(engine) = private_engine.as_mut() {
-            engine.commit_exchange(prompt, &answer, tool_used)?;
+        if let Some(engine) = private_engine.as_ref() {
+            let mut engine = engine
+                .lock()
+                .map_err(|_| io::Error::other("Private context lock poisoned"))?;
+            if let Err(error) = engine.commit_exchange(prompt, &answer, tool_used) {
+                if error.kind() == io::ErrorKind::StorageFull {
+                    answer.push_str(&format!(
+                        "\n\nNot saved to the private RAM chat: {error}. Close it to start fresh."
+                    ));
+                } else {
+                    return Err(error.into());
+                }
+            }
             active_authority_epoch(config)?
         } else {
             let mut engine = config
@@ -1363,7 +1387,7 @@ fn ask_selected_inner(
                 )
                 .into());
             }
-            match &config.admitted_chat {
+            let commit = match &config.admitted_chat {
                 Some(chat) => engine.commit_exchange_for_chat(
                     prompt,
                     &answer,
@@ -1373,8 +1397,16 @@ fn ask_selected_inner(
                     config.admitted_turn_key.as_deref(),
                 ),
                 None => engine.commit_exchange(prompt, &answer, tool_used),
+            };
+            if let Err(error) = commit {
+                if error.kind() == io::ErrorKind::StorageFull {
+                    let (chat, epoch) = engine.active_chat()?;
+                    engine.record_unsaved_gap(&chat.id, epoch)?;
+                    answer.push_str(&format!("\n\nNot saved to this chat: {error}. Export or delete older chats, or adjust the configured limit before trying again."));
+                } else {
+                    return Err(io::Error::other(format!("Context commit failed: {error}")).into());
+                }
             }
-            .map_err(|error| io::Error::other(format!("Context commit failed: {error}")))?;
             engine.authority_epoch()
         }
     } else {
@@ -2566,6 +2598,7 @@ mod tests {
             admitted_chat: None,
             admitted_turn_key: None,
             admitted_references: Vec::new(),
+            private_engine: None,
             reasoning: Arc::new(coordinator::ReasoningCoordinator::new()),
             context_started: true,
             screen_source: std::sync::Arc::new(crate::screen_capture::FixtureSource),
@@ -4875,6 +4908,7 @@ mod tests {
             admitted_chat: None,
             admitted_turn_key: None,
             admitted_references: Vec::new(),
+            private_engine: None,
             reasoning: Arc::new(coordinator::ReasoningCoordinator::new()),
             context_started: true,
             screen_source: std::sync::Arc::new(crate::screen_capture::FixtureSource),
@@ -5080,6 +5114,7 @@ mod tests {
             admitted_chat: None,
             admitted_turn_key: None,
             admitted_references: Vec::new(),
+            private_engine: None,
             reasoning: Arc::new(coordinator::ReasoningCoordinator::new()),
             context_started: true,
             screen_source: std::sync::Arc::new(crate::screen_capture::FixtureSource),

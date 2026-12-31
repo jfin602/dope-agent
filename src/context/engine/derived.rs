@@ -3160,7 +3160,7 @@ mod tests {
             .unwrap();
         engine
             .connection
-            .execute_batch("DROP TABLE chat_exchanges; DROP TABLE chat_state; DROP TABLE chats")
+            .execute_batch("DROP TABLE chat_lifecycle; DROP TABLE chat_exchanges; DROP TABLE chat_state; DROP TABLE chats")
             .unwrap();
         // Recreate the exact older document table before exercising the v7
         // upgrade. A version number alone cannot describe a v9 table.

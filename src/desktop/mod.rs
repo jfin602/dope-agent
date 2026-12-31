@@ -1903,7 +1903,7 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
                     Ok(None)
                 } else {
                     match crate::ipc::request_with_approval(&Request::ChatStatus, &mut |_, _| Ok(false)) {
-                        Ok(Response::ChatStatus { brain, brain_epoch, chat, chat_epoch })
+                        Ok(Response::ChatStatus { brain, brain_epoch, chat, chat_epoch, .. })
                             if brain == scope.id && brain_epoch == scope.epoch =>
                                 Ok(Some(crate::protocol::ChatRef { id: chat.id, epoch: chat_epoch })),
                         Ok(Response::Error { message }) => Err(io::Error::other(message)),
