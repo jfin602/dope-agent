@@ -2457,6 +2457,7 @@ pub fn request_stream_with_provisional(
         on_delta,
         &mut |_| Ok(()),
         on_provisional,
+        true,
     )
 }
 
@@ -2478,9 +2479,15 @@ fn request_stream_at_with_status(
     on_delta: &mut dyn FnMut(&str) -> io::Result<()>,
     on_status: &mut dyn FnMut(crate::protocol::ObservationPhase) -> io::Result<()>,
 ) -> io::Result<Response> {
-    request_stream_at_with_events(command, path, on_approval, on_delta, on_status, &mut |_| {
-        Ok(())
-    })
+    request_stream_at_with_events(
+        command,
+        path,
+        on_approval,
+        on_delta,
+        on_status,
+        &mut |_| Ok(()),
+        false,
+    )
 }
 
 fn request_stream_at_with_events(
@@ -2490,6 +2497,7 @@ fn request_stream_at_with_events(
     on_delta: &mut dyn FnMut(&str) -> io::Result<()>,
     on_status: &mut dyn FnMut(crate::protocol::ObservationPhase) -> io::Result<()>,
     on_provisional: &mut dyn FnMut(Option<&str>) -> io::Result<()>,
+    show_final_chunks: bool,
 ) -> io::Result<Response> {
     let turn_id = match command {
         Request::AskStream { turn_id, .. }
@@ -2517,6 +2525,7 @@ fn request_stream_at_with_events(
     stream.write_all(b"\n")?;
     let mut next = 0_u64;
     let mut final_text = String::new();
+    let mut saw_delta = false;
     loop {
         let line = read_frame(&stream)?;
         if !line.ends_with(b"\n") || line.len() > MAX_FRAME_BYTES {
@@ -2549,7 +2558,10 @@ fn request_stream_at_with_events(
                 match event {
                     StreamEvent::Provisional { text } => on_provisional(Some(&text))?,
                     StreamEvent::ProvisionalUnavailable => on_provisional(None)?,
-                    StreamEvent::Delta { text } => on_delta(&text)?,
+                    StreamEvent::Delta { text } => {
+                        saw_delta = true;
+                        on_delta(&text)?;
+                    }
                     StreamEvent::Observation { phase, ack_id } => {
                         on_status(phase)?;
                         let encoded = serde_json::to_vec(&Decision {
@@ -2568,6 +2580,13 @@ fn request_stream_at_with_events(
                             ));
                         }
                         final_text.push_str(&text);
+                        // The desktop can present classified final text after
+                        // a tool-bearing round. Earlier live deltas already
+                        // displayed that prefix, so never duplicate them.
+                        if show_final_chunks && !saw_delta {
+                            on_delta(&text)?;
+                            std::thread::sleep(Duration::from_millis(40));
+                        }
                     }
                     StreamEvent::Complete => return Ok(Response::Message { text: final_text }),
                     StreamEvent::Error { message } => return Ok(Response::Error { message }),
@@ -2598,6 +2617,7 @@ fn request_at_with_approval(
 
     let timeout = match command {
         Request::Ask { .. }
+        | Request::ScopedAsk { .. }
         | Request::AskWithFile { .. }
         | Request::AskWithSelection { .. }
         | Request::PrivateAsk { .. }
@@ -2976,9 +2996,15 @@ mod tests {
                 .unwrap()
                 .contains("learner-first mentor")
         );
+        // This abstract teaching question needs no workspace read. The main
+        // request still uses the selected project's Mentor policy, while the
+        // quick provisional request has no tools or project history.
+        assert!(main.2.get("tools").is_none());
         assert!(
-            main.2.get("tools").is_some(),
-            "Main retained project permissions"
+            main.2["messages"][0]["content"]
+                .as_str()
+                .unwrap()
+                .contains("learner-first mentor")
         );
         for marker in [
             "GENERAL_BRAIN_MARKER",
@@ -3141,6 +3167,7 @@ mod tests {
             stream_event(&mut wire, 99, &next, StreamEvent::Complete).unwrap();
         });
         let mut temporary = Vec::new();
+        let mut visible = Vec::new();
         let answer = super::request_stream_at_with_events(
             &Request::AskStream {
                 turn_id: 99,
@@ -3152,15 +3179,20 @@ mod tests {
             },
             &path,
             &mut |_, _| Ok(false),
-            &mut |_| Ok(()),
+            &mut |text| {
+                visible.push(text.to_owned());
+                Ok(())
+            },
             &mut |_| Ok(()),
             &mut |text| {
                 temporary.push(text.map(str::to_owned));
                 Ok(())
             },
+            true,
         )
         .unwrap();
         assert_eq!(temporary, [Some("What would you try?".into())]);
+        assert_eq!(visible, ["Verified answer."]);
         assert_eq!(
             answer,
             Response::Message {

@@ -1,4 +1,4 @@
-use slint::{ComponentHandle, ModelRc, VecModel};
+use slint::{ComponentHandle, ModelRc, StyledText, VecModel};
 use std::cell::RefCell;
 use std::fs::File;
 use std::io;
@@ -18,11 +18,14 @@ use crate::voice_playback;
 
 mod acknowledgement;
 mod activation;
+mod answer_display;
 mod hotkey;
 mod projects;
 mod settings;
 mod x11_position;
 mod x11_sticky;
+
+use answer_display::{AnswerChunks, AnswerSpeech, render_answer, sentence_count, speech_chunks};
 
 slint::include_modules!();
 
@@ -944,6 +947,19 @@ fn wait_for_turn_settlement(turn_id: u64) -> bool {
     false
 }
 
+/// Cancel the current manual speech request without cancelling the answer.
+/// A new click can start a fresh speech ID from the beginning of that answer.
+fn cancel_answer_playback(answer: &AnswerSpeech) {
+    if let Some(speech_id) = answer.stop_playback() {
+        let _ = std::thread::Builder::new()
+            .name("answer-speaker-cancel".into())
+            .spawn(move || {
+                let _ =
+                    crate::speech_ipc::cancel(crate::protocol::SpeechKind::Synthesis, speech_id);
+            });
+    }
+}
+
 pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
     let window = AssistantWindow::new()?;
     let generation = Arc::new(AtomicU64::new((std::process::id() as u64) << 32));
@@ -974,6 +990,81 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
     let voice_config = Rc::new(RefCell::new(voice_config));
+    let answer_speech = Rc::new(RefCell::new(None::<(u64, Arc<AnswerSpeech>)>));
+    let stop_answer = answer_speech.clone();
+    window.on_stop_answer_speech(move || {
+        if let Some((_, answer)) = stop_answer.borrow_mut().take() {
+            cancel_answer_playback(&answer);
+            answer.invalidate();
+        }
+    });
+    let speaker_answer = answer_speech.clone();
+    let speaker_config = voice_config.clone();
+    let speaker_window = window.as_weak();
+    let speaker_generation = generation.clone();
+    window.on_speak_answer(move || {
+        let Some((request_id, answer)) = speaker_answer.borrow().as_ref().cloned() else {
+            return;
+        };
+        let Some(config) = speaker_config.borrow().clone() else {
+            return;
+        };
+        let Some(ui) = speaker_window.upgrade() else {
+            return;
+        };
+        if ui.get_answer_speaking() {
+            cancel_answer_playback(&answer);
+            ui.set_answer_speaking(false);
+            return;
+        }
+        if !ui.get_answer_speak_ready() {
+            return;
+        }
+        let Some((session, speech_id, cancelled)) = answer.start_playback() else {
+            return;
+        };
+        ui.set_answer_speaking(true);
+        let worker_window = speaker_window.clone();
+        let worker_generation = speaker_generation.clone();
+        let _ = std::thread::Builder::new()
+            .name("answer-speaker".into())
+            .spawn(move || {
+                let mut offset = 0;
+                let mut phrase_id = 0_u32;
+                'read: while let Some(text) = answer.next(session, &mut offset) {
+                    for phrase in speech_chunks(&text) {
+                        if cancelled.load(Ordering::Acquire) {
+                            break;
+                        }
+                        phrase_id += 1;
+                        let result = crate::speech_ipc::synthesize(speech_id, phrase_id, &phrase)
+                            .and_then(|wav| {
+                                voice_playback::play(
+                                    &wav,
+                                    config.output_device(),
+                                    cancelled.clone(),
+                                )
+                            });
+                        if let Err(error) = result {
+                            if !cancelled.load(Ordering::Acquire) {
+                                let _ = worker_window.upgrade_in_event_loop(move |ui| {
+                                    ui.set_voice_status(
+                                        format!("Could not read answer aloud: {error}").into(),
+                                    );
+                                });
+                            }
+                            break 'read;
+                        }
+                    }
+                }
+                let current = answer.finish_playback(session);
+                let _ = worker_window.upgrade_in_event_loop(move |ui| {
+                    if current && worker_generation.load(Ordering::Relaxed) == request_id {
+                        ui.set_answer_speaking(false);
+                    }
+                });
+            });
+    });
     let hotkey_guard = Rc::new(RefCell::new(None::<hotkey::HotkeyGuard>));
     settings::install(
         &window,
@@ -1633,7 +1724,7 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
     let submit_active_voice = active_voice.clone();
     let submit_voice_state = voice_state.clone();
     let submit_voice_config = voice_config.clone();
-    let submit_ack = active_ack.clone();
+    let submit_answer_speech = answer_speech.clone();
     window.on_submit(move |prompt| {
         let prompt = prompt.to_string();
         if prompt.trim().is_empty() {
@@ -1689,6 +1780,12 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
         ui.set_image_path("".into());
         ui.set_attachment_name("".into());
         let request_id = generation.fetch_add(2, Ordering::Relaxed).wrapping_add(2);
+        if let Some((_, previous)) = submit_answer_speech.borrow_mut().take() {
+            cancel_answer_playback(&previous);
+            previous.invalidate();
+        }
+        let current_answer_speech = Arc::new(AnswerSpeech::new());
+        *submit_answer_speech.borrow_mut() = Some((request_id, current_answer_speech.clone()));
         let mentor_provisional = crate::inference::provisional::ENABLED
             && matches!(scope.id, BrainId::Project(_));
         let provisional_pending = Arc::new(AtomicBool::new(mentor_provisional));
@@ -1708,6 +1805,9 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
         ui.set_user_message(prompt.clone().into());
         ui.set_reply("".into());
         ui.set_provisional_reply("".into());
+        ui.set_rendered_answer(StyledText::default());
+        ui.set_answer_speak_ready(false);
+        ui.set_answer_speaking(false);
         ui.set_status("".into());
         ui.set_memory_open(false);
         ui.set_memory_confirming(false);
@@ -1721,6 +1821,7 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
         let result_pending_voice = submit_pending_voice.clone();
         let result_voice_state = submit_voice_state.clone();
         let result_voice_config = submit_voice_config.borrow().clone();
+        let result_answer_speech = current_answer_speech.clone();
         let (speech_sender, speech_receiver) = mpsc::sync_channel::<SpeechWork>(2);
         let speech_sender = Arc::new(speech_sender);
         // The timer holds only a weak sender, so it cannot keep a completed
@@ -1733,7 +1834,9 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
             .map(|turn| turn.acknowledgement.clone());
         let spawn = spawn_ask(move || {
                 let is_voice = voice_id != 0;
-                let stream_request = is_voice || mentor_provisional;
+                // Stream every visible answer; the desktop groups model tokens
+                // into sentence-sized updates before it changes the window.
+                let stream_request = true;
                 let read_path = (!read_path.trim().is_empty()).then_some(read_path);
                 let write_path = (!write_path.trim().is_empty()).then_some(write_path);
                 let image_path = (!image_path.trim().is_empty()).then_some(image_path);
@@ -1851,6 +1954,7 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
                 };
                 let mut phrases = Phrases::default();
                 let mut provisional = String::new();
+                let mut answer_chunks = AnswerChunks::default();
                 let mut queued_any = false;
                 let mut speech_skipped = false;
                 let progress_window = worker_window.clone();
@@ -1864,7 +1968,6 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
                             return Ok(());
                         }
                         if let Some(ack) = &acknowledgement { ack.stop(); }
-                        provisional.push_str(delta);
                         if is_voice {
                             for phrase in phrases.push(delta) {
                                 let sent = speech_sender.try_send(SpeechWork::Answer(phrase)).is_ok();
@@ -1872,20 +1975,28 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 speech_skipped |= !sent;
                             }
                         }
-                        let visible = provisional.clone();
-                        let generation = progress_generation.clone();
-                        let progress_cancelled = cancelled.clone();
-                        let _ = progress_window.upgrade_in_event_loop(move |ui| {
-                            if should_apply_progress(
-                                generation.load(Ordering::Relaxed),
-                                request_id,
-                                &ui.get_inference_state(),
-                                progress_cancelled.as_ref().is_some_and(|flag| flag.load(Ordering::Acquire)),
-                            ) {
-                                ui.set_request_progress("Receiving answer text...".into());
-                                ui.set_provisional_reply(visible.into());
-                            }
-                        });
+                        for chunk in answer_chunks.push(delta) {
+                            provisional.push_str(&chunk);
+                            let visible = provisional.clone();
+                            let speak_ready = sentence_count(&visible) >= 4
+                                && !result_answer_speech.is_invalidated();
+                            result_answer_speech.publish(&visible, false);
+                            let generation = progress_generation.clone();
+                            let progress_cancelled = cancelled.clone();
+                            let _ = progress_window.upgrade_in_event_loop(move |ui| {
+                                if should_apply_progress(
+                                    generation.load(Ordering::Relaxed),
+                                    request_id,
+                                    &ui.get_inference_state(),
+                                    progress_cancelled.as_ref().is_some_and(|flag| flag.load(Ordering::Acquire)),
+                                ) {
+                                    ui.set_request_progress("Receiving answer text...".into());
+                                    ui.set_rendered_answer(render_answer(&visible));
+                                    ui.set_provisional_reply(visible.into());
+                                    ui.set_answer_speak_ready(speak_ready);
+                                }
+                            });
+                        }
                         Ok(())
                     }, &mut |thought| {
                         worker_pending_provisional.store(false, Ordering::Release);
@@ -1925,6 +2036,14 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
                 if let Some(ack) = &acknowledgement { ack.stop(); }
                 let uncertain = is_voice && result.is_err() && !wait_for_turn_settlement(request_id);
                 let (state, text) = answer(result);
+                if state == "success" {
+                    result_answer_speech.publish(&text, true);
+                } else {
+                    result_answer_speech.invalidate();
+                }
+                let final_speak_ready = state == "success"
+                    && !text.trim().is_empty()
+                    && !result_answer_speech.is_invalidated();
                 if is_voice
                     && state != "success"
                     && let Some(flag) = &cancelled
@@ -1954,7 +2073,9 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
                     ) {
                         ui.set_request_progress("".into());
                         ui.set_provisional_reply("".into());
+                        ui.set_rendered_answer(render_answer(&text));
                         ui.set_reply(text.into());
+                        ui.set_answer_speak_ready(final_speak_ready);
                         ui.set_inference_state(if uncertain { "settling" } else { state }.into());
                     }
                 }) {
@@ -2081,22 +2202,9 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
             ui.set_inference_state("error".into());
             ui.set_request_progress("".into());
             ui.set_provisional_reply("".into());
-            ui.set_reply(format!("Could not start request: {error}").into());
-        } else {
-            let timer_window = weak_window.clone();
-            let timer_generation = generation.clone();
-            slint::Timer::single_shot(acknowledgement.remaining(), move || {
-                let Some(ui) = timer_window.upgrade() else { acknowledgement.stop(); return; };
-                if !should_acknowledge(timer_generation.load(Ordering::Relaxed), request_id,
-                    &ui.get_inference_state(), &ui.get_voice_state(), ui.window().is_visible())
-                { acknowledgement.stop(); return; }
-                if acknowledgement.announce(std::time::Instant::now()) {
-                    ui.set_request_progress(acknowledgement::TEXT.into());
-                    if voice_id != 0 && let Some(sender) = timer_sender.upgrade() {
-                        let _ = sender.try_send(SpeechWork::Acknowledge);
-                    }
-                }
-            });
+            let message = format!("Could not start request: {error}");
+            ui.set_rendered_answer(StyledText::from_plain_text(&message));
+            ui.set_reply(message.into());
         }
     });
 

@@ -1360,7 +1360,9 @@ fn tool_relevance(prompt: &str) -> (bool, bool) {
                 "memory",
                 "cpu",
                 "disk",
-                "space",
+                "free space",
+                "storage space",
+                "space left",
                 "uptime",
                 "process",
                 "status",
@@ -2723,6 +2725,12 @@ mod tests {
             listener.accept().unwrap_err().kind(),
             io::ErrorKind::WouldBlock
         );
+    }
+
+    #[test]
+    fn project_name_space_does_not_enable_disk_inspection() {
+        assert!(!tool_relevance("Is Space Factory flight implemented?").0);
+        assert!(tool_relevance("How much free space is on my disk?").0);
     }
 
     #[test]

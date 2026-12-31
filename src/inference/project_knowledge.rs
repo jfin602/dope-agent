@@ -22,6 +22,12 @@ const MODEL_TIMEOUT: Duration = Duration::from_secs(4);
 const MAX_REPLY_BYTES: usize = 1200;
 const RETRY_DELAY: Duration = Duration::from_secs(5);
 
+// A missing or unloaded model can remain unavailable for hours. Keep the
+// pending refresh visible without polling LM Studio's model list every tick.
+fn capacity_retry_delay(failures: u32) -> Duration {
+    Duration::from_secs((5_u64 << failures.saturating_sub(1).min(4)).min(60))
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Proposal {
@@ -49,6 +55,7 @@ pub(crate) struct ProjectKnowledgeWorker {
     model_units: usize,
     partial: bool,
     retry_at: Instant,
+    capacity_failures: u32,
 }
 
 impl ProjectKnowledgeWorker {
@@ -61,6 +68,7 @@ impl ProjectKnowledgeWorker {
             model_units: 0,
             partial: false,
             retry_at: Instant::now(),
+            capacity_failures: 0,
         }
     }
 
@@ -103,6 +111,7 @@ impl ProjectKnowledgeWorker {
             self.cursor = 0;
             self.processed = 0;
             self.model_units = 0;
+            self.capacity_failures = 0;
             self.partial = map.truncated || map.skipped != 0 || !map.unavailable.is_empty();
             self.key = Some(key.clone());
             self.publish(config, &key, "running", None)?;
@@ -177,7 +186,8 @@ impl ProjectKnowledgeWorker {
             // This includes an unreachable endpoint, an unloaded exact model
             // or a provider that has not advertised two parallel slots. Keep
             // the pass retryable while giving the owner a concrete reason.
-            self.retry_at = Instant::now() + RETRY_DELAY;
+            self.capacity_failures = self.capacity_failures.saturating_add(1);
+            self.retry_at = Instant::now() + capacity_retry_delay(self.capacity_failures);
             self.publish(
                 config,
                 &key,
@@ -188,6 +198,7 @@ impl ProjectKnowledgeWorker {
             )?;
             return Ok(());
         }
+        self.capacity_failures = 0;
         let mut lane = match config
             .reasoning
             .try_enter_background(WorkKind::Consolidation)
@@ -420,6 +431,13 @@ fn contains_credential_marker(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unavailable_model_checks_back_off() {
+        assert_eq!(capacity_retry_delay(1), Duration::from_secs(5));
+        assert_eq!(capacity_retry_delay(2), Duration::from_secs(10));
+        assert_eq!(capacity_retry_delay(20), Duration::from_secs(60));
+    }
 
     #[test]
     fn proposal_requires_exact_source_short_supported_unverified_facts() {

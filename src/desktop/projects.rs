@@ -106,6 +106,7 @@ fn apply_status(
         ui.set_user_message("".into());
         ui.set_reply("".into());
         ui.set_provisional_reply("".into());
+        ui.set_rendered_answer(slint::StyledText::default());
         ui.set_request_progress("".into());
         ui.set_approval_summary("".into());
         if request_active {

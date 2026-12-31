@@ -31,28 +31,33 @@ fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
-fn append_field(target: &mut String, value: Option<&str>, limit: usize) -> io::Result<()> {
+fn append_field(
+    target: &mut String,
+    value: Option<&str>,
+    limit: usize,
+    name: &str,
+) -> io::Result<()> {
     if let Some(value) = value {
         if target.len() + value.len() > limit {
-            return Err(invalid("Streaming field exceeds its limit"));
+            return Err(invalid(&format!("Streaming {name} exceeds its limit")));
         }
         target.push_str(value);
     }
     Ok(())
 }
 
-fn set_metadata(target: &mut String, value: Option<&str>, limit: usize) -> io::Result<()> {
-    if let Some(value) = value.filter(|value| !value.is_empty()) {
-        if value.len() > limit {
-            return Err(invalid("Streaming tool metadata exceeds its limit"));
-        }
-        if target.is_empty() {
-            target.push_str(value);
-        } else if target != value {
-            return Err(invalid("Conflicting streamed tool metadata"));
-        }
+// LM Studio may repeat fixed tool metadata alongside every arguments delta.
+// A repeated value is not another fragment.
+fn append_metadata(
+    target: &mut String,
+    value: Option<&str>,
+    limit: usize,
+    name: &str,
+) -> io::Result<()> {
+    if value.is_some_and(|value| value == target) {
+        return Ok(());
     }
-    Ok(())
+    append_field(target, value, limit, name)
 }
 
 pub(super) fn decode<R: BufRead>(
@@ -135,7 +140,7 @@ pub(super) fn decode<R: BufRead>(
                 return Err(invalid("Model SSE delta is invalid"));
             }
             if let Some(content) = delta["content"].as_str() {
-                append_field(&mut text, Some(content), MAX_TEXT)?;
+                append_field(&mut text, Some(content), MAX_TEXT, "answer text")?;
                 if answer_only && !content.is_empty() {
                     on_answer(content)?;
                 }
@@ -155,13 +160,19 @@ pub(super) fn decode<R: BufRead>(
                         calls.push(PartialCall::default());
                     }
                     let call = &mut calls[index];
-                    set_metadata(&mut call.id, chunk["id"].as_str(), 128)?;
-                    set_metadata(&mut call.kind, chunk["type"].as_str(), 32)?;
-                    set_metadata(&mut call.name, chunk["function"]["name"].as_str(), 32)?;
+                    append_metadata(&mut call.id, chunk["id"].as_str(), 128, "tool id")?;
+                    append_metadata(&mut call.kind, chunk["type"].as_str(), 32, "tool type")?;
+                    append_metadata(
+                        &mut call.name,
+                        chunk["function"]["name"].as_str(),
+                        32,
+                        "tool name",
+                    )?;
                     append_field(
                         &mut call.arguments,
                         chunk["function"]["arguments"].as_str(),
                         MAX_ARGS,
+                        "tool arguments",
                     )?;
                 }
             } else if !delta["tool_calls"].is_null() {
@@ -318,41 +329,26 @@ mod tests {
     }
 
     #[test]
-    fn repeated_tool_type_is_metadata_not_more_type_text() {
-        let first = serde_json::json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"open","arguments":"{\"kind\":\"application\",\"id\":\""}}]}}]});
-        let repeated = serde_json::json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"open","arguments":""}}]}}]});
-        let last = serde_json::json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"open","arguments":"google-chrome.desktop\"}"}}]}}]});
-        let finish =
-            serde_json::json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]});
-        let mut stream = format!("data: {first}\n\n");
-        for _ in 0..15 {
-            stream.push_str(&format!("data: {repeated}\n\n"));
+    fn repeated_tool_metadata_does_not_grow_with_argument_deltas() {
+        let mut wire = String::new();
+        for index in 0..10 {
+            let arguments = if index == 0 {
+                "{\"path\":\""
+            } else if index == 9 {
+                "a.txt\"}"
+            } else {
+                ""
+            };
+            let event = serde_json::json!({"choices":[{"index":0,"delta":{"tool_calls":[{
+                "index":0,"id":"one","type":"function",
+                "function":{"name":"read","arguments":arguments}
+            }]}}]});
+            wire.push_str(&format!("data: {event}\n\n"));
         }
-        stream.push_str(&format!(
-            "data: {last}\n\ndata: {finish}\n\ndata: [DONE]\n\n"
-        ));
-        let (result, spoken) = parse(stream.as_bytes()).unwrap();
-        assert!(spoken.is_empty());
-        assert_eq!(result.tool_calls.len(), 1);
-        assert_eq!(result.tool_calls[0].name(), "open");
-        assert_eq!(
-            result.tool_calls[0].arguments(),
-            "{\"kind\":\"application\",\"id\":\"google-chrome.desktop\"}"
-        );
-    }
-
-    #[test]
-    fn changed_tool_metadata_is_rejected() {
-        let first = b"data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"one\",\"type\":\"function\",\"function\":{\"name\":\"open\",\"arguments\":\"{}\"}}]}}]}\n\n";
-        let changed = b"data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"type\":\"other\"}]}}]}\n\n";
-        let mut stream = first.to_vec();
-        stream.extend_from_slice(changed);
-        assert!(
-            parse(&stream)
-                .err()
-                .unwrap()
-                .to_string()
-                .contains("Conflicting streamed tool metadata")
-        );
+        wire.push_str("data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n");
+        let (result, emitted) = parse(wire.as_bytes()).unwrap();
+        assert!(emitted.is_empty());
+        assert_eq!(result.tool_calls[0].name(), "read");
+        assert_eq!(result.tool_calls[0].arguments(), "{\"path\":\"a.txt\"}");
     }
 }

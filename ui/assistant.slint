@@ -91,6 +91,8 @@ export component AssistantWindow inherits Window {
     always-on-top: root.pinned;
 
     callback submit(string);
+    callback speak-answer();
+    callback stop-answer-speech();
     callback approve-action();
     callback deny-action();
     callback close-window();
@@ -170,7 +172,12 @@ export component AssistantWindow inherits Window {
     changed sticky-pending => { root.tooltip-owner = ""; }
     changed memory-open => { root.tooltip-owner = ""; }
     changed picking-attachment => { root.tooltip-owner = ""; }
-    changed active-brain-id => { root.tooltip-owner = ""; }
+    changed active-brain-id => {
+        root.tooltip-owner = "";
+        root.answer-speak-ready = false;
+        root.answer-speaking = false;
+        root.stop-answer-speech();
+    }
     in-out property <bool> pinned: false;
     in-out property <bool> sticky: false;
     in-out property <bool> sticky-available: false;
@@ -189,6 +196,9 @@ export component AssistantWindow inherits Window {
     in-out property <string> inference-state: "idle";
     in-out property <string> reply: "";
     in-out property <string> provisional-reply: "";
+    in-out property <styled-text> rendered-answer: @markdown("");
+    in-out property <bool> answer-speak-ready: false;
+    in-out property <bool> answer-speaking: false;
     in-out property <string> request-progress: "";
     in-out property <string> user-message: "";
     in-out property <string> read-path: "";
@@ -278,13 +288,14 @@ export component AssistantWindow inherits Window {
         (root.approval-summary == "" ? "" : "ACTION APPROVAL\n" + root.approval-summary + "\n\n")
         + (root.user-message == "" ? "" : "YOU\n" + root.user-message + "\n\n")
         + (root.request-progress == "" ? "" : root.request-progress + "\n\n")
-        + (root.provisional-reply == "" ? "" : "ANSWER IN PROGRESS\n" + root.provisional-reply + "\n\n")
-        + (root.reply == "" ? "" : "DOPE AGENT\n" + root.reply + "\n\n")
         + (root.voice-preview == "" ? "" : "VOICE PREVIEW (not sent)\n" + root.voice-preview);
 
     private property <length> composer-height: max(58px, min(130px, input.preferred-height + 40px));
     private property <bool> follow-transcript: true;
     changed transcript-text => {
+        if (root.follow-transcript) { scroll-bottom-timer.running = true; }
+    }
+    changed rendered-answer => {
         if (root.follow-transcript) { scroll-bottom-timer.running = true; }
     }
     scroll-bottom-timer := Timer {
@@ -336,6 +347,7 @@ export component AssistantWindow inherits Window {
             if (root.inference-state != "approval" && !root.projects-busy) {
                 root.projects-open = !root.projects-open;
                 if (root.projects-open) {
+                    if (!root.window-extended) { root.toggle-window-mode(); }
                     root.memory-open = false;
                     root.settings-open = false;
                     root.project-form = "list";
@@ -353,6 +365,7 @@ export component AssistantWindow inherits Window {
                 root.hide-tooltip("projects");
                 root.projects-open = !root.projects-open;
                 if (root.projects-open) {
+                    if (!root.window-extended) { root.toggle-window-mode(); }
                     root.memory-open = false;
                     root.settings-open = false;
                     root.project-form = "list";
@@ -632,22 +645,67 @@ export component AssistantWindow inherits Window {
             y: 10px;
             width: parent.width - 20px;
             height: parent.height - 20px;
-            content-height: max(self.visible-height, transcript-input.preferred-height);
+            content-height: max(self.visible-height, transcript-layout.preferred-height);
             scrolled => {
                 root.follow-transcript = self.content-y <= self.visible-height - self.content-height + 24px;
             }
             visible: root.reply != "" || root.user-message != "" || root.approval-summary != "" || root.voice-preview != "";
 
-            transcript-input := TextInput {
+            transcript-layout := VerticalLayout {
                 width: parent.width - 16px;
-                height: self.preferred-height;
-                text: root.transcript-text;
-                color: #efefec;
-                font-size: 13px;
-                read-only: true;
-                single-line: false;
-                wrap: word-wrap;
-                vertical-alignment: top;
+                spacing: 8px;
+                transcript-input := TextInput {
+                    width: parent.width;
+                    height: self.preferred-height;
+                    text: root.transcript-text;
+                    color: #efefec;
+                    font-size: 13px;
+                    read-only: true;
+                    single-line: false;
+                    wrap: word-wrap;
+                    vertical-alignment: top;
+                }
+                if root.reply != "" || root.provisional-reply != "": VerticalLayout {
+                    spacing: 4px;
+                    HorizontalLayout {
+                        width: 100px;
+                        spacing: 6px;
+                        Text {
+                            text: "DOPE AGENT";
+                            color: #b4b4ae;
+                            font-size: 12px;
+                            vertical-alignment: center;
+                            horizontal-stretch: 0;
+                        }
+                        TouchArea {
+                            width: 16px;
+                            height: 16px;
+                            horizontal-stretch: 0;
+                            enabled: root.answer-speak-ready && root.voice-available && !root.voice-muted;
+                            accessible-role: button;
+                            accessible-label: "Read answer aloud";
+                            accessible-action-default => { root.speak-answer(); }
+                            clicked => { root.speak-answer(); }
+                            Text {
+                                width: parent.width;
+                                height: parent.height;
+                                text: "🔊";
+                                color: root.answer-speaking ? #8bbcff : (parent.enabled ? #b4b4ae : #666660);
+                                font-size: 11px;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+                    StyledText {
+                        width: parent.width;
+                        height: self.preferred-height;
+                        text: root.rendered-answer;
+                        default-color: #efefec;
+                        default-font-size: 13px;
+                        link-color: #8bbcff;
+                        selectable: true;
+                    }
+                }
             }
         }
         if response-scroll.content-height > response-scroll.visible-height + 8px
@@ -1151,7 +1209,8 @@ export component AssistantWindow inherits Window {
                 VerticalLayout {
                     width: parent.width; spacing: 5px;
             ScrollView {
-                width: parent.width; height: 66px;
+                width: parent.width;
+                height: max(180px, root.height - (root.active-brain-id != "" ? 460px : 360px));
                 VerticalLayout {
                     width: parent.width;
                     spacing: 4px;
