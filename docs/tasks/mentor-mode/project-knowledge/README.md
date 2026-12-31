@@ -2,6 +2,8 @@
 
 **Status: source stack qualified in an isolated worktree.** The owner authorized execution on 2026-12-30. Boundaries 01–05 implement ready diagnostics, bounded docs, versioned source provenance, cited unverified project-fact refresh and owner controls; each has a receipt under [qualification](qualification/). The [integrated receipt](qualification/06-integrated.md) separates passing source/local-sandbox and disposable native evidence from open loaded-model, physical-device and installed gates. The owner-installed app still requires a second Terminal Diagnostics enable action and has no documentation map or document-backed architecture memories. The existing Mentor qualification remains partial; see [its latest closeout](../qualification/10-hands-off-closeout-2026-12-29.md).
 
+The [Space Factory live test](LIVE-SPACE-FACTORY-TEST.md) is prepared for an already loaded exact local model and a disposable source-built profile. It has not been run.
+
 The [orchestrator](ORCHESTRATOR.md) is the entry point for a separately authorized implementation run. This follow-up builds on the existing project registry, secure workspace reads, sandboxed diagnostics and one SQLite context engine per brain. It does not repeat or retroactively pass the original [Mentor 01–10 stack](../README.md), the learner's MVP 4.1 checkpoint, or open native/live gates.
 
 ## Owner-selected behavior
