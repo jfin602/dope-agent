@@ -294,6 +294,25 @@ pub fn ipc_action(request: Request) -> ExitCode {
             if let Some(root) = root {
                 println!("Root: {root}");
             }
+            if read_granted {
+                match crate::ipc::request_with_approval(&Request::TerminalStatus, &mut |_, _| {
+                    Ok(false)
+                }) {
+                    Ok(Response::TerminalStatus {
+                        brain: current,
+                        epoch: current_epoch,
+                        enabled,
+                        sandbox,
+                        ..
+                    }) if current == brain && current_epoch == epoch => {
+                        println!(
+                            "Terminal Diagnostics: {}; sandbox: {sandbox}",
+                            if enabled { "on" } else { "off" }
+                        );
+                    }
+                    _ => println!("Terminal Diagnostics: status changed; refresh project status"),
+                }
+            }
             ExitCode::SUCCESS
         }
 

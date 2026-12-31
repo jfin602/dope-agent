@@ -534,17 +534,12 @@ fn handle_project_request(
 
 fn terminal_status_response(config: &AgentConfig) -> Response {
     match config.brains.terminal_status() {
-        Ok((brain, epoch, root, enabled)) => Response::TerminalStatus {
+        Ok((brain, epoch, root, enabled, sandbox)) => Response::TerminalStatus {
             brain,
             epoch,
             root: root.and_then(|path| path.to_str().map(str::to_owned)),
             enabled,
-            sandbox: if enabled {
-                "checked at enable; rechecked per job"
-            } else {
-                "inactive"
-            }
-            .into(),
+            sandbox,
         },
         Err(error) => Response::Error {
             message: error.to_string(),
@@ -845,7 +840,8 @@ fn handle_client(
             }) => {
                 let result = (|| -> io::Result<Response> {
                     if enable {
-                        let (current, current_epoch, root, _) = config.brains.terminal_status()?;
+                        let (current, current_epoch, root, _, _) =
+                            config.brains.terminal_status()?;
                         if current != brain || current_epoch != epoch {
                             return Err(io::Error::new(
                                 io::ErrorKind::PermissionDenied,
@@ -896,7 +892,7 @@ fn handle_client(
                     project_confirmation(
                         &mut stream,
                         &format!(
-                            "Select project '{}' at {}? This grants bounded on-demand reads of regular files under this folder, including hidden files that may contain secrets. It does not grant terminal, writes or screen access",
+                            "Select project '{}' at {}? This grants bounded on-demand reads of regular files under this folder, including hidden files that may contain secrets. Terminal Diagnostics will be ready if its offline, read-only OS sandbox passes preflight; every exact command still needs separate approval. This does not grant writes or screen access",
                             project.name,
                             root.display(),
                         ),
@@ -3857,7 +3853,7 @@ mod tests {
     }
 
     #[test]
-    fn terminal_opt_in_is_separate_revocable_and_bound_to_project_epoch() {
+    fn terminal_is_ready_on_selection_and_recovery_enable_is_epoch_bound() {
         let temp = tempfile::tempdir().unwrap();
         let parent = temp.path().join(".config");
         fs::create_dir(&parent).unwrap();
@@ -3893,8 +3889,21 @@ mod tests {
         let brain = BrainId::Project(project.id.clone());
         assert!(matches!(
             server.request(&Request::TerminalStatus),
-            Response::TerminalStatus { enabled: false, .. }
+            Response::TerminalStatus { enabled: true, .. }
         ));
+        let revoked = server.request(&Request::TerminalChange {
+            brain: brain.clone(),
+            epoch,
+            enable: false,
+        });
+        let epoch = match revoked {
+            Response::TerminalStatus {
+                enabled: false,
+                epoch,
+                ..
+            } => epoch,
+            other => panic!("{other:?}"),
+        };
         let change = Request::TerminalChange {
             brain: brain.clone(),
             epoch,
@@ -4112,7 +4121,7 @@ mod tests {
     }
 
     #[test]
-    fn general_and_unopted_project_never_advertise_diagnostic() {
+    fn general_and_revoked_project_never_advertise_diagnostic() {
         let temp = tempfile::tempdir().unwrap();
         let parent = temp.path().join(".config");
         fs::create_dir(&parent).unwrap();
@@ -4161,8 +4170,20 @@ mod tests {
             &mut |_, _| Ok(true),
         )
         .unwrap();
-        let epoch = match selected {
+        let selected_epoch = match selected {
             Response::BrainStatus { epoch, .. } => epoch,
+            other => panic!("{other:?}"),
+        };
+        let epoch = match server.request(&Request::TerminalChange {
+            brain: BrainId::Project(project.id.clone()),
+            epoch: selected_epoch,
+            enable: false,
+        }) {
+            Response::TerminalStatus {
+                enabled: false,
+                epoch,
+                ..
+            } => epoch,
             other => panic!("{other:?}"),
         };
         assert!(matches!(

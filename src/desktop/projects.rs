@@ -87,6 +87,8 @@ fn apply_status(
             ui.invoke_voice_cancel();
         }
         ui.set_memory_rows(ModelRc::new(VecModel::<MemoryRow>::from(Vec::new())));
+        ui.set_project_terminal_enabled(false);
+        ui.set_project_terminal_sandbox("checking".into());
         ui.set_memory_busy(false);
         ui.set_memory_selected_id("".into());
         ui.set_memory_selected_revision("".into());
@@ -590,6 +592,9 @@ pub(super) fn wire(
                 let terminal_brain = if matches!(response, Ok(Response::TerminalStatus { .. })) {
                     Some(crate::ipc::request_with_approval(&Request::BrainStatus, &mut |_, _| Ok(false)))
                 } else { None };
+                let terminal_after_selection = if matches!(response, Ok(Response::BrainStatus { .. })) {
+                    Some(crate::ipc::request_with_approval(&Request::TerminalStatus, &mut |_, _| Ok(false)))
+                } else { None };
                 let _ = result_window.upgrade_in_event_loop(move |ui| {
                     if result_revision.load(Ordering::Acquire) != action_revision {
                         return;
@@ -612,6 +617,9 @@ pub(super) fn wire(
                         Ok(status @ Response::BrainStatus { .. }) => {
                             match apply_status(&ui, status, &result_turns, &result_memory) {
                                 Ok(()) => {
+                                    if let Some(Ok(terminal)) = terminal_after_selection {
+                                        apply_terminal_status(&ui, terminal);
+                                    }
                                     ui.set_projects_status("Project selection updated.".into());
                                     ui.set_projects_open(false);
                                 }

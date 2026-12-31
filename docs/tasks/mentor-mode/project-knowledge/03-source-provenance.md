@@ -2,7 +2,7 @@
 
 ## Outcome and Rust concept
 
-The selected project's existing `memory.db` can identify a documentation or authorized source-code revision and link later knowledge to it. When source bytes, root identity or availability change, dependent knowledge stops appearing in recall before refresh. This slice teaches transactional migrations and provenance: a derived record is useful only while its source remains current.
+The selected project's existing `memory.db` can identify a documentation source revision and link later knowledge to it. When source bytes, root identity or availability change, dependent knowledge stops appearing in recall before refresh. This slice teaches transactional migrations and provenance: a derived record is useful only while its source remains current.
 
 ## Read set and ownership
 
@@ -10,7 +10,7 @@ Require accepted [02](02-documentation-map.md). Read [CONTEXT.md](../../../CONTE
 
 ## Data and lifecycle contract
 
-- Extend the **same versioned context engine** with bounded project source metadata for docs and code: normalized relative path, confirmed project/root identity, content fingerprint, source revision, supporting span, observed/last-checked time, size/truncation and availability. No raw file body, second DB or general-brain source index. Source IDs and fact edges are brain-local.
+- Extend the **same versioned context engine** with bounded project source metadata: normalized relative path, confirmed project/root identity, content fingerprint, source revision, observed time, size/truncation and availability. No raw file body, second DB or general-brain source index. Source IDs and fact edges are brain-local.
 - Choose the smallest schema representation compatible with existing document IDs, evidence edges, FTS and correction/forget. Document the choice before editing. A known old schema migrates transactionally with count/content/ID validation and rollback; unknown or corrupt schemas fail closed. Use private backups in disposable migration fixtures and document safe real-profile backup steps for a later authorized install.
 - On changed bytes, missing file, re-link, source deletion or explicit forget, atomically mark dependent facts stale or remove them from eligible recall/FTS. Preserve inspectable provenance where allowed; owner correction remains distinguishable from the obsolete source claim. A hash of a bounded prefix must never imply full-file freshness when the source was truncated.
 - Recheck source/root identity before a fact enters prompt assembly and before a refresh commit. A stale queued model result, project switch, private turn or concurrent file replacement cannot revive old facts. Keep source metadata bounded and prune orphaned entries without losing active dependencies.

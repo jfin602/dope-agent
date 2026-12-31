@@ -75,6 +75,7 @@ struct SelectionState {
     project_engines: HashMap<String, Arc<Mutex<ContextEngine>>>,
     root_grant: Option<Arc<RootGrant>>,
     terminal_grant: Option<Arc<TerminalGrant>>,
+    terminal_state: String,
 }
 
 /// A terminal grant exists only in daemon RAM. Revocation is atomic so an
@@ -174,6 +175,7 @@ impl BrainRouter {
                 project_engines: HashMap::new(),
                 root_grant: None,
                 terminal_grant: None,
+                terminal_state: "inactive".into(),
             }),
         }))
     }
@@ -240,7 +242,9 @@ impl BrainRouter {
         ))
     }
 
-    pub(crate) fn terminal_status(&self) -> io::Result<(BrainId, u64, Option<PathBuf>, bool)> {
+    pub(crate) fn terminal_status(
+        &self,
+    ) -> io::Result<(BrainId, u64, Option<PathBuf>, bool, String)> {
         let state = self
             .state
             .lock()
@@ -256,6 +260,7 @@ impl BrainRouter {
                 .terminal_grant
                 .as_ref()
                 .is_some_and(|grant| !grant.revoked.load(Ordering::Acquire)),
+            state.terminal_state.clone(),
         ))
     }
 
@@ -305,6 +310,7 @@ impl BrainRouter {
             epoch: state.epoch,
             revoked: AtomicBool::new(false),
         }));
+        state.terminal_state = "checked at enable; rechecked per job".into();
         Ok(state.epoch)
     }
 
@@ -330,12 +336,22 @@ impl BrainRouter {
         if let Some(grant) = state.terminal_grant.take() {
             grant.revoked.store(true, Ordering::Release);
         }
+        state.terminal_state = "revoked".into();
         Ok(state.epoch)
     }
 
     /// Callers hold the registry mutation lock and complete the visible
     /// confirmation before invoking this atomic brain-and-grant transition.
     pub(crate) fn select_project(&self, registry: &Registry, id: &str) -> io::Result<u64> {
+        self.select_project_with_preflight(registry, id, terminal_sandbox::preflight)
+    }
+
+    fn select_project_with_preflight(
+        &self,
+        registry: &Registry,
+        id: &str,
+        preflight: impl FnOnce(&SandboxRoot) -> io::Result<()>,
+    ) -> io::Result<u64> {
         if self
             .state
             .lock()
@@ -357,6 +373,17 @@ impl BrainRouter {
         let database = registry.database_path(id)?;
         ContextEngine::check_current_at(&database)?;
         let engine = Arc::new(Mutex::new(ContextEngine::open_existing_at(&database)?));
+        // Prepare the exact terminal root before publishing either grant. A
+        // missing host sandbox leaves reads usable, but a changed root does not.
+        let terminal_root = SandboxRoot::open(&root_grant.root)?;
+        if terminal_root.identity() != root_grant.identity()? {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Project root changed during terminal preflight",
+            ));
+        }
+        let terminal_ready = preflight(&terminal_root);
+        root_grant.check_current()?;
         let mut state = self
             .state
             .lock()
@@ -367,12 +394,28 @@ impl BrainRouter {
                 "Current work is still settling",
             ));
         }
-        state.epoch = state
+        root_grant.check_current()?;
+        let next_epoch = state
             .epoch
             .checked_add(1)
             .ok_or_else(|| io::Error::other("Brain epoch exhausted"))?;
+        state.epoch = next_epoch;
         if let Some(grant) = state.terminal_grant.take() {
             grant.revoked.store(true, Ordering::Release);
+        }
+        match terminal_ready {
+            Ok(()) => {
+                state.terminal_grant = Some(Arc::new(TerminalGrant {
+                    root: terminal_root,
+                    brain: BrainId::Project(id.into()),
+                    epoch: next_epoch,
+                    revoked: AtomicBool::new(false),
+                }));
+                state.terminal_state = "checked at selection; rechecked per job".into();
+            }
+            Err(error) => {
+                state.terminal_state = format!("unavailable: {error}");
+            }
         }
         state.project_engines.insert(id.into(), engine);
         state.active = BrainId::Project(id.into());
@@ -399,6 +442,7 @@ impl BrainRouter {
         if let Some(grant) = state.terminal_grant.take() {
             grant.revoked.store(true, Ordering::Release);
         }
+        state.terminal_state = "inactive".into();
         state.active = BrainId::General;
         state.name = "Dope Agent".into();
         state.root_grant = None;
@@ -593,6 +637,29 @@ mod tests {
     }
 
     #[test]
+    fn missing_sandbox_keeps_project_reads_but_never_grants_diagnostics() {
+        let (_temp, registry, project, _other, router) = fixture();
+        let epoch = router
+            .select_project_with_preflight(&registry, &project.id, |_| {
+                Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "fixture sandbox missing",
+                ))
+            })
+            .unwrap();
+        let lease = router.admit().unwrap();
+        assert_eq!(lease.id, BrainId::Project(project.id));
+        assert_eq!(lease.epoch, epoch);
+        assert!(lease.root_grant.is_some());
+        assert!(lease.terminal_grant.is_none());
+        drop(lease);
+        let (_, status_epoch, _, enabled, reason) = router.terminal_status().unwrap();
+        assert_eq!(status_epoch, epoch);
+        assert!(!enabled);
+        assert!(reason.contains("fixture sandbox missing"));
+    }
+
+    #[test]
     fn selecting_v9_project_upgrades_only_its_brain() {
         let (_temp, registry, a, b, router) = fixture();
         let a_path = registry.database_path(&a.id).unwrap();
@@ -629,11 +696,8 @@ mod tests {
         use crate::tools::terminal_sandbox::{self, Diagnostic, SandboxRequest};
 
         let (_temp, registry, project, _other, router) = fixture();
-        router.select_project(&registry, &project.id).unwrap();
+        let epoch = router.select_project(&registry, &project.id).unwrap();
         let brain = BrainId::Project(project.id.clone());
-        let epoch = router
-            .enable_terminal(&brain, router.status().unwrap().2)
-            .unwrap();
         let lease = router.admit().unwrap();
         let grant = lease.terminal_grant.as_ref().unwrap();
         let cancelled = AtomicBool::new(false);
