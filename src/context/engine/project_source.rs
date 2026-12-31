@@ -10,7 +10,9 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use super::{ContextEngine, check_payload_budget, db_error, input, invalid, now_utc};
+use super::{
+    ContextEngine, check_payload_budget, db_error, delete_subtree, input, invalid, now_utc,
+};
 use crate::projects::{docs, selection::RootGrant};
 
 const MAX_SOURCES: i64 = 256;
@@ -35,6 +37,10 @@ pub(super) struct ProjectSource {
     /// An unchanged source never re-learns after its fact is forgotten.
     #[serde(default)]
     processed: bool,
+    /// Retain a minimal source fingerprint after owner-forgetting so the
+    /// unchanged file cannot silently recreate its deleted claims.
+    #[serde(default)]
+    pub(super) forgotten: bool,
 }
 
 pub(super) fn parse(encoded: &str) -> io::Result<ProjectSource> {
@@ -98,6 +104,7 @@ pub(super) fn validate_document(
         || (!item.available && (item.fingerprint.is_some() || item.size != 0 || item.truncated))
         || (item.truncated && item.fingerprint.is_some())
         || (item.processed && (!item.available || item.truncated))
+        || (item.forgotten && !item.processed)
         || item.fingerprint.as_ref().is_some_and(|value| {
             value.len() != 64
                 || !value
@@ -128,7 +135,11 @@ pub(super) fn validate_collection(connection: &Connection) -> io::Result<()> {
     let duplicate: i64 = connection
         .query_row("SELECT count(*) FROM (SELECT json_extract(payload, '$.project_id'), json_extract(payload, '$.relative_path') FROM documents WHERE kind = 'project_source' AND lifecycle = 'active' GROUP BY 1, 2 HAVING count(*) > 1)", [], |row| row.get(0))
         .map_err(db_error)?;
-    if total > MAX_SOURCES || active > MAX_ACTIVE || duplicate != 0 {
+    let forgotten_edges: i64 = connection.query_row(
+        "SELECT count(*) FROM documents s JOIN derived_edges e ON e.parent_id = s.id WHERE s.kind = 'project_source' AND json_extract(s.payload, '$.forgotten') = 1",
+        [], |row| row.get(0),
+    ).map_err(db_error)?;
+    if total > MAX_SOURCES || active > MAX_ACTIVE || duplicate != 0 || forgotten_edges != 0 {
         return Err(invalid(
             "Project source collection exceeds bound or has duplicates",
         ));
@@ -185,6 +196,7 @@ fn observed(root: &RootGrant, project_id: &str, path: &str) -> io::Result<Projec
         truncated: false,
         available: false,
         processed: false,
+        forgotten: false,
     };
     match docs::read_document(
         root,
@@ -275,10 +287,12 @@ impl ContextEngine {
             "SELECT id, revision, payload FROM documents WHERE kind = 'project_source' AND lifecycle = 'active' AND json_extract(payload, '$.project_id') = ?1 AND json_extract(payload, '$.relative_path') = ?2",
             params![project_id, path], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         ).optional().map_err(db_error)?;
-        if let Some((id, revision, encoded)) = &current
-            && same_content(&parse(encoded)?, &candidate)
-        {
-            return Ok(candidate.fingerprint.as_ref().map(|_| (*id, *revision)));
+        if let Some((id, revision, encoded)) = &current {
+            let stored = parse(encoded)?;
+            if same_content(&stored, &candidate) {
+                return Ok((candidate.fingerprint.is_some() && !stored.forgotten)
+                    .then_some((*id, *revision)));
+            }
         }
         // A second secure read detects replacements during source preparation.
         let checked = observed(root, project_id, path)?;
@@ -372,8 +386,9 @@ pub(super) fn pending(connection: &Connection, source_id: i64, revision: i64) ->
     Ok(row.is_some_and(|(actual, lifecycle, encoded)| {
         actual == revision
             && lifecycle == "active"
-            && parse(&encoded)
-                .is_ok_and(|source| !source.processed && source.available && !source.truncated)
+            && parse(&encoded).is_ok_and(|source| {
+                !source.processed && !source.forgotten && source.available && !source.truncated
+            })
     }))
 }
 
@@ -398,6 +413,38 @@ pub(super) fn mark_processed(
     Ok(())
 }
 
+/// Remove only claims descended from this source. Retaining a fingerprinted
+/// tombstone is necessary to honor the forget decision across daemon restarts.
+pub(super) fn forget_lineage(connection: &Connection, id: i64) -> io::Result<()> {
+    let encoded: String = connection.query_row(
+        "SELECT payload FROM documents WHERE id = ?1 AND kind = 'project_source' AND lifecycle = 'active'",
+        [id], |row| row.get(0),
+    ).map_err(db_error)?;
+    let mut source = parse(&encoded)?;
+    if !source.available || source.truncated {
+        return delete_subtree(connection, id);
+    }
+    let mut statement = connection
+        .prepare("SELECT child_id FROM derived_edges WHERE parent_id = ?1 ORDER BY child_id")
+        .map_err(db_error)?;
+    let children = statement
+        .query_map([id], |row| row.get::<_, i64>(0))
+        .map_err(db_error)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(db_error)?;
+    drop(statement);
+    for child in children {
+        delete_subtree(connection, child)?;
+    }
+    source.processed = true;
+    source.forgotten = true;
+    connection.execute(
+        "UPDATE documents SET payload = ?1, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?2",
+        params![serde_json::to_string(&source).map_err(io::Error::other)?, id],
+    ).map_err(db_error)?;
+    Ok(())
+}
+
 pub(crate) fn matches_excerpt(
     connection: &Connection,
     source_id: i64,
@@ -410,8 +457,9 @@ pub(crate) fn matches_excerpt(
     ).optional().map_err(db_error)?;
     Ok(encoded.is_some_and(|value| {
         parse(&value).is_ok_and(|source| {
-            source.fingerprint.as_deref()
-                == Some(format!("{:x}", Sha256::digest(excerpt.as_bytes())).as_str())
+            !source.forgotten
+                && source.fingerprint.as_deref()
+                    == Some(format!("{:x}", Sha256::digest(excerpt.as_bytes())).as_str())
         })
     }))
 }
@@ -441,9 +489,16 @@ pub(super) fn citation(
         |line| format!("{}:{line}", source.relative_path),
     );
     let fingerprint = source.fingerprint.as_deref().unwrap_or("unavailable");
+    let age_hours: i64 = connection
+        .query_row(
+            "SELECT max(0, cast((julianday('now') - julianday(?1)) * 24 AS INTEGER))",
+            [&source.observed_at],
+            |row| row.get(0),
+        )
+        .map_err(db_error)?;
     Ok(Some(format!(
-        "{location} observed={} sha256={fingerprint}",
-        source.observed_at
+        "{location} observed={} age={}h sha256={fingerprint}",
+        source.observed_at, age_hours
     )))
 }
 
@@ -452,7 +507,8 @@ pub(super) fn eligible(connection: &Connection, encoded: &str) -> io::Result<boo
     let root = Path::new(&source.root);
     // File freshness is checked by the caller before recall. This structural
     // gate also rejects unavailable and prefix-only source records.
-    Ok(source.available
+    Ok(!source.forgotten
+        && source.available
         && !source.truncated
         && source.fingerprint.is_some()
         && root.is_absolute()
@@ -478,7 +534,7 @@ pub(super) fn current_source(
         return Ok(false);
     }
     let stored = parse(&encoded)?;
-    if !stored.available || stored.truncated {
+    if stored.forgotten || !stored.available || stored.truncated {
         return Ok(false);
     }
     Ok(observed(root, &stored.project_id, &stored.relative_path)
@@ -568,6 +624,68 @@ mod tests {
         engine.forget(second.0).unwrap();
         assert!(engine.inspect_document(second_fact).is_err());
         assert!(engine.inspect_document(fact).is_ok());
+    }
+
+    #[test]
+    fn source_forget_removes_facts_and_suppresses_unchanged_relearning() {
+        let (temp, router, project_id) = project();
+        let path = temp.path().join("source/README.md");
+        fs::write(&path, "architecture uses one worker").unwrap();
+        let lease = router.admit().unwrap();
+        let root = lease.root_grant.as_ref().unwrap();
+        let mut engine = lease.engine.lock().unwrap();
+        let source = engine
+            .sync_project_document(root, &project_id, "README.md")
+            .unwrap()
+            .unwrap();
+        let epoch = engine.authority_epoch();
+        let fact = engine
+            .commit_project_fact(root, epoch, source, "architecture uses one worker")
+            .unwrap();
+        engine.forget_if_revision(source.0, source.1).unwrap();
+        assert!(engine.inspect_document(fact).is_err());
+        assert!(
+            engine
+                .inspect_document(source.0)
+                .unwrap()
+                .provenance
+                .contains("fingerprint retained")
+        );
+        assert_eq!(
+            engine
+                .sync_project_document(root, &project_id, "README.md")
+                .unwrap(),
+            None
+        );
+        assert!(
+            engine
+                .derived_recall("architecture worker", None)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(engine.forget_if_revision(source.0, source.1 + 1).is_err());
+        let database = temp
+            .path()
+            .join("home/dope-agent/projects")
+            .join(&project_id)
+            .join("memory.db");
+        let reopened = ContextEngine::open_existing_at(&database).unwrap();
+        assert!(
+            reopened
+                .inspect_document(source.0)
+                .unwrap()
+                .provenance
+                .contains("fingerprint retained")
+        );
+        assert!(reopened.project_fact_previews().unwrap().is_empty());
+        drop(reopened);
+        fs::write(&path, "architecture uses two workers").unwrap();
+        assert!(
+            engine
+                .sync_project_document(root, &project_id, "README.md")
+                .unwrap()
+                .is_some()
+        );
     }
 
     #[test]

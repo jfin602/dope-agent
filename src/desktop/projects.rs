@@ -89,6 +89,9 @@ fn apply_status(
         ui.set_memory_rows(ModelRc::new(VecModel::<MemoryRow>::from(Vec::new())));
         ui.set_project_terminal_enabled(false);
         ui.set_project_terminal_sandbox("checking".into());
+        ui.set_project_docs_summary("".into());
+        ui.set_project_knowledge_summary("".into());
+        ui.set_project_facts_summary("".into());
         ui.set_memory_busy(false);
         ui.set_memory_selected_id("".into());
         ui.set_memory_selected_revision("".into());
@@ -182,7 +185,77 @@ fn mark_status_unavailable(
     ui.set_brain_known(false);
     ui.set_project_terminal_enabled(false);
     ui.set_project_terminal_sandbox("unavailable".into());
+    ui.set_project_docs_summary("".into());
+    ui.set_project_knowledge_summary("".into());
+    ui.set_project_facts_summary("".into());
     ui.set_status(message.into());
+}
+
+fn apply_knowledge_status(ui: &AssistantWindow, response: Response) {
+    let Response::ProjectKnowledgeStatus {
+        brain,
+        epoch,
+        phase,
+        processed,
+        pending,
+        error,
+        facts,
+    } = response
+    else {
+        return;
+    };
+    if scope(ui).as_ref() != Some(&BrainScope { id: brain, epoch }) {
+        return;
+    }
+    let detail = error.map_or_else(String::new, |value| format!("; {value}"));
+    ui.set_project_knowledge_summary(
+        format!("Knowledge: {phase}; processed {processed}; pending {pending}{detail}").into(),
+    );
+    let lines = facts
+        .into_iter()
+        .map(|fact| {
+            format!(
+                "#{} {} · {} · {} · {}",
+                fact.id, fact.user_preview, fact.uncertainty, fact.created_at, fact.provenance,
+            )
+        })
+        .collect::<Vec<_>>();
+    ui.set_project_facts_summary(if lines.is_empty() {
+        "No current source-backed facts. Open Memory to inspect records.".into()
+    } else {
+        lines.join("\n").into()
+    });
+}
+
+fn apply_docs(ui: &AssistantWindow, response: Response) {
+    if let Response::ProjectDocs {
+        brain,
+        epoch,
+        entries,
+        unavailable,
+        skipped,
+        truncated,
+    } = response
+        && scope(ui).as_ref() == Some(&BrainScope { id: brain, epoch })
+    {
+        let names = entries
+            .iter()
+            .map(|entry| entry.path.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        ui.set_project_docs_summary(
+            format!(
+                "Docs: {} found ({names}); {unavailable} unavailable; {skipped} skipped; {}",
+                entries.len(),
+                if truncated {
+                    "partial coverage"
+                } else {
+                    "bounded coverage"
+                },
+            )
+            .into(),
+        );
+    }
 }
 
 fn refresh_status(
@@ -196,6 +269,7 @@ fn refresh_status(
         return;
     }
     let captured = revision.load(Ordering::Acquire);
+    let projects_open = window.upgrade().is_some_and(|ui| ui.get_projects_open());
     let result_window = window.clone();
     let worker_busy = busy.clone();
     let spawn = std::thread::Builder::new()
@@ -205,6 +279,20 @@ fn refresh_status(
                 crate::ipc::request_with_approval(&Request::BrainStatus, &mut |_, _| Ok(false));
             let terminal =
                 crate::ipc::request_with_approval(&Request::TerminalStatus, &mut |_, _| Ok(false));
+            let knowledge = match &result {
+                Ok(Response::BrainStatus {
+                    brain: BrainId::Project(id),
+                    epoch,
+                    ..
+                }) if projects_open => Some(crate::ipc::request_with_approval(
+                    &Request::ProjectKnowledgeStatus {
+                        brain: BrainId::Project(id.clone()),
+                        epoch: *epoch,
+                    },
+                    &mut |_, _| Ok(false),
+                )),
+                _ => None,
+            };
             let callback_busy = worker_busy.clone();
             if result_window
                 .upgrade_in_event_loop(move |ui| {
@@ -223,6 +311,20 @@ fn refresh_status(
                                 );
                             } else if let Ok(terminal) = terminal {
                                 apply_terminal_status(&ui, terminal);
+                                match knowledge {
+                                    Some(Ok(Response::Error { message }))
+                                        if !ui.get_active_brain_id().is_empty() =>
+                                    {
+                                        ui.set_project_knowledge_summary(
+                                            format!("Knowledge unavailable: {message}").into(),
+                                        )
+                                    }
+                                    Some(Ok(knowledge)) => apply_knowledge_status(&ui, knowledge),
+                                    Some(Err(error)) => ui.set_project_knowledge_summary(
+                                        format!("Knowledge unavailable: {error}").into(),
+                                    ),
+                                    None => {}
+                                }
                             } else {
                                 apply_terminal_status(
                                     &ui,
@@ -368,6 +470,17 @@ fn request_for_action(ui: &AssistantWindow, action: &str) -> io::Result<Request>
                 enable: action == "terminal_on",
             }
         }
+        "refresh_knowledge" => {
+            let selected =
+                scope(ui).ok_or_else(|| io::Error::other("Project status unavailable"))?;
+            if !matches!(&selected.id, BrainId::Project(_)) {
+                return Err(io::Error::other("Select a project first"));
+            }
+            Request::ProjectKnowledgeRefresh {
+                brain: selected.id,
+                epoch: selected.epoch,
+            }
+        }
         _ => {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -452,18 +565,54 @@ pub(super) fn wire(
         }
         ui.set_projects_busy(true);
         ui.set_projects_status("".into());
+        let expected_scope = scope(&ui);
         let result_window = list_window.clone();
         let result = std::thread::Builder::new()
             .name("desktop-project-list".into())
             .spawn(move || {
                 let result = fetch_projects();
+                let docs = expected_scope.as_ref().and_then(|selected| {
+                    matches!(&selected.id, BrainId::Project(_)).then(|| {
+                        crate::ipc::request_with_approval(
+                            &Request::ProjectDocs {
+                                brain: selected.id.clone(),
+                                epoch: selected.epoch,
+                            },
+                            &mut |_, _| Ok(false),
+                        )
+                    })
+                });
                 let _ = result_window.upgrade_in_event_loop(move |ui| {
                     ui.set_projects_busy(false);
                     if !ui.get_projects_open() {
                         return;
                     }
                     match result {
-                        Ok((entries, invalid)) => show_projects(&ui, entries, invalid),
+                        Ok((entries, invalid)) => {
+                            show_projects(&ui, entries, invalid);
+                            match docs {
+                                Some(Ok(Response::Error { message }))
+                                    if expected_scope
+                                        .as_ref()
+                                        .is_some_and(|scope| same_scope(&ui, scope)) =>
+                                {
+                                    ui.set_project_docs_summary(
+                                        format!("Docs unavailable: {message}").into(),
+                                    )
+                                }
+                                Some(Ok(docs)) => apply_docs(&ui, docs),
+                                Some(Err(error))
+                                    if expected_scope
+                                        .as_ref()
+                                        .is_some_and(|scope| same_scope(&ui, scope)) =>
+                                {
+                                    ui.set_project_docs_summary(
+                                        format!("Docs unavailable: {error}").into(),
+                                    )
+                                }
+                                _ => {}
+                            }
+                        }
                         Err(error) => {
                             ui.set_projects_status(format!("Projects unavailable: {error}").into())
                         }
@@ -606,6 +755,12 @@ pub(super) fn wire(
                         return;
                     }
                     match response {
+                        Ok(Response::ProjectKnowledgeRefreshQueued { brain, epoch, .. }) => {
+                            if scope(&ui).as_ref() == Some(&BrainScope { id: brain, epoch }) {
+                                ui.set_project_knowledge_summary("Knowledge: refresh queued".into());
+                                ui.set_projects_status("Project knowledge refresh queued.".into());
+                            }
+                        }
                         Ok(terminal @ Response::TerminalStatus { .. }) => {
                             if let Some(Ok(brain)) = terminal_brain {
                                 if apply_status(&ui, brain, &result_turns, &result_memory).is_ok() {

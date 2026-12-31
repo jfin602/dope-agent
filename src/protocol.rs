@@ -51,6 +51,14 @@ pub enum Request {
         brain: BrainId,
         epoch: u64,
     },
+    ProjectKnowledgeStatus {
+        brain: BrainId,
+        epoch: u64,
+    },
+    ProjectKnowledgeRefresh {
+        brain: BrainId,
+        epoch: u64,
+    },
     /// Selection requires an exact confirmation of the canonical project root.
     ProjectSelect {
         id: String,
@@ -206,6 +214,7 @@ pub enum Request {
         brain: BrainId,
         epoch: u64,
         id: i64,
+        expected_revision: i64,
     },
     MemoryDormantDelete {
         id: i64,
@@ -326,6 +335,20 @@ pub enum Response {
         unavailable: usize,
         skipped: usize,
         truncated: bool,
+    },
+    ProjectKnowledgeStatus {
+        brain: BrainId,
+        epoch: u64,
+        phase: String,
+        processed: usize,
+        pending: usize,
+        error: Option<String>,
+        facts: Vec<MemoryEntry>,
+    },
+    ProjectKnowledgeRefreshQueued {
+        brain: BrainId,
+        epoch: u64,
+        generation: u64,
     },
     Uptime {
         seconds: u64,

@@ -365,6 +365,38 @@ pub fn ipc_action(request: Request) -> ExitCode {
             ExitCode::SUCCESS
         }
 
+        Ok(Response::ProjectKnowledgeStatus {
+            brain,
+            epoch,
+            phase,
+            processed,
+            pending,
+            error,
+            facts,
+        }) => {
+            println!(
+                "Project knowledge for {brain:?}, epoch {epoch}: {phase}; processed {processed}; pending {pending}"
+            );
+            if let Some(error) = error {
+                println!("Refresh error: {error}");
+            }
+            for fact in facts {
+                println!(
+                    "  #{} r{} {} [{}] {}",
+                    fact.id, fact.revision, fact.user_preview, fact.uncertainty, fact.provenance
+                );
+            }
+            ExitCode::SUCCESS
+        }
+        Ok(Response::ProjectKnowledgeRefreshQueued {
+            brain,
+            epoch,
+            generation,
+        }) => {
+            println!("Refresh queued for {brain:?}, epoch {epoch}, generation {generation}.");
+            ExitCode::SUCCESS
+        }
+
         Ok(Response::ScopedMemoryPage {
             brain,
             epoch,

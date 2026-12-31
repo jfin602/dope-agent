@@ -848,6 +848,30 @@ impl ContextEngine {
         self.owner_document(row)
     }
 
+    /// Return only active claims with an active project-document parent. The
+    /// ordinary Memory page remains the full inspection and correction view.
+    pub(crate) fn project_fact_previews(&self) -> io::Result<Vec<MemoryDocument>> {
+        self.ensure_private()?;
+        let mut statement = self
+            .connection
+            .prepare(
+                "SELECT d.id FROM documents d JOIN derived_edges e ON e.child_id = d.id \
+             JOIN documents s ON s.id = e.parent_id WHERE d.kind = 'knowledge' \
+             AND d.lifecycle = 'active' AND s.kind = 'project_source' \
+             AND s.lifecycle = 'active' ORDER BY d.id DESC LIMIT 6",
+            )
+            .map_err(db_error)?;
+        let ids = statement
+            .query_map([], |row| row.get::<_, i64>(0))
+            .map_err(db_error)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(db_error)?;
+        drop(statement);
+        ids.into_iter()
+            .map(|id| self.inspect_document(id))
+            .collect()
+    }
+
     fn owner_page(
         &self,
         before_id: Option<i64>,
@@ -943,9 +967,23 @@ impl ContextEngine {
                     String::new(),
                     None,
                     "project_document",
-                    "source_metadata".into(),
+                    if source.forgotten {
+                        "forgotten_source"
+                    } else {
+                        "source_metadata"
+                    }
+                    .into(),
                     "normal".into(),
-                    format!("Source revision {} at {}", row.revision, source.observed_at),
+                    format!(
+                        "Source revision {} at {}; {}",
+                        row.revision,
+                        source.observed_at,
+                        if source.forgotten {
+                            "facts removed; fingerprint retained to prevent unchanged re-learning"
+                        } else {
+                            "source metadata only"
+                        }
+                    ),
                 )
             }
             "observation" | "episode" | "knowledge" | "task" => {
@@ -1000,10 +1038,34 @@ impl ContextEngine {
                 "Context document not found",
             ));
         }
-        delete_subtree(&transaction, id)?;
+        let (kind, lifecycle): (String, String) = transaction
+            .query_row(
+                "SELECT kind, lifecycle FROM documents WHERE id = ?1",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .map_err(db_error)?;
+        if kind == "project_source" && lifecycle == "active" {
+            project_source::forget_lineage(&transaction, id)?;
+        } else {
+            delete_subtree(&transaction, id)?;
+        }
         transaction.commit().map_err(db_error)?;
         self.authority_epoch = next_epoch;
         Ok(())
+    }
+
+    /// A scoped owner action carries the revision shown in Memory. The same
+    /// engine lock covers this check and the mutation, including approval lag.
+    pub(crate) fn forget_if_revision(&mut self, id: i64, expected_revision: i64) -> io::Result<()> {
+        let actual = self.inspect_document(id)?.revision;
+        if expected_revision <= 0 || actual != expected_revision {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Memory revision changed; inspect the record again",
+            ));
+        }
+        self.forget(id)
     }
 }
 

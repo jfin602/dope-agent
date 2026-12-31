@@ -381,20 +381,31 @@ fn main() -> ExitCode {
                         query,
                     })
                 }
-                [area, action, raw_id]
-                    if area == "memory" && matches!(action.as_str(), "inspect" | "delete") =>
-                {
+                [area, action, raw_id] if area == "memory" && action == "inspect" => {
                     match raw_id.parse::<i64>() {
-                        Ok(id) if id > 0 && action == "inspect" => {
-                            commands::project_scoped_action(|brain, epoch| {
-                                Request::MemoryInspectScoped { brain, epoch, id }
-                            })
-                        }
                         Ok(id) if id > 0 => commands::project_scoped_action(|brain, epoch| {
-                            Request::MemoryDeleteScoped { brain, epoch, id }
+                            Request::MemoryInspectScoped { brain, epoch, id }
                         }),
                         _ => {
                             eprintln!("Memory ID must be a positive integer.");
+                            ExitCode::FAILURE
+                        }
+                    }
+                }
+                [area, action, raw_id, raw_revision] if area == "memory" && action == "delete" => {
+                    match (raw_id.parse::<i64>(), raw_revision.parse::<i64>()) {
+                        (Ok(id), Ok(expected_revision)) if id > 0 && expected_revision > 0 => {
+                            commands::project_scoped_action(|brain, epoch| {
+                                Request::MemoryDeleteScoped {
+                                    brain,
+                                    epoch,
+                                    id,
+                                    expected_revision,
+                                }
+                            })
+                        }
+                        _ => {
+                            eprintln!("Memory ID and revision must be positive integers.");
                             ExitCode::FAILURE
                         }
                     }
@@ -462,6 +473,16 @@ fn main() -> ExitCode {
                 [action] if action == "docs" => commands::project_scoped_action(|brain, epoch| {
                     Request::ProjectDocs { brain, epoch }
                 }),
+                [action] if action == "knowledge" => {
+                    commands::project_scoped_action(|brain, epoch| {
+                        Request::ProjectKnowledgeStatus { brain, epoch }
+                    })
+                }
+                [action] if action == "refresh" => {
+                    commands::project_scoped_action(|brain, epoch| {
+                        Request::ProjectKnowledgeRefresh { brain, epoch }
+                    })
+                }
                 [group, action] if group == "terminal" && action == "status" => {
                     commands::ipc_action(Request::TerminalStatus)
                 }
@@ -523,7 +544,7 @@ fn main() -> ExitCode {
                 }
                 _ => {
                     eprintln!(
-                        "Usage: dope-agent project status | terminal status|enable|revoke | list [after-id] | select <id> | general | create <name> <absolute-root> | create-new <name> <absolute-parent> <folder> | rename <id> <name> | relink <id> <absolute-root> | unregister <id> | restore <id> | delete-brain <inactive-id> | memory list|search|inspect|correct|delete ... | learn <objective|exercise|hint|attempt|unresolved|preference|checkpoint> <source-id> <revision> <note>"
+                        "Usage: dope-agent project status | docs | knowledge | refresh | terminal status|enable|revoke | list [after-id] | select <id> | general | create <name> <absolute-root> | create-new <name> <absolute-parent> <folder> | rename <id> <name> | relink <id> <absolute-root> | unregister <id> | restore <id> | delete-brain <inactive-id> | memory list|search|inspect|correct ... | memory delete <id> <revision> | learn <objective|exercise|hint|attempt|unresolved|preference|checkpoint> <source-id> <revision> <note>"
                     );
                     ExitCode::FAILURE
                 }

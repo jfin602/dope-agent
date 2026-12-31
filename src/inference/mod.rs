@@ -221,7 +221,7 @@ fn memory_entry(
         kind: document.kind,
         uncertainty: document.uncertainty,
         scope: document.scope,
-        provenance: preview(&document.provenance, if full { 1024 } else { 48 }),
+        provenance: preview(&document.provenance, if full { 1024 } else { 160 }),
         storage_consent: consent.into(),
     }
 }
@@ -404,6 +404,40 @@ pub(crate) fn memory_delete_at(
 
 pub(crate) fn memory_delete(config: &AgentConfig, id: i64) -> io::Result<Response> {
     memory_delete_at(config, id, false)
+}
+
+pub(crate) fn memory_delete_scoped(
+    config: &AgentConfig,
+    id: i64,
+    expected_revision: i64,
+) -> io::Result<Response> {
+    let _emission = config
+        .emission_fence
+        .lock()
+        .map_err(|_| io::Error::other("Answer emission state poisoned"))?;
+    with_owner_engine(config, false, |engine| {
+        engine.forget_if_revision(id, expected_revision)
+    })?;
+    Ok(Response::MemoryDeleted { id })
+}
+
+/// One short, bounded owner preview. The project lease and root check are
+/// performed by IPC before this reads the selected physical project brain.
+pub(crate) fn project_fact_previews(
+    config: &AgentConfig,
+) -> io::Result<Vec<crate::protocol::MemoryEntry>> {
+    let documents = with_owner_engine(config, false, |engine| engine.project_fact_previews())?;
+    Ok(documents
+        .into_iter()
+        .map(|document| {
+            // A maximum-length relative path, observed time and fingerprint
+            // must remain visible together in the compact Projects preview.
+            let provenance = preview(&document.provenance, 320);
+            let mut entry = memory_entry(document, "project brain", false);
+            entry.provenance = provenance;
+            entry
+        })
+        .collect())
 }
 
 pub(crate) fn memory_clear(config: &AgentConfig) -> io::Result<Response> {

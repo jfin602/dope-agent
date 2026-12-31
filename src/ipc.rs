@@ -587,6 +587,7 @@ fn handle_client(
             | Request::BrainStatus
             | Request::TerminalStatus
             | Request::ProjectDocs { .. }
+            | Request::ProjectKnowledgeRefresh { .. }
             | Request::TerminalChange { .. })
     );
     let brain_lease = if line.ends_with(b"\n") && !management && decoded.is_ok() {
@@ -776,6 +777,31 @@ fn handle_client(
         }
     }
     let config = Arc::new(selected_config);
+    if let Some(lease) = &brain_lease
+        && let Some(root) = &lease.root_grant
+        && matches!(
+            decoded.as_ref(),
+            Ok(Request::MemoryListScoped { .. }
+                | Request::MemorySearchScoped { .. }
+                | Request::MemoryInspectScoped { .. }
+                | Request::MemoryCorrectScoped { .. }
+                | Request::MemoryDeleteScoped { .. })
+        )
+    {
+        let freshness = lease
+            .engine
+            .lock()
+            .map_err(|_| io::Error::other("Context engine lock poisoned"))?
+            .recheck_project_sources(root);
+        if let Err(error) = freshness {
+            return write_response(
+                &mut stream,
+                &Response::Error {
+                    message: format!("Project source freshness unavailable: {error}"),
+                },
+            );
+        }
+    }
     let mut ask_delivery_epoch = None;
     let response = if !line.ends_with(b"\n") || line.len() > MAX_FRAME_BYTES {
         Response::Error {
@@ -905,6 +931,79 @@ fn handle_client(
                 result.unwrap_or_else(|error| Response::Error {
                     message: error.to_string(),
                 })
+            }
+
+            Ok(Request::ProjectKnowledgeStatus { brain, epoch }) => {
+                let result = (|| -> io::Result<Response> {
+                    let lease = brain_lease
+                        .as_ref()
+                        .ok_or_else(|| io::Error::other("Project scope unavailable"))?;
+                    if lease.id != brain
+                        || lease.epoch != epoch
+                        || !matches!(brain, BrainId::Project(_))
+                    {
+                        return Err(io::Error::other(
+                            "Project scope changed; refresh the selected brain",
+                        ));
+                    }
+                    let root = lease
+                        .root_grant
+                        .as_ref()
+                        .ok_or_else(|| io::Error::other("Project root unavailable"))?;
+                    config
+                        .engine
+                        .lock()
+                        .map_err(|_| io::Error::other("Context engine lock poisoned"))?
+                        .recheck_project_sources(root)?;
+                    let (active, current_epoch, status) = config.brains.refresh_status()?;
+                    if active != brain || current_epoch != epoch {
+                        return Err(io::Error::other("Project scope changed"));
+                    }
+                    let mut response = Response::ProjectKnowledgeStatus {
+                        brain,
+                        epoch,
+                        phase: status.phase,
+                        processed: status.processed,
+                        pending: status.pending,
+                        error: status
+                            .error
+                            .map(|message| message.chars().take(256).collect()),
+                        facts: crate::inference::project_fact_previews(&config)?,
+                    };
+                    // Do not split a citation or claim at the IPC frame
+                    // boundary. The full entry remains available in Memory.
+                    while serde_json::to_vec(&response)
+                        .map_err(io::Error::other)?
+                        .len()
+                        >= MAX_FRAME_BYTES
+                    {
+                        if let Response::ProjectKnowledgeStatus { facts, .. } = &mut response
+                            && facts.pop().is_some()
+                        {
+                            continue;
+                        }
+                        return Err(io::Error::other(
+                            "Project knowledge status exceeds IPC limit",
+                        ));
+                    }
+                    Ok(response)
+                })();
+                result.unwrap_or_else(|error| Response::Error {
+                    message: error.to_string(),
+                })
+            }
+
+            Ok(Request::ProjectKnowledgeRefresh { brain, epoch }) => {
+                match config.brains.queue_project_refresh(&brain, epoch) {
+                    Ok(generation) => Response::ProjectKnowledgeRefreshQueued {
+                        brain,
+                        epoch,
+                        generation,
+                    },
+                    Err(error) => Response::Error {
+                        message: error.to_string(),
+                    },
+                }
             }
 
             Ok(Request::ProjectSelect { id }) => {
@@ -1668,7 +1767,12 @@ fn handle_client(
                 }
             }
 
-            Ok(Request::MemoryDeleteScoped { brain, epoch, id }) => {
+            Ok(Request::MemoryDeleteScoped {
+                brain,
+                epoch,
+                id,
+                expected_revision,
+            }) => {
                 if id <= 0 {
                     Response::Error {
                         message: "Memory ID must be positive".into(),
@@ -1685,7 +1789,11 @@ fn handle_client(
                         "Forget context document #{id} in {brain:?} at scope epoch {epoch}"
                     );
                     match approval(&mut stream, &summary) {
-                        Ok(true) => match crate::inference::memory_delete(&config, id) {
+                        Ok(true) => match crate::inference::memory_delete_scoped(
+                            &config,
+                            id,
+                            expected_revision,
+                        ) {
                             Ok(Response::MemoryDeleted { id }) => {
                                 Response::ScopedMemoryDeleted { brain, epoch, id }
                             }
@@ -3571,6 +3679,7 @@ mod tests {
                 brain: BrainId::Project(b.id.clone()),
                 epoch: epoch_a,
                 id: a_id,
+                expected_revision: 1,
             }),
             Response::Error { .. }
         ));
@@ -3585,6 +3694,7 @@ mod tests {
                 brain: BrainId::Project(a.id.clone()),
                 epoch: epoch_a,
                 id: a_id,
+                expected_revision: 1,
             },
             &server.socket.path,
             &mut |_, _| panic!("Stale scope must not request approval"),
@@ -3775,11 +3885,32 @@ mod tests {
             }),
             Response::Error { .. }
         ));
+        let stale_revision = request_at_with_approval(
+            &Request::MemoryDeleteScoped {
+                brain: a_brain.clone(),
+                epoch: epoch_a,
+                id: corrected_id,
+                expected_revision: 1,
+            },
+            &server.socket.path,
+            &mut |_, _| Ok(true),
+        )
+        .unwrap();
+        assert!(matches!(stale_revision, Response::Error { .. }));
+        assert!(matches!(
+            server.request(&Request::MemoryInspectScoped {
+                brain: a_brain.clone(),
+                epoch: epoch_a,
+                id: corrected_id,
+            }),
+            Response::ScopedMemoryDetail { .. }
+        ));
         let forgotten = request_at_with_approval(
             &Request::MemoryDeleteScoped {
                 brain: a_brain.clone(),
                 epoch: epoch_a,
                 id: corrected_id,
+                expected_revision: 2,
             },
             &server.socket.path,
             &mut |_, _| Ok(true),
@@ -3930,6 +4061,16 @@ mod tests {
             matches!(&a_map, Response::ProjectDocs { entries, .. } if entries.len() == 1 && entries[0].path == "README.md")
         );
         assert!(!format!("{a_map:?}").contains("A_SOURCE_ONLY_BODY"));
+        assert!(matches!(server.request(&Request::ProjectKnowledgeStatus {
+            brain: BrainId::Project(a.id.clone()), epoch: epoch_a,
+        }), Response::ProjectKnowledgeStatus { facts, .. } if facts.is_empty()));
+        assert!(matches!(
+            server.request(&Request::ProjectKnowledgeRefresh {
+                brain: BrainId::Project(a.id.clone()),
+                epoch: epoch_a,
+            }),
+            Response::ProjectKnowledgeRefreshQueued { .. }
+        ));
         let selected_b = request_at_with_approval(
             &Request::ProjectSelect { id: b.id.clone() },
             &server.socket.path,
@@ -3942,6 +4083,20 @@ mod tests {
         };
         assert!(matches!(
             server.request(&Request::ProjectDocs {
+                brain: BrainId::Project(a.id.clone()),
+                epoch: epoch_a,
+            }),
+            Response::Error { .. }
+        ));
+        assert!(matches!(
+            server.request(&Request::ProjectKnowledgeRefresh {
+                brain: BrainId::Project(a.id.clone()),
+                epoch: epoch_a,
+            }),
+            Response::Error { .. }
+        ));
+        assert!(matches!(
+            server.request(&Request::ProjectKnowledgeStatus {
                 brain: BrainId::Project(a.id.clone()),
                 epoch: epoch_a,
             }),

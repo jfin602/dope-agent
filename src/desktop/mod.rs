@@ -254,6 +254,9 @@ fn delete_memory_row(
         return;
     };
     let request_id = generation.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+    let source_lineage = window
+        .upgrade()
+        .is_some_and(|ui| ui.get_memory_selected_kind() == "project_source");
     let dormant = matches!(scope.id, BrainId::General)
         && window.upgrade().is_some_and(|ui| ui.get_memory_dormant());
     if let Some(ui) = window.upgrade() {
@@ -270,7 +273,7 @@ fn delete_memory_row(
             let request = if dormant {
                 Request::MemoryDormantDelete { id }
             } else {
-                Request::MemoryDeleteScoped { brain: scope.id.clone(), epoch: scope.epoch, id }
+                Request::MemoryDeleteScoped { brain: scope.id.clone(), epoch: scope.epoch, id, expected_revision: revision }
             };
             let expected = if dormant {
                 format!("Forget dormant context document #{id}")
@@ -331,10 +334,11 @@ fn delete_memory_row(
                                         .map_or_else(String::new, |next| next.to_string())
                                         .into(),
                                 );
-                                ui.set_memory_status(
+                                ui.set_memory_status(if source_lineage {
+                                    format!("Removed facts from source #{id}; retained its fingerprint to prevent unchanged re-learning.")
+                                } else {
                                     format!("Forgot document #{id}; backups may retain old bytes.")
-                                        .into(),
-                                );
+                                }.into());
                             }
                             _ => ui.set_memory_status(
                                 format!("Deleted #{id}, but could not refresh the list.").into(),
