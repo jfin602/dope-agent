@@ -19,6 +19,7 @@ use crate::voice_playback;
 mod acknowledgement;
 mod activation;
 mod answer_display;
+mod chats;
 mod hotkey;
 mod projects;
 mod settings;
@@ -1017,6 +1018,7 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
     let memory_generation = Arc::new(AtomicU64::new(0));
     let _project_status_timer =
         projects::wire(&window, generation.clone(), memory_generation.clone());
+    let _chat_status_timer = chats::wire(&window);
     let pending = Arc::new(Mutex::new(None::<mpsc::Sender<bool>>));
     let voice_state = Arc::new(Mutex::new(VoiceState::new()));
     let voice_capture = Rc::new(RefCell::new(None::<(u64, Capture)>));
@@ -1806,6 +1808,26 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
         let selected_model = ui.get_selected_model().to_string();
         let configured_model = ui.get_configured_model().to_string();
         let private = ui.get_private_next();
+        let references = if ui.get_chat_reference_id().is_empty() {
+            Vec::new()
+        } else {
+            let (Ok(exchange_id), Ok(revision)) = (
+                ui.get_chat_reference_id().parse::<i64>(),
+                ui.get_chat_reference_revision().parse::<i64>(),
+            ) else {
+                ui.set_status("Selected chat reference is stale; choose the turn again.".into());
+                return;
+            };
+            vec![crate::protocol::ChatTurnRef {
+                chat_id: ui.get_chat_reference_chat_id().to_string(),
+                exchange_id,
+                revision,
+            }]
+        };
+        if private && !references.is_empty() {
+            ui.set_status("A private chat cannot attach a saved turn.".into());
+            return;
+        }
         let model_override = !selected_model.trim().is_empty() && selected_model != configured_model;
         if matches!(scope.id, BrainId::Project(_))
             && (!read_path.is_empty() || !write_path.is_empty() || !image_path.is_empty() || model_override)
@@ -1828,7 +1850,9 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         };
-        ui.set_private_next(false);
+        ui.set_chat_reference_id("".into());
+        ui.set_chat_reference_chat_id("".into());
+        ui.set_chat_reference_revision("".into());
         ui.set_read_path("".into());
         ui.set_write_path("".into());
         ui.set_image_path("".into());
@@ -1916,7 +1940,7 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
                     Request::ScopedAskStream {
                         brain: scope.id.clone(),
                         epoch: scope.epoch,
-                        chat: chat.clone(), turn_key: turn_key.clone(), references: Vec::new(),
+                        chat: chat.clone(), turn_key: turn_key.clone(), references: references.clone(),
                         turn_id: request_id,
                         prompt,
                         read_path,
@@ -1929,7 +1953,7 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
                     Request::ScopedAsk {
                         brain: scope.id.clone(),
                         epoch: scope.epoch,
-                        chat, turn_key, references: Vec::new(),
+                        chat, turn_key, references,
                         prompt,
                         read_path,
                         write_path,

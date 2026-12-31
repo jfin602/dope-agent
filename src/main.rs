@@ -224,6 +224,8 @@ fn main() -> ExitCode {
             }
         }
 
+        Some("chat") => commands::chat_action(&env::args().skip(2).collect::<Vec<_>>()),
+
         Some("memory") => {
             let args: Vec<String> = env::args().skip(2).collect();
             match args.as_slice() {

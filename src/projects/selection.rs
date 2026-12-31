@@ -474,6 +474,67 @@ impl BrainRouter {
         })
     }
 
+    pub(crate) fn rename_chat(
+        &self,
+        brain: &BrainId,
+        brain_epoch: u64,
+        chat_id: &str,
+        expected_chat_epoch: i64,
+        title: &str,
+    ) -> io::Result<(ChatSummary, i64, u64, ChatUsage)> {
+        self.change_chat(brain, brain_epoch, |engine| {
+            engine.rename_active_chat(chat_id, expected_chat_epoch, title)
+        })
+    }
+
+    pub(crate) fn archive_chat(
+        &self,
+        brain: &BrainId,
+        brain_epoch: u64,
+        chat_id: &str,
+        expected_chat_epoch: i64,
+        archived: bool,
+    ) -> io::Result<(ChatSummary, i64, u64, ChatUsage)> {
+        self.change_chat(brain, brain_epoch, |engine| {
+            engine.archive_active_chat(chat_id, expected_chat_epoch, archived)?;
+            Ok(())
+        })
+    }
+
+    pub(crate) fn set_chat_saved_memory(
+        &self,
+        brain: &BrainId,
+        brain_epoch: u64,
+        chat_id: &str,
+        expected_chat_epoch: i64,
+        enabled: bool,
+    ) -> io::Result<(ChatSummary, i64, u64, ChatUsage)> {
+        self.change_chat(brain, brain_epoch, |engine| {
+            let (active, _) = engine.active_chat()?;
+            if active.id != chat_id {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "Chat selection changed; refresh and retry",
+                ));
+            }
+            engine.set_active_saved_memory(expected_chat_epoch, enabled)?;
+            Ok(())
+        })
+    }
+
+    pub(crate) fn clear_chat_context(
+        &self,
+        brain: &BrainId,
+        brain_epoch: u64,
+        chat_id: &str,
+        expected_chat_epoch: i64,
+    ) -> io::Result<(ChatSummary, i64, u64, ChatUsage)> {
+        self.change_chat(brain, brain_epoch, |engine| {
+            engine.clear_active_chat_context(chat_id, expected_chat_epoch)?;
+            Ok(())
+        })
+    }
+
     fn change_chat(
         &self,
         brain: &BrainId,

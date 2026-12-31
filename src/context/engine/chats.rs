@@ -466,6 +466,145 @@ impl ContextEngine {
         Ok(chats)
     }
 
+    /// A cursor pages the bounded chat list in its visible order. Search
+    /// matches titles or eligible transcript text only within this engine.
+    pub(crate) fn chat_page(
+        &self,
+        after_id: Option<&str>,
+        query: Option<&str>,
+    ) -> io::Result<(Vec<ChatInfo>, Option<String>)> {
+        let query = query.unwrap_or("").trim();
+        if query.len() > 128 {
+            return Err(input("Chat search is limited to 128 bytes"));
+        }
+        let mut matches = Vec::new();
+        for chat in self.list_chats()? {
+            let title_match = chat.title.to_lowercase().contains(&query.to_lowercase());
+            let transcript_match = if query.is_empty() || title_match {
+                false
+            } else {
+                self.connection
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM chat_exchanges m JOIN documents d ON d.id = m.exchange_id WHERE m.chat_id = ?1 AND d.kind = 'exchange' AND d.scope = 'normal' AND d.source = 'user_turn' AND d.revision = 1 AND d.lifecycle = 'active' AND d.tool_backed = 0 AND (d.expires_at IS NULL OR d.expires_at > strftime('%Y-%m-%dT%H:%M:%fZ', 'now')) AND (instr(lower(json_extract(d.payload, '$.request')), lower(?2)) > 0 OR instr(lower(json_extract(d.payload, '$.answer')), lower(?2)) > 0))",
+                        params![chat.id, query],
+                        |row| row.get::<_, i64>(0),
+                    )
+                    .map_err(db_error)? != 0
+            };
+            if query.is_empty() || title_match || transcript_match {
+                matches.push(chat);
+            }
+        }
+        let start = match after_id {
+            None => 0,
+            Some(id) => {
+                matches
+                    .iter()
+                    .position(|chat| chat.id == id)
+                    .ok_or_else(|| input("Chat page cursor is stale; refresh the list"))?
+                    + 1
+            }
+        };
+        let end = (start + 4).min(matches.len());
+        let next = (end < matches.len()).then(|| matches[end - 1].id.clone());
+        Ok((matches[start..end].to_vec(), next))
+    }
+
+    /// Display previews and exact reference IDs for completed turns. The
+    /// caller can select a non-tool row for one request; Ask rechecks it.
+    pub(crate) fn chat_turn_page(
+        &self,
+        chat_id: &str,
+        before_id: Option<i64>,
+    ) -> io::Result<(Vec<crate::protocol::ChatTurnSummary>, Option<i64>)> {
+        if self.inspect_chat(chat_id)?.is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "Chat is not in this brain",
+            ));
+        }
+        let before = before_id.unwrap_or(i64::MAX);
+        if before <= 0 {
+            return Err(input("Invalid turn page cursor"));
+        }
+        let mut statement = self.connection.prepare(
+            "SELECT d.id, d.created_at, d.tool_backed, d.payload FROM chat_exchanges m JOIN documents d ON d.id = m.exchange_id WHERE m.chat_id = ?1 AND d.id < ?2 AND d.kind = 'exchange' AND d.scope = 'normal' AND d.source = 'user_turn' AND d.revision = 1 AND d.lifecycle = 'active' AND (d.expires_at IS NULL OR d.expires_at > strftime('%Y-%m-%dT%H:%M:%fZ', 'now')) ORDER BY d.id DESC LIMIT 5",
+        ).map_err(db_error)?;
+        let rows = statement
+            .query_map(params![chat_id, before], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            })
+            .map_err(db_error)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(db_error)?;
+        let next = (rows.len() > 4).then(|| rows[3].0);
+        let mut entries = Vec::new();
+        for (id, created_at, tool_backed, payload) in rows.into_iter().take(4) {
+            let turn = parse_exchange(id, created_at.clone(), tool_backed, &payload)?;
+            entries.push(crate::protocol::ChatTurnSummary {
+                chat_id: chat_id.to_owned(),
+                exchange_id: id,
+                revision: 1,
+                created_at,
+                user_preview: turn_preview(&turn.request),
+                answer_preview: turn_preview(&turn.answer),
+                tool_backed: tool_backed != 0,
+            });
+        }
+        Ok((entries, next))
+    }
+
+    /// Rename only the selected chat. Incrementing the chat epoch makes an
+    /// older owner control and an already assembled prompt visibly stale.
+    pub(crate) fn rename_active_chat(
+        &mut self,
+        chat_id: &str,
+        expected_epoch: i64,
+        title: &str,
+    ) -> io::Result<()> {
+        validate_title(title)?;
+        self.ensure_private()?;
+        let next_authority = self
+            .authority_epoch
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("Context epoch exhausted"))?;
+        let transaction = self.connection.transaction().map_err(db_error)?;
+        let (active, epoch): (String, i64) = transaction
+            .query_row(
+                "SELECT active_chat_id, epoch FROM chat_state WHERE id = 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .map_err(db_error)?;
+        if active != chat_id || epoch != expected_epoch {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Chat selection changed; refresh and retry",
+            ));
+        }
+        let next_epoch = epoch
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("Chat epoch exhausted"))?;
+        transaction.execute(
+            "UPDATE chats SET title = ?1, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?2",
+            params![title, chat_id],
+        ).map_err(db_error)?;
+        transaction
+            .execute(
+                "UPDATE chat_state SET epoch = ?1 WHERE id = 1",
+                [next_epoch],
+            )
+            .map_err(db_error)?;
+        transaction.commit().map_err(db_error)?;
+        self.authority_epoch = next_authority;
+        Ok(())
+    }
+
     /// Create metadata only; selection and turn admission remain separate
     /// owner operations, so a new chat never redirects an admitted request.
     pub(crate) fn create_chat(&mut self, title: &str) -> io::Result<ChatInfo> {
@@ -572,6 +711,17 @@ fn bounded_excerpt(text: &str) -> String {
     }
 }
 
+fn turn_preview(text: &str) -> String {
+    let mut chars = text.chars();
+    let excerpt: String = chars.by_ref().take(160).collect();
+    let excerpt = excerpt.replace(['\r', '\n'], " ");
+    if chars.next().is_some() {
+        format!("{excerpt}…")
+    } else {
+        excerpt
+    }
+}
+
 pub(crate) fn valid_turn_key(key: &str) -> bool {
     key.len() == 32
         && key
@@ -592,7 +742,10 @@ fn chat_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChatInfo> {
 }
 
 fn validate_title(title: &str) -> io::Result<()> {
-    if title.trim().is_empty() || title.len() > MAX_TITLE_BYTES {
+    if title.trim().is_empty()
+        || title.len() > MAX_TITLE_BYTES
+        || title.chars().any(char::is_control)
+    {
         return Err(input("Chat title must be 1-256 nonblank bytes"));
     }
     Ok(())

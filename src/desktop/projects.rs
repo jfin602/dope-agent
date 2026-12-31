@@ -87,6 +87,20 @@ fn apply_status(
             ui.invoke_voice_cancel();
         }
         ui.set_memory_rows(ModelRc::new(VecModel::<MemoryRow>::from(Vec::new())));
+        ui.set_chat_known(false);
+        ui.set_active_chat_id("".into());
+        ui.set_active_chat_title("".into());
+        ui.set_active_chat_epoch("".into());
+        ui.set_private_chat_active(false);
+        ui.set_chat_reference_id("".into());
+        ui.set_chat_reference_chat_id("".into());
+        ui.set_chat_reference_revision("".into());
+        ui.set_chat_rows(ModelRc::new(VecModel::from(Vec::new())));
+        ui.set_chat_turn_rows(ModelRc::new(VecModel::from(Vec::new())));
+        ui.set_chat_selected_id("".into());
+        ui.set_chat_selected_title("".into());
+        ui.set_chat_next_after("".into());
+        ui.set_chat_turn_before("".into());
         ui.set_project_terminal_enabled(false);
         ui.set_project_terminal_sandbox("checking".into());
         ui.set_project_docs_summary("".into());
@@ -184,6 +198,14 @@ fn mark_status_unavailable(
         }
     }
     ui.set_brain_known(false);
+    ui.set_chat_known(false);
+    ui.set_active_chat_id("".into());
+    ui.set_active_chat_title("".into());
+    ui.set_active_chat_epoch("".into());
+    ui.set_private_chat_active(false);
+    ui.set_chat_reference_id("".into());
+    ui.set_chat_reference_chat_id("".into());
+    ui.set_chat_reference_revision("".into());
     ui.set_project_terminal_enabled(false);
     ui.set_project_terminal_sandbox("unavailable".into());
     ui.set_project_docs_summary("".into());

@@ -4032,6 +4032,54 @@ mod tests {
     }
 
     #[test]
+    fn chat_search_pages_titles_and_only_eligible_turns() {
+        let mut engine = ContextEngine::transient().unwrap();
+        let (first, epoch) = engine.active_chat().unwrap();
+        let source = engine
+            .commit_exchange("orchid marker", "garden answer", false)
+            .unwrap();
+        engine
+            .commit_exchange("private file quote", "tool answer", true)
+            .unwrap();
+        for _ in 0..9 {
+            engine.create_chat("Twin title").unwrap();
+        }
+        let (page, next) = engine.chat_page(None, None).unwrap();
+        assert_eq!(page.len(), 4);
+        let (second_page, end) = engine.chat_page(next.as_deref(), None).unwrap();
+        assert_eq!(second_page.len(), 4);
+        let (third_page, final_cursor) = engine.chat_page(end.as_deref(), None).unwrap();
+        assert_eq!(third_page.len(), 2);
+        assert!(final_cursor.is_none());
+        assert_eq!(
+            engine.chat_page(Some("missing"), None).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        let (matches, _) = engine.chat_page(None, Some("orchid marker")).unwrap();
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].id, first.id);
+        assert!(
+            engine
+                .chat_page(None, Some("private file quote"))
+                .unwrap()
+                .0
+                .is_empty()
+        );
+        let (turns, _) = engine.chat_turn_page(&first.id, None).unwrap();
+        assert_eq!(turns.len(), 2);
+        assert_eq!(turns[1].exchange_id, source);
+        engine.delete_active_chat(&first.id, epoch).unwrap();
+        assert!(
+            engine
+                .chat_page(None, Some("orchid marker"))
+                .unwrap()
+                .0
+                .is_empty()
+        );
+        assert!(engine.chat_turn_page(&first.id, None).is_err());
+    }
+
+    #[test]
     fn failed_retention_rolls_back_insert() {
         let mut engine = ContextEngine::transient().unwrap();
         engine.commit_exchange("old", "answer", false).unwrap();

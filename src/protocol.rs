@@ -46,6 +46,19 @@ pub struct ChatUsage {
     pub active_chat_unsaved_gaps: i64,
 }
 
+/// A bounded owner-facing transcript row. The preview is display text only;
+/// one-turn references and exports recheck the stable ID and revision.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatTurnSummary {
+    pub chat_id: String,
+    pub exchange_id: i64,
+    pub revision: i64,
+    pub created_at: String,
+    pub user_preview: String,
+    pub answer_preview: String,
+    pub tool_backed: bool,
+}
+
 /// Owner-authored learning notes. These labels never assert that a model
 /// response or a file change proved mastery.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -79,6 +92,18 @@ pub enum Request {
     Models,
     BrainStatus,
     ChatStatus,
+    ChatList {
+        brain: BrainId,
+        epoch: u64,
+        after_id: Option<String>,
+        query: Option<String>,
+    },
+    ChatTurns {
+        brain: BrainId,
+        epoch: u64,
+        chat_id: String,
+        before_id: Option<i64>,
+    },
     ChatCreate {
         brain: BrainId,
         epoch: u64,
@@ -96,6 +121,33 @@ pub enum Request {
         chat_id: String,
         expected_chat_epoch: i64,
         confirm_id: String,
+    },
+    ChatRename {
+        brain: BrainId,
+        epoch: u64,
+        chat_id: String,
+        expected_chat_epoch: i64,
+        title: String,
+    },
+    ChatArchive {
+        brain: BrainId,
+        epoch: u64,
+        chat_id: String,
+        expected_chat_epoch: i64,
+        archived: bool,
+    },
+    ChatSavedMemory {
+        brain: BrainId,
+        epoch: u64,
+        chat_id: String,
+        expected_chat_epoch: i64,
+        enabled: bool,
+    },
+    ChatClear {
+        brain: BrainId,
+        epoch: u64,
+        chat_id: String,
+        expected_chat_epoch: i64,
     },
     PrivateChatClose,
     TerminalStatus,
@@ -404,6 +456,19 @@ pub enum Response {
         brain: BrainId,
         brain_epoch: u64,
         chat: ChatSummary,
+    },
+    ChatPage {
+        brain: BrainId,
+        brain_epoch: u64,
+        entries: Vec<ChatSummary>,
+        next_after: Option<String>,
+    },
+    ChatTurnPage {
+        brain: BrainId,
+        brain_epoch: u64,
+        chat_id: String,
+        entries: Vec<ChatTurnSummary>,
+        next_before: Option<i64>,
     },
     TerminalStatus {
         brain: BrainId,
