@@ -1,0 +1,17 @@
+# Chats 05 — owner controls in CLI and Slint
+
+Status: **source/fixture PASS; disposable Xvfb UI PARTIAL**, 2026-12-31. Base: `2a68a5d` (`chats 04`). Head: the `chats 05: expose owner chat controls in CLI and Slint` commit containing this receipt on `codex/chats-transcripts`.
+
+## Change and ownership
+
+- Typed same-brain IPC now pages up to four chat summaries or four completed-turn previews per response. Search matches title and eligible non-tool transcript text; cursors and exact IDs stay bounded. CLI exposes status, list, search, turns, new, select, rename, archive, delete, clear working context, per-chat saved memory, private close and one-request other-chat reference. Mutations echo the selected brain, brain epoch, active chat ID and expected chat epoch where an existing chat is targeted.
+- The in-window Chats page shows the project/General name separately from the active chat title. It offers New Chat, search, paging, switch, rename, archive, saved-memory choice, context clear, confirmed delete, private close and a non-tool turn selection for the next request. Text and finalized voice submissions share the selected chat and one-request reference. The typed composer draft, Pin/Sticky and existing Projects/Memory/Settings controls remain separate. The header changes active chat only on daemon status; while a UI switch is pending, polling cannot publish a destination early. A changed brain clears stale chat rows and one-request references.
+- The private checkbox now stays selected across private turns until the owner changes it. Private RAM status is labeled; the page explains that closing or switching discards the private conversation. General with persistence off remains transient.
+
+## Assertions and checks
+
+- Engine tests covered paging, stale cursor, duplicate titles, content search, tool-backed search exclusion, stable turn preview IDs and deleted-chat omission. IPC tests covered list/turns, rename, stale epoch, saved memory, archive, wrong brain, clear and retained transcript rows. Existing fake-provider tests for text/streamed finalized-voice chat binding, one-request reference and pending-turn switch passed in the full gate.
+- `CARGO_TARGET_DIR=/home/jfin/dev/dope-agent/target make verify`: formatting, all-target check, strict Clippy and **436 passed, 9 ignored**. `cargo build --bin dope-agent` passed. `git diff --check` passed.
+- A source-built daemon and Slint client ran under a disposable `HOME`, private runtime directory and Xvfb display with `DOPE_MEMORY_ENABLED=false`. Native clicks opened Chats, created and selected a new chat, switched back, and preserved the exact typed composer draft across another New Chat. A long title elided in the current-chat indicator. CLI rename, archive, saved-memory off, list and search reached the disposable daemon. After a CLI rename, a final source-built window refresh showed the updated title in both indicator and list. These checks exercised a headless X11 display, not the owner's Cinnamon session.
+
+Native physical Cinnamon behavior, physical voice, loaded-model Ask quality, installed service and owner-profile behavior remain **OPEN**. The Xvfb check did not exercise every control or voice/audio; those are not claimed as native passes. No real profile database, model, device, installed daemon, remote or deployment was used. Markdown export and integrated qualification remain for boundaries 06–07.

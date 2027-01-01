@@ -82,6 +82,29 @@ export struct ProjectRow {
     active: bool,
 }
 
+export struct ChatRow {
+    id: string,
+    title: string,
+    archived: bool,
+    completeness: string,
+    use-saved-memory: bool,
+}
+
+export struct ChatTurnRow {
+    chat-id: string,
+    exchange-id: string,
+    revision: string,
+    user-preview: string,
+    answer-preview: string,
+    tool-backed: bool,
+}
+
+export struct TranscriptTurnRow {
+    user: string,
+    answer: string,
+    note: string,
+}
+
 export struct AnswerBlock {
     is-code: bool,
     text: styled-text,
@@ -113,6 +136,12 @@ export component AssistantWindow inherits Window {
     callback load-memory();
     callback more-memory();
     callback search-memory();
+    callback load-chats();
+    callback chat-action(string);
+    callback load-chat-turns();
+    callback reset-transcript-scroll();
+    callback preview-chat-export();
+    callback save-chat-export();
     callback correct-memory();
     callback record-learning();
     callback delete-memory();
@@ -178,7 +207,9 @@ export component AssistantWindow inherits Window {
     changed inference-state => { root.tooltip-owner = ""; }
     changed voice-available => { root.tooltip-owner = ""; }
     changed sticky-pending => { root.tooltip-owner = ""; }
-    changed memory-open => { root.tooltip-owner = ""; }
+    changed memory-open => { root.tooltip-owner = ""; if (root.memory-open) { root.chats-open = false; } }
+    changed projects-open => { if (root.projects-open) { root.chats-open = false; } }
+    changed settings-open => { if (root.settings-open) { root.chats-open = false; } }
     changed picking-attachment => { root.tooltip-owner = ""; }
     changed active-brain-id => {
         root.tooltip-owner = "";
@@ -215,6 +246,42 @@ export component AssistantWindow inherits Window {
     in-out property <bool> memory-open: false;
     in-out property <bool> settings-open: false;
     in-out property <bool> projects-open: false;
+    in-out property <bool> chats-open: false;
+    in-out property <bool> chat-known: false;
+    in-out property <string> active-chat-id: "";
+    in-out property <string> active-chat-title: "";
+    in-out property <string> active-chat-epoch: "";
+    in-out property <bool> private-chat-active: false;
+    in-out property <bool> chats-busy: false;
+    in-out property <string> chats-status: "";
+    in-out property <string> chat-query: "";
+    in-out property <string> chat-title-input: "";
+    in-out property <string> chat-next-after: "";
+    in-out property <string> chat-selected-id: "";
+    in-out property <string> chat-selected-title: "";
+    in-out property <bool> chat-selected-archived: false;
+    in-out property <bool> chat-selected-memory: true;
+    in-out property <bool> chat-confirming: false;
+    in-out property <bool> chat-export-open: false;
+    in-out property <bool> chat-export-include-tools: false;
+    in-out property <bool> chat-export-only-turn: false;
+    in-out property <string> chat-export-turn-id: "";
+    in-out property <string> chat-export-turn-revision: "";
+    in-out property <string> chat-export-preview: "";
+    in-out property <bool> chat-export-ready: false;
+    in-out property <string> chat-export-status: "";
+    changed chat-export-include-tools => { root.chat-export-ready = false; root.chat-export-preview = ""; }
+    changed chat-export-only-turn => { root.chat-export-ready = false; root.chat-export-preview = ""; }
+    changed chat-export-turn-id => { root.chat-export-ready = false; root.chat-export-preview = ""; }
+    changed chat-selected-id => { root.chat-export-ready = false; root.chat-export-preview = ""; root.chat-export-only-turn = false; root.chat-export-turn-id = ""; }
+    in-out property <[ChatRow]> chat-rows: [];
+    in-out property <[ChatTurnRow]> chat-turn-rows: [];
+    in-out property <[TranscriptTurnRow]> transcript-rows: [];
+    in-out property <string> transcript-status: "";
+    in-out property <string> chat-turn-before: "";
+    in-out property <string> chat-reference-id: "";
+    in-out property <string> chat-reference-chat-id: "";
+    in-out property <string> chat-reference-revision: "";
     in-out property <bool> brain-known: false;
     in-out property <string> active-brain-id: "";
     in-out property <string> active-brain-epoch: "";
@@ -300,7 +367,17 @@ export component AssistantWindow inherits Window {
 
     private property <length> composer-height: max(58px, min(130px, input.preferred-height + 40px));
     private property <bool> follow-transcript: true;
+    private property <length> transcript-end-y: min(0px, response-scroll.visible-height - (transcript-layout.preferred-height - (root.user-message == "" ? 0px : response-scroll.visible-height)));
+    changed user-message => {
+        if (root.user-message != "") {
+            root.follow-transcript = false;
+            scroll-new-turn-timer.running = true;
+        }
+    }
     changed transcript-text => {
+        if (root.follow-transcript) { scroll-bottom-timer.running = true; }
+    }
+    changed transcript-rows => {
         if (root.follow-transcript) { scroll-bottom-timer.running = true; }
     }
     changed answer-blocks => {
@@ -312,9 +389,25 @@ export component AssistantWindow inherits Window {
         triggered => {
             self.running = false;
             if (root.follow-transcript) {
-                response-scroll.content-y = min(0px, response-scroll.visible-height - response-scroll.content-height);
+                response-scroll.content-y = root.transcript-end-y;
             }
         }
+    }
+    scroll-new-turn-timer := Timer {
+        interval: 1ms;
+        running: false;
+        triggered => {
+            self.running = false;
+            if (root.user-message != "") {
+                // Place the sent message at the viewport top while its answer
+                // grows into the space reserved below it.
+                response-scroll.content-y = -transcript-input.y;
+            }
+        }
+    }
+    reset-transcript-scroll => {
+        root.follow-transcript = true;
+        scroll-bottom-timer.running = true;
     }
 
     // The drag area stops before the header controls so they stay clickable.
@@ -617,24 +710,51 @@ export component AssistantWindow inherits Window {
         }
     }
 
+    Text {
+        x: 14px; y: 46px; width: root.width - 168px; height: 22px;
+        text: root.chat-known ? ("Chat: " + root.active-chat-title + (root.private-chat-active ? " · Private RAM" : "")) : "Chat unavailable";
+        color: root.private-chat-active ? #ffb15c : #c7d0df;
+        font-size: 11px; vertical-alignment: center; overflow: elide;
+    }
+    NamedButton {
+        x: root.width - 150px; y: 45px; width: 60px; height: 24px;
+        text: "New Chat";
+        enabled: root.chat-known && !root.chats-busy && root.inference-state != "processing" && root.inference-state != "approval" && root.inference-state != "settling"
+            && (root.voice-state == "idle" || root.voice-state == "error");
+        clicked => { root.chat-action("new-and-select"); }
+    }
+    NamedButton {
+        x: root.width - 86px; y: 45px; width: 72px; height: 24px;
+        text: root.chats-open ? "Close" : "Chats";
+        enabled: !root.chats-busy;
+        clicked => {
+            root.chats-open = !root.chats-open;
+            if (root.chats-open) {
+                if (!root.window-extended) { root.toggle-window-mode(); }
+                root.memory-open = false; root.projects-open = false; root.settings-open = false;
+                root.load-chats();
+            }
+        }
+    }
+
     Rectangle {
         x: 10px;
-        y: 48px;
+        y: 72px;
         width: root.width - 20px;
-        height: root.height - root.composer-height - (root.inference-state == "approval" ? 159px : (root.attachment-name != "" ? 108px : 82px));
+        height: root.height - root.composer-height - (root.inference-state == "approval" ? 183px : (root.attachment-name != "" ? 132px : 106px));
         background: #262626;
         border-color: #484848;
         border-width: 1px;
         border-radius: 3px;
         clip: true;
 
-        if root.reply == "" && root.user-message == "" && root.approval-summary == "" && root.voice-preview == "": VerticalLayout {
+        if root.transcript-rows.length == 0 && root.reply == "" && root.user-message == "" && root.approval-summary == "" && root.voice-preview == "": VerticalLayout {
             padding: 20px;
             spacing: 7px;
             alignment: center;
 
             Text {
-                text: "Ready when you are.";
+                text: root.transcript-status == "" ? "Ready when you are." : root.transcript-status;
                 color: #efefec;
                 font-size: 17px;
                 font-weight: 600;
@@ -655,13 +775,41 @@ export component AssistantWindow inherits Window {
             height: parent.height - 20px;
             content-height: max(self.visible-height, transcript-layout.preferred-height);
             scrolled => {
-                root.follow-transcript = self.content-y <= self.visible-height - self.content-height + 24px;
+                root.follow-transcript = self.content-y <= root.transcript-end-y + 24px;
             }
-            visible: root.reply != "" || root.user-message != "" || root.approval-summary != "" || root.voice-preview != "";
+            visible: root.transcript-rows.length > 0 || root.reply != "" || root.user-message != "" || root.approval-summary != "" || root.voice-preview != "";
 
             transcript-layout := VerticalLayout {
                 width: parent.width - 16px;
                 spacing: 8px;
+                transcript-history := VerticalLayout {
+                    spacing: 12px;
+                    for turn in root.transcript-rows: VerticalLayout {
+                        spacing: 3px;
+                        Text { text: "YOU"; color: #b4b4ae; font-size: 12px; }
+                        TextInput {
+                            width: parent.width;
+                            height: self.preferred-height;
+                            text: turn.user;
+                            color: #efefec;
+                            font-size: 13px;
+                            read-only: true;
+                            single-line: false;
+                            wrap: word-wrap;
+                        }
+                        Text { text: turn.note == "" ? "DOPE AGENT" : "DOPE AGENT · " + turn.note; color: #b4b4ae; font-size: 12px; }
+                        TextInput {
+                            width: parent.width;
+                            height: self.preferred-height;
+                            text: turn.answer;
+                            color: #efefec;
+                            font-size: 13px;
+                            read-only: true;
+                            single-line: false;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
                 transcript-input := TextInput {
                     width: parent.width;
                     height: self.preferred-height;
@@ -679,7 +827,7 @@ export component AssistantWindow inherits Window {
                         width: 122px;
                         spacing: 6px;
                         Text {
-                            text: "DOPE AGENT";
+                            text: "DOPE AGENT" + (root.private-chat-active || root.private-next ? " · Private RAM" : (root.inference-state == "error" ? " · Not saved" : ""));
                             color: #b4b4ae;
                             font-size: 12px;
                             vertical-alignment: center;
@@ -784,10 +932,13 @@ export component AssistantWindow inherits Window {
                         }
                     }
                 }
+                if root.user-message != "": Rectangle {
+                    height: response-scroll.visible-height;
+                }
             }
         }
-        if response-scroll.content-height > response-scroll.visible-height + 8px
-            && response-scroll.content-y > response-scroll.visible-height - response-scroll.content-height + 8px: Rectangle {
+        if transcript-layout.preferred-height - (root.user-message == "" ? 0px : response-scroll.visible-height) > response-scroll.visible-height + 8px
+            && response-scroll.content-y > root.transcript-end-y + 8px: Rectangle {
             x: parent.width - 39px;
             y: parent.height - 39px;
             width: 30px;
@@ -800,7 +951,7 @@ export component AssistantWindow inherits Window {
             accessible-label: "Scroll transcript to bottom";
             accessible-action-default => {
                 root.follow-transcript = true;
-                response-scroll.content-y = min(0px, response-scroll.visible-height - response-scroll.content-height);
+                response-scroll.content-y = root.transcript-end-y;
             }
             Text { text: "↓"; color: #efefec; font-size: 18px; horizontal-alignment: center; vertical-alignment: center; }
             scroll-bottom-touch := TouchArea {
@@ -810,7 +961,7 @@ export component AssistantWindow inherits Window {
                 clicked => {
                     root.hide-tooltip("scroll-bottom");
                     root.follow-transcript = true;
-                    response-scroll.content-y = min(0px, response-scroll.visible-height - response-scroll.content-height);
+                    response-scroll.content-y = root.transcript-end-y;
                 }
             }
         }
@@ -1410,6 +1561,126 @@ export component AssistantWindow inherits Window {
         }
     }
 
+    if root.chats-open: Rectangle {
+        x: 10px; y: 72px; width: root.width - 20px; height: root.height - 82px;
+        background: #262626; border-color: #484848; border-width: 1px; border-radius: 3px; clip: true;
+        if !root.chat-export-open: VerticalLayout {
+            x: 10px; y: 8px; width: parent.width - 20px; height: parent.height - 16px; spacing: 5px;
+            HorizontalLayout {
+                height: 24px; spacing: 6px;
+                Text { text: "Chats · " + root.active-brain-name; color: #efefec; font-size: 14px; font-weight: 700; vertical-alignment: center; overflow: elide; }
+                NamedButton { text: "Refresh"; enabled: !root.chats-busy; clicked => { root.load-chats(); } }
+            }
+            Text {
+                height: 34px; text: root.chats-status == "" ? (root.private-chat-active ? "Private RAM chat active. Closing or switching loses its history." : "Select a chat to manage it. New Chat starts fresh context.") : root.chats-status;
+                color: root.private-chat-active ? #ffb15c : #c7d0df; font-size: 10px; wrap: word-wrap;
+            }
+            HorizontalLayout {
+                height: 28px; spacing: 5px;
+                LineEdit { text <=> root.chat-query; placeholder-text: "Search chats"; enabled: !root.chats-busy; }
+                NamedButton { text: "Search"; enabled: !root.chats-busy; clicked => { root.load-chats(); } }
+            }
+            HorizontalLayout {
+                height: 28px; spacing: 5px;
+                NamedButton { text: "New Chat"; enabled: !root.chats-busy && root.chat-known && root.inference-state != "processing" && root.inference-state != "approval" && root.inference-state != "settling"; clicked => { root.chat-action("new-and-select"); } }
+                NamedButton { text: "More"; enabled: !root.chats-busy && root.chat-next-after != ""; clicked => { root.chat-action("more"); } }
+                if root.private-chat-active: NamedButton { text: "Close private"; enabled: !root.chats-busy && root.inference-state != "processing" && root.inference-state != "approval"; clicked => { root.chat-action("close-private"); } }
+            }
+            ScrollView {
+                height: 90px;
+                VerticalLayout {
+                    width: parent.width - 8px; spacing: 3px;
+                    for row in root.chat-rows: Rectangle {
+                        height: 30px; width: parent.width; background: row.id == root.chat-selected-id ? #46403a : #303030;
+                        Text { x: 5px; width: parent.width - 10px; height: parent.height;
+                            text: (row.id == root.active-chat-id ? "● " : "") + row.title + (row.archived ? " · archived" : "") + (row.completeness == "complete" ? "" : " · incomplete");
+                            color: #efefec; font-size: 11px; vertical-alignment: center; overflow: elide; }
+                        TouchArea { clicked => {
+                            root.chat-selected-id = row.id; root.chat-selected-title = row.title;
+                            root.chat-selected-archived = row.archived; root.chat-selected-memory = row.use-saved-memory;
+                            root.chat-title-input = row.title; root.chat-confirming = false;
+                            root.chat-turn-before = ""; root.load-chat-turns();
+                        } }
+                    }
+                }
+            }
+            if root.chat-selected-id != "": VerticalLayout {
+                spacing: 4px;
+                Text { height: 18px; text: root.chat-selected-id == root.active-chat-id ? "Active chat" : "Selected chat"; color: #c7d0df; font-size: 10px; }
+                HorizontalLayout {
+                    height: 28px; spacing: 5px;
+                    NamedButton { text: "Switch"; enabled: !root.chats-busy && root.chat-selected-id != root.active-chat-id && root.inference-state != "processing" && root.inference-state != "approval" && root.inference-state != "settling"; clicked => { root.chat-action("select"); } }
+                    NamedButton { text: root.chat-selected-archived ? "Unarchive" : "Archive"; enabled: !root.chats-busy && root.chat-selected-id == root.active-chat-id; clicked => { root.chat-action("archive"); } }
+                    NamedButton { text: "Delete"; enabled: !root.chats-busy && root.chat-selected-id == root.active-chat-id; clicked => { root.chat-confirming = true; } }
+                    NamedButton { text: "Export..."; enabled: !root.chats-busy; clicked => { root.chat-export-open = true; root.chat-export-ready = false; root.chat-export-preview = ""; } }
+                }
+                HorizontalLayout {
+                    height: 28px; spacing: 5px;
+                    LineEdit { text <=> root.chat-title-input; enabled: !root.chats-busy; }
+                    NamedButton { text: "Rename"; enabled: !root.chats-busy && root.chat-selected-id == root.active-chat-id && root.chat-title-input != ""; clicked => { root.chat-action("rename"); } }
+                }
+                HorizontalLayout {
+                    height: 28px; spacing: 5px;
+                    NamedButton { text: root.chat-selected-memory ? "Memory on" : "Memory off"; enabled: !root.chats-busy && root.chat-selected-id == root.active-chat-id; clicked => { root.chat-action("toggle-memory"); } }
+                    NamedButton { text: "Clear context"; enabled: !root.chats-busy && root.chat-selected-id == root.active-chat-id; clicked => { root.chat-action("clear"); } }
+                }
+                if root.chat-confirming: HorizontalLayout {
+                    height: 30px; spacing: 5px;
+                    Text { text: "Delete this chat? Exports remain."; color: #f1a5a5; font-size: 10px; vertical-alignment: center; }
+                    NamedButton { text: "Cancel"; clicked => { root.chat-confirming = false; } }
+                    NamedButton { text: "Delete"; enabled: !root.chats-busy; clicked => { root.chat-action("confirm-delete"); } }
+                }
+            }
+            Text { height: 18px; text: "Completed turns · select a non-tool turn from another chat for one request"; color: #b4b4ae; font-size: 10px; overflow: elide; }
+            ScrollView {
+                vertical-stretch: 1;
+                VerticalLayout {
+                    width: parent.width - 8px; spacing: 3px;
+                    for turn in root.chat-turn-rows: Rectangle {
+                        height: 38px; width: parent.width; background: #303030;
+                        Text { x: 5px; y: 2px; width: parent.width - 10px; height: 16px; text: turn.exchange-id + " · " + turn.user-preview; color: #efefec; font-size: 10px; overflow: elide; }
+                        Text { x: 5px; y: 19px; width: parent.width - 10px; height: 16px; text: turn.answer-preview + (turn.tool-backed ? " · tool-backed" : ""); color: #b4b4ae; font-size: 10px; overflow: elide; }
+                        TouchArea {
+                            clicked => {
+                                root.chat-export-turn-id = turn.exchange-id;
+                                root.chat-export-turn-revision = turn.revision;
+                                root.chats-status = "Selected turn " + turn.exchange-id + " for export.";
+                                if (!turn.tool-backed && turn.chat-id != root.active-chat-id) {
+                                    root.chat-reference-chat-id = turn.chat-id; root.chat-reference-id = turn.exchange-id;
+                                    root.chat-reference-revision = turn.revision;
+                                    root.chats-status = "Selected turn " + turn.exchange-id + " for export or the next request.";
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            NamedButton { text: "More turns"; enabled: !root.chats-busy && root.chat-turn-before != ""; clicked => { root.chat-action("more-turns"); } }
+        }
+        if root.chat-export-open: VerticalLayout {
+            x: 10px; y: 8px; width: parent.width - 20px; height: parent.height - 16px; spacing: 7px;
+            HorizontalLayout {
+                height: 27px; spacing: 6px;
+                Text { text: "Export · " + root.chat-selected-title; color: #efefec; font-size: 14px; font-weight: 700; overflow: elide; vertical-alignment: center; }
+                NamedButton { text: "Back"; enabled: !root.chats-busy; clicked => { root.chat-export-open = false; root.chat-export-ready = false; root.chat-export-preview = ""; } }
+            }
+            Text { height: 42px; text: "Preview exact Markdown before saving. Tool-backed answers may quote private files; they are omitted unless you include them for this export."; color: #c7d0df; font-size: 11px; wrap: word-wrap; }
+            CheckBox { text: "Include tool-backed turns after review"; checked <=> root.chat-export-include-tools; enabled: !root.chats-busy; }
+            CheckBox { text: root.chat-export-turn-id == "" ? "Select a turn in the chat list first" : "Only turn " + root.chat-export-turn-id; checked <=> root.chat-export-only-turn; enabled: root.chat-export-turn-id != "" && !root.chats-busy; }
+            HorizontalLayout {
+                height: 30px; spacing: 6px;
+                NamedButton { text: "Preview"; enabled: !root.chats-busy && root.chat-selected-id != ""; clicked => { root.preview-chat-export(); } }
+                NamedButton { text: "Save..."; enabled: root.chat-export-ready && !root.chats-busy; clicked => { root.save-chat-export(); } }
+            }
+            Text { height: 38px; text: root.chat-export-status == "" ? "The file is an independent copy. Deleting this chat later does not delete it." : root.chat-export-status; color: #ffb15c; font-size: 10px; wrap: word-wrap; }
+            ScrollView {
+                vertical-stretch: 1;
+                TextInput { width: parent.width - 8px; height: max(self.preferred-height, parent.visible-height); text: root.chat-export-preview;
+                    color: #efefec; font-size: 11px; font-family: "monospace"; read-only: true; single-line: false; wrap: word-wrap; }
+            }
+        }
+    }
+
     if root.settings-open: Rectangle {
         x: 10px;
         y: 48px;
@@ -1432,7 +1703,8 @@ export component AssistantWindow inherits Window {
                 spacing: 6px;
                 CheckBox { text: "Save General memory"; checked <=> root.settings-memory-enabled; }
                 Text { text: "Project brains are saved separately when you create them."; color: #b4b4ae; font-size: 11px; height: 28px; wrap: word-wrap; }
-                CheckBox { text: "Private next question"; checked <=> root.private-next; }
+                CheckBox { text: "Use private RAM chat for questions"; checked <=> root.private-next; }
+                Text { text: "Private turns stay in RAM until you close the private chat, switch chats or brains, or stop the agent."; color: #b4b4ae; font-size: 11px; height: 38px; wrap: word-wrap; }
                 Text { text: "Screen monitor starts off after every agent start. Use the main-window checkbox to enable it for this session."; color: #b4b4ae; font-size: 11px; height: 42px; wrap: word-wrap; }
                 SettingsTextField { label: "Screen capture interval (seconds)"; value <=> root.settings-screen-capture-interval; }
                 SettingsTextField { label: "Context compaction interval (seconds)"; value <=> root.settings-compaction-interval; }

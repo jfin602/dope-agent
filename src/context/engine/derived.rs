@@ -147,6 +147,8 @@ pub(crate) struct DerivedCandidate {
 pub(crate) struct ConsolidationSource {
     pub(crate) id: i64,
     pub(crate) revision: i64,
+    /// Immutable transcript provenance for direct exchange sources.
+    pub(crate) chat_id: Option<String>,
     pub(crate) text: String,
     pub(crate) truncated: bool,
     pub(crate) observation: bool,
@@ -1408,6 +1410,7 @@ impl ContextEngine {
             return Ok(Some(ConsolidationSource {
                 id,
                 revision,
+                chat_id: None,
                 text: bounded_source_text(&text),
                 truncated: text.len() > 512,
                 observation: true,
@@ -1434,6 +1437,7 @@ impl ContextEngine {
                 return Ok(Some(ConsolidationSource {
                     id,
                     revision,
+                    chat_id: self.source_chat_id(id)?,
                     text: bounded_source_text(&evidence.request),
                     truncated: evidence.request.len() > 512,
                     observation: false,
@@ -3153,6 +3157,10 @@ mod tests {
         engine
             .connection
             .execute("DELETE FROM derived_fts WHERE rowid = ?1", [claim])
+            .unwrap();
+        engine
+            .connection
+            .execute_batch("DROP TABLE chat_lifecycle; DROP TABLE chat_exchanges; DROP TABLE chat_state; DROP TABLE chats")
             .unwrap();
         // Recreate the exact older document table before exercising the v7
         // upgrade. A version number alone cannot describe a v9 table.

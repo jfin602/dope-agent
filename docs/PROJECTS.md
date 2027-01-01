@@ -6,7 +6,7 @@
 
 ## Product behavior
 
-A **Project** is a named, user-created association with a single, explicit working directory and a distinct local memory database. **Selecting a project activates Mentor Mode automatically** for text, voice and the companion. There is no additional Mentor Mode switch. With no project selected, Dope Agent is the normal general-purpose assistant, using the original general memory/context. Projects are **not chats**: the approved [chat follow-up](CHATS.md) gives each project its own chat list inside its existing brain. Changing or hiding the window does not delete or merge either memory or chats. This is planned behavior, not a source claim.
+A **Project** is a named, user-created association with a single, explicit working directory and a distinct local memory database. **Selecting a project activates Mentor Mode automatically** for text, voice and the companion. There is no additional Mentor Mode switch. With no project selected, Dope Agent is the normal general-purpose assistant, using the original general memory/context. Projects are **not chats**: the source-implemented [chat follow-up](CHATS.md) gives each project its own chat list inside its existing brain. Changing or hiding the window does not delete or merge either memory or chats. Source/fixture checks cover this separation; installed and physical voice acceptance remain open.
 
 The existing Slint window's **top header row** gains a **Projects** button. It opens a Projects page **inside the existing window**, not a second dialog or web UI. The page lists registered projects and offers **Create Project**, **Select**, **Back**, and **Return to General Assistant**. A creation flow asks for:
 1. User-visible display name (validated, unique enough to disambiguate; renameable without changing identity).
@@ -22,7 +22,7 @@ The selection is daemon-owned, shared by CLI/desktop/voice clients. The source-b
 
 Use the **same versioned SQLite context-engine schema, migrations, indexing, retrieval, provenance, retention, inspection/correction/forget and privacy contract** for the general assistant and all projects. **Each brain is its own SQLite database file and own transient context**. Do not build an independent second transcript, vector or teaching-memory system.
 
-The planned chat migration extends that same per-brain schema with chat identity and exchange membership. Project A's chats, titles, transcript search and exports never appear in B or General; same integer chat/turn IDs in different brains must not be treated as globally unique. Returning to A may restore A's last chat only after explicit project reselection and renewed folder authorization. The saved-memory switch can omit A's earlier knowledge from a chat prompt without disabling Mentor policy or granting/revoking workspace reads.
+The isolated source chat migration extends that same per-brain schema with chat identity and exchange membership. Project A's chats, titles, transcript search and exports never appear in B or General; same integer chat/turn IDs in different brains must not be treated as globally unique. Returning to A may restore A's last chat only after explicit project reselection and renewed folder authorization. The saved-memory switch can omit A's earlier knowledge from a chat prompt without disabling Mentor policy or granting/revoking workspace reads.
 
 Application-owned layout (project directories appear only after explicit registration):
 

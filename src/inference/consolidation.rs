@@ -203,6 +203,7 @@ impl ConsolidationWorker {
             if fresh.as_ref().is_none_or(|fresh| {
                 fresh.id != source.id
                     || fresh.revision != source.revision
+                    || fresh.chat_id != source.chat_id
                     || fresh.text != source.text
                     || fresh.truncated != source.truncated
             }) {
@@ -291,6 +292,12 @@ impl ConsolidationWorker {
             .lock()
             .map_err(|_| io::Error::other("Context engine lock poisoned"))?;
         if engine.authority_epoch() != snapshot_epoch {
+            return Ok(ConsolidationResult::Discarded);
+        }
+        // The queued source remains tied to its original chat even if the
+        // active chat changed while the model was working. A deleted or
+        // remapped exchange can never become evidence for a later chat.
+        if engine.source_chat_id(source.id)? != source.chat_id {
             return Ok(ConsolidationResult::Discarded);
         }
         match engine.commit_consolidation(
@@ -450,6 +457,10 @@ mod tests {
             terminal_grant: None,
             brains: crate::projects::selection::BrainRouter::new(Arc::clone(&engine)).unwrap(),
             engine,
+            admitted_chat: None,
+            admitted_turn_key: None,
+            admitted_references: Vec::new(),
+            private_engine: None,
             reasoning: Arc::new(ReasoningCoordinator::new()),
             observation: Arc::new(Mutex::new(ObservationPolicy::new().unwrap())),
             screen_source: Arc::new(FixtureSource),
@@ -1141,6 +1152,7 @@ mod tests {
         let source = ConsolidationSource {
             id: 1,
             revision: 1,
+            chat_id: None,
             text: "A source".into(),
             truncated: false,
             observation: false,

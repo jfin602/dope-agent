@@ -115,6 +115,27 @@ pub(crate) struct AskOutcome {
     pub(crate) authority_epoch: u64,
 }
 
+/// Chat selection is daemon state, never a model argument. The admitted brain
+/// lease prevents a normal switch while a request runs; this check also fails
+/// closed if a future caller bypasses that lease or a store changes beneath it.
+pub(crate) fn check_admitted_chat(config: &AgentConfig) -> io::Result<()> {
+    let Some(expected) = &config.admitted_chat else {
+        return Ok(());
+    };
+    let (active, epoch) = config
+        .engine
+        .lock()
+        .map_err(|_| io::Error::other("Context engine lock poisoned"))?
+        .active_chat()?;
+    if active.id != expected.id || epoch != expected.epoch {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "Chat selection changed during this turn",
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn deliver_ask_if_current(
     config: &AgentConfig,
     authority_epoch: u64,
@@ -135,6 +156,7 @@ pub(crate) fn deliver_ask_if_current(
             "Context changed before final answer delivery",
         ));
     }
+    check_admitted_chat(config)?;
     deliver()
 }
 
@@ -896,10 +918,15 @@ pub(crate) fn grounded_ask_with_provenance(
             engine.recheck_project_sources(root)?;
         }
         let projection = engine.project_activity(prompt, true)?;
-        let derived = engine.derived_recall(
-            prompt,
-            visual_storage.as_ref().map(|storage| (&lease, storage)),
-        )?;
+        let (_, use_saved_memory) = engine.active_chat_policy()?;
+        let derived = if use_saved_memory {
+            engine.derived_recall(
+                prompt,
+                visual_storage.as_ref().map(|storage| (&lease, storage)),
+            )?
+        } else {
+            Vec::new()
+        };
         let mut evidence = projection.evidence;
         evidence.extend(derived);
         AgentContext::from_stored(projection.exchanges)
@@ -1055,6 +1082,7 @@ fn ask_selected_inner(
         None => TurnLease::start_internal(config)?,
     };
     let cancelled = Some(lease.cancelled.as_ref());
+    check_admitted_chat(config)?;
     let mut reasoning = config.reasoning.enter(WorkKind::Interactive, cancelled)?;
     ensure_active(cancelled)?;
     let image = image_path.map(image::selected_data_url).transpose()?;
@@ -1071,8 +1099,16 @@ fn ask_selected_inner(
         image::verify_provider(config, Some(&mut reasoning))?;
         ensure_active(cancelled)?;
     }
-    // This instance is scoped to one request and cannot see or mutate normal records.
-    let mut private_engine = private.then(ContextEngine::transient).transpose()?;
+    // IPC binds private turns to one RAM engine for the selected chat. Direct
+    // fixture calls without an IPC lease still get an isolated single turn.
+    let private_engine = if private {
+        Some(match &config.private_engine {
+            Some(engine) => Arc::clone(engine),
+            None => Arc::new(Mutex::new(ContextEngine::transient()?)),
+        })
+    } else {
+        None
+    };
     let local_capabilities = image.is_none()
         && (capability_question(prompt)
             || (config.workspace_grant.is_none()
@@ -1111,8 +1147,12 @@ fn ask_selected_inner(
     let (inspect_enabled, open_enabled) = tool_relevance(prompt);
     let workspace_enabled =
         config.workspace_grant.is_some() && !local_capabilities && workspace_relevant(prompt);
-    let terminal_enabled =
-        config.workspace_grant.is_some() && !local_capabilities && config.terminal_grant.is_some();
+    let project_overview =
+        config.workspace_grant.is_some() && prompt.to_ascii_lowercase().contains("this project");
+    let terminal_enabled = config.workspace_grant.is_some()
+        && !local_capabilities
+        && config.terminal_grant.is_some()
+        && diagnostic_relevant(prompt);
     if terminal_enabled {
         config
             .terminal_grant
@@ -1127,14 +1167,21 @@ fn ask_selected_inner(
             || open_enabled
             || workspace_enabled
             || terminal_enabled);
-    let (messages, snapshot_epoch) = {
-        let (projection, recent_activity, derived, epoch) = match private_engine.as_ref() {
-            Some(engine) => (
-                engine.project_activity(prompt, !tool_turn)?,
-                engine.recent_display_activity()?,
-                engine.derived_recall(prompt, None)?,
-                None,
-            ),
+    let (messages, snapshot_epoch, clarify_topic) = {
+        let (projection, recent_activity, derived, selected, epoch) = match private_engine.as_ref()
+        {
+            Some(engine) => {
+                let engine = engine
+                    .lock()
+                    .map_err(|_| io::Error::other("Private context lock poisoned"))?;
+                (
+                    engine.project_activity(prompt, !tool_turn)?,
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    None,
+                )
+            }
             None => {
                 // Project eligible source IDs while holding one short engine
                 // lock. No provider or approval work runs under this lock.
@@ -1145,112 +1192,114 @@ fn ask_selected_inner(
                 if let Some(root) = &config.workspace_grant {
                     engine.recheck_project_sources(root)?;
                 }
+                let (_, use_saved_memory) = engine.active_chat_policy()?;
                 (
                     engine.project_activity(prompt, !tool_turn)?,
-                    engine.recent_display_activity()?,
+                    if use_saved_memory {
+                        engine.recent_display_activity()?
+                    } else {
+                        Vec::new()
+                    },
                     {
-                        let mut evidence = engine.derived_recall(prompt, None)?;
-                        if let Some(grant) = &config.workspace_grant {
+                        let mut evidence = if use_saved_memory {
+                            engine.derived_recall(prompt, None)?
+                        } else {
+                            Vec::new()
+                        };
+                        if use_saved_memory && let Some(grant) = &config.workspace_grant {
                             evidence.extend(engine.diagnostic_recall(
                                 prompt,
                                 &grant.root,
                                 grant.identity()?,
                             )?);
                         }
+                        if use_saved_memory && project_overview {
+                            // A broad overview has no useful lexical search terms. Include
+                            // only bounded, source-rechecked project facts in this turn.
+                            for fact in engine.project_fact_previews()? {
+                                if !evidence.iter().any(|item| item.id == fact.id)
+                                    && let Some(item) =
+                                        engine.eligible_derived(fact.id, fact.revision, None)?
+                                {
+                                    evidence.push(item);
+                                }
+                            }
+                        }
                         evidence
                     },
+                    engine.selected_chat_turns(&config.admitted_references)?,
                     Some(engine.authority_epoch()),
                 )
             }
         };
-        if projection.relation == crate::context::engine::ActivityRelation::Ambiguous
+        let clarify_topic = projection.relation
+            == crate::context::engine::ActivityRelation::Ambiguous
             && !tool_turn
             && !local_capabilities
-        {
-            let clarification =
-                "Which topic do you mean? Please name it so I can use the right context.";
-            // A completed visible reply belongs to the selected brain's exchange history.
-            // Commit before streaming it so the transcript cannot silently omit it.
-            let _commit_guard = TURNS
-                .lock()
-                .map_err(|_| io::Error::other("Turn state poisoned"))?;
-            ensure_active(cancelled)?;
-            let authority_epoch = if let Some(engine) = private_engine.as_mut() {
-                engine.commit_exchange(prompt, clarification, false)?;
-                active_authority_epoch(config)?
-            } else {
-                let mut engine = config
-                    .engine
-                    .lock()
-                    .map_err(|_| io::Error::other("Context engine lock poisoned"))?;
-                if epoch.is_some_and(|expected| engine.authority_epoch() != expected) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::Interrupted,
-                        "Context changed before clarification; no exchange was saved",
-                    )
-                    .into());
-                }
-                engine.commit_exchange(prompt, clarification, false)?;
-                engine.authority_epoch()
-            };
-            drop(_commit_guard);
-            if turn_id.is_some() {
-                emit_while_active(config, cancelled, on_answer, clarification)?;
-            }
-            return Ok(AskOutcome {
-                text: clarification.into(),
-                authority_epoch,
-            });
-        }
-        let history = AgentContext::from_stored(projection.exchanges)
-            .with_activity_relation(projection.relation);
-        // The router's admitted brain, not project files or a tool response,
-        // decides whether this request receives the trusted teaching layer.
-        let history = if matches!(config.brains.status()?.0, BrainId::Project(_)) {
-            history.with_mentor_policy()
+            // A selected project resolves "this project" without asking the
+            // owner to name a topic already established by selection.
+            && !project_overview;
+        if clarify_topic {
+            // The normal commit path records this visible reply in the active chat.
+            (Vec::new(), epoch, true)
         } else {
-            history
-        };
-        let mut possible_tools = Vec::new();
-        if grant.is_some() {
-            possible_tools.push("read");
+            let history = AgentContext::from_stored(projection.exchanges)
+                .with_activity_relation(projection.relation);
+            // The router's admitted brain, not project files or a tool response,
+            // decides whether this request receives the trusted teaching layer.
+            let history = if matches!(config.brains.status()?.0, BrainId::Project(_)) {
+                history.with_mentor_policy()
+            } else {
+                history
+            };
+            let mut possible_tools = Vec::new();
+            if grant.is_some() {
+                possible_tools.push("read");
+            }
+            if workspace_enabled {
+                possible_tools.extend(["workspace_read", "workspace_list"]);
+            }
+            if terminal_enabled {
+                possible_tools.push("diagnostic");
+            }
+            if inspect_enabled {
+                possible_tools.push("inspect");
+            }
+            if open_enabled {
+                possible_tools.push("open");
+            }
+            if write_path.is_some() {
+                possible_tools.push("write");
+            }
+            tracing::debug!(selected_turn_ids = ?selected.iter().map(|item| item.id).collect::<Vec<_>>(), "One-request chat evidence selected");
+            let mut evidence = selected;
+            evidence.extend(projection.evidence);
+            evidence.extend(recent_activity);
+            evidence.extend(derived);
+            let messages =
+                history.build_snapshot(&selected_prompt, &evidence, !tool_turn, |messages| {
+                    let body = request::build_with_tools(
+                        &config.model,
+                        messages,
+                        config.budget.reserved_output,
+                        &possible_tools,
+                        grant.is_some(),
+                        &[],
+                    );
+                    request_fits(config, &body, turn_id.is_some())
+                })?;
+            (messages, epoch, false)
         }
-        if workspace_enabled {
-            possible_tools.extend(["workspace_read", "workspace_list"]);
-        }
-        if terminal_enabled {
-            possible_tools.push("diagnostic");
-        }
-        if inspect_enabled {
-            possible_tools.push("inspect");
-        }
-        if open_enabled {
-            possible_tools.push("open");
-        }
-        if write_path.is_some() {
-            possible_tools.push("write");
-        }
-        let mut evidence = projection.evidence;
-        evidence.extend(recent_activity);
-        evidence.extend(derived);
-        let messages =
-            history.build_snapshot(&selected_prompt, &evidence, !tool_turn, |messages| {
-                let body = request::build_with_tools(
-                    &config.model,
-                    messages,
-                    config.budget.reserved_output,
-                    &possible_tools,
-                    grant.is_some(),
-                    &[],
-                );
-                request_fits(config, &body, turn_id.is_some())
-            })?;
-        (messages, epoch)
     };
     let mut workspace_used = false;
     let mut tool_used = false;
     let mut verified_diagnostic = None;
-    let (answer, persistable) = if local_capabilities {
+    let (mut answer, persistable) = if clarify_topic {
+        (
+            "Which topic do you mean? Please name it so I can use the right context.".into(),
+            true,
+        )
+    } else if local_capabilities {
         (
             if config.workspace_grant.is_some() {
                 request::project_capability_answer()
@@ -1300,7 +1349,7 @@ fn ask_selected_inner(
         )
         .into());
     }
-    if let Some(grant) = &config.terminal_grant {
+    if terminal_enabled && let Some(grant) = &config.terminal_grant {
         grant.check(&config.brains)?;
     }
     // File bytes and grounded answers can quote private source. Keep the
@@ -1327,8 +1376,19 @@ fn ask_selected_inner(
             Ok(engine.authority_epoch())
         })?
     } else if persistable {
-        if let Some(engine) = private_engine.as_mut() {
-            engine.commit_exchange(prompt, &answer, tool_used)?;
+        if let Some(engine) = private_engine.as_ref() {
+            let mut engine = engine
+                .lock()
+                .map_err(|_| io::Error::other("Private context lock poisoned"))?;
+            if let Err(error) = engine.commit_exchange(prompt, &answer, tool_used) {
+                if error.kind() == io::ErrorKind::StorageFull {
+                    answer.push_str(&format!(
+                        "\n\nNot saved to the private RAM chat: {error}. Close it to start fresh."
+                    ));
+                } else {
+                    return Err(error.into());
+                }
+            }
             active_authority_epoch(config)?
         } else {
             let mut engine = config
@@ -1342,9 +1402,26 @@ fn ask_selected_inner(
                 )
                 .into());
             }
-            engine
-                .commit_exchange(prompt, &answer, tool_used)
-                .map_err(|error| io::Error::other(format!("Context commit failed: {error}")))?;
+            let commit = match &config.admitted_chat {
+                Some(chat) => engine.commit_exchange_for_chat(
+                    prompt,
+                    &answer,
+                    tool_used,
+                    &chat.id,
+                    chat.epoch,
+                    config.admitted_turn_key.as_deref(),
+                ),
+                None => engine.commit_exchange(prompt, &answer, tool_used),
+            };
+            if let Err(error) = commit {
+                if error.kind() == io::ErrorKind::StorageFull {
+                    let (chat, epoch) = engine.active_chat()?;
+                    engine.record_unsaved_gap(&chat.id, epoch)?;
+                    answer.push_str(&format!("\n\nNot saved to this chat: {error}. Export or delete older chats, or adjust the configured limit before trying again."));
+                } else {
+                    return Err(io::Error::other(format!("Context commit failed: {error}")).into());
+                }
+            }
             engine.authority_epoch()
         }
     } else {
@@ -1437,6 +1514,25 @@ fn workspace_relevant(prompt: &str) -> bool {
         || lower
             .split(|character: char| !character.is_ascii_alphanumeric())
             .any(|word| matches!(word, "repo" | "file" | "files" | "folder" | "directory"))
+}
+
+/// Terminal readiness grants capability, but only an explicit diagnostic
+/// request should make the tool available during Ask.
+fn diagnostic_relevant(prompt: &str) -> bool {
+    let lower = prompt.trim_start().to_ascii_lowercase();
+    let requests_action = ["run ", "check ", "show ", "get ", "inspect ", "execute "]
+        .iter()
+        .any(|verb| lower.starts_with(verb));
+    let names_diagnostic = ["status", "diff", "test", "cargo", "diagnostic"]
+        .iter()
+        .any(|term| lower.contains(term));
+    (requests_action && names_diagnostic)
+        || lower.starts_with("git status")
+        || lower.starts_with("git diff")
+        || lower.starts_with("cargo check")
+        || lower.starts_with("cargo test")
+        || lower.starts_with("cargo --version")
+        || lower.contains("my git status")
 }
 
 /// An API question can be answered from the installed reference without
@@ -1606,6 +1702,7 @@ enum CheckedCall {
     WorkspaceList(String),
     RustDocs(Vec<String>),
     Diagnostic(crate::tools::terminal_sandbox::Diagnostic),
+    RejectedDiagnostic,
     Inspect(crate::tools::inspect::Topic),
     Open(crate::tools::open::Destination, String),
     Write(crate::tools::write::Proposal, String),
@@ -1689,6 +1786,9 @@ fn run_agent_with_status(
     let mut action_outcomes = Vec::new();
     let mut action_failed = false;
     let deadline = std::time::Instant::now() + recovery::TURN_TIMEOUT;
+    let diagnostic_enabled = config.workspace_grant.is_some()
+        && config.terminal_grant.is_some()
+        && diagnostic_relevant(prompt);
     let final_only = grant.is_some()
         || config.workspace_grant.is_some()
         || config.terminal_grant.is_some()
@@ -1700,7 +1800,7 @@ fn run_agent_with_status(
     let run = (|| -> AgentResult<String> {
         loop {
             ensure_active(options.cancelled)?;
-            if let Some(grant) = &config.terminal_grant {
+            if diagnostic_enabled && let Some(grant) = &config.terminal_grant {
                 grant.check(&config.brains)?;
             }
             let mut enabled = Vec::new();
@@ -1722,7 +1822,7 @@ fn run_agent_with_status(
                 && rust_doc_lookups == 0
                 && rust_doc_relevant(prompt)
                 && (grant.is_none() || read_succeeded)
-                && config.terminal_grant.is_none()
+                && !diagnostic_enabled
                 && write_path.is_none()
                 && !inspect_enabled
                 && !open_enabled
@@ -1734,7 +1834,7 @@ fn run_agent_with_status(
                 // budget, so this tool ends optional tool use for the turn.
                 enabled.clear();
             }
-            if config.terminal_grant.is_some() && !diagnostic_attempted {
+            if diagnostic_enabled && !diagnostic_attempted {
                 enabled.push("diagnostic");
             }
             let after_required_read = grant.is_none() || read_succeeded;
@@ -1785,6 +1885,7 @@ fn run_agent_with_status(
             };
             let reply = loop {
                 ensure_active(options.cancelled)?;
+                check_admitted_chat(config)?;
                 let timeout = recovery::remaining(deadline)?;
                 if let Some(reasoning) = options.reasoning.as_deref_mut() {
                     reasoning.provider_started();
@@ -1883,7 +1984,7 @@ fn run_agent_with_status(
                             )
                             .into());
                         }
-                        if !enabled.contains(&call.name()) {
+                        if !enabled.contains(&call.name()) && call.name() != "diagnostic" {
                             return Err(io::Error::new(
                                 io::ErrorKind::PermissionDenied,
                                 "Tool is not enabled for this request",
@@ -1938,11 +2039,20 @@ fn run_agent_with_status(
                             "rust_docs" => CheckedCall::RustDocs(crate::tools::rust_docs::parse(
                                 call.arguments(),
                             )?),
-                            "diagnostic" => CheckedCall::Diagnostic(
-                                crate::tools::terminal_sandbox::Diagnostic::parse(
-                                    call.arguments(),
-                                )?,
-                            ),
+                            "diagnostic" => {
+                                // Even an unadvertised model proposal gets a paired
+                                // rejection, so the provider can finish the answer.
+                                if enabled.contains(&"diagnostic") {
+                                    match crate::tools::terminal_sandbox::Diagnostic::parse(
+                                        call.arguments(),
+                                    ) {
+                                        Ok(diagnostic) => CheckedCall::Diagnostic(diagnostic),
+                                        Err(_) => CheckedCall::RejectedDiagnostic,
+                                    }
+                                } else {
+                                    CheckedCall::RejectedDiagnostic
+                                }
+                            }
                             "inspect" => CheckedCall::Inspect(crate::tools::inspect::parse(
                                 call.arguments(),
                             )?),
@@ -1979,6 +2089,7 @@ fn run_agent_with_status(
                     }
                     for (call, item) in calls.iter().zip(checked) {
                         ensure_active(options.cancelled)?;
+                        let rejected_diagnostic = matches!(item, CheckedCall::RejectedDiagnostic);
                         let result = match item {
                             CheckedCall::Read(name) => {
                                 let (content, truncated) = crate::tools::read::read_prefix(
@@ -2067,7 +2178,9 @@ fn run_agent_with_status(
                                         .root
                                         .display()
                                 );
+                                check_admitted_chat(config)?;
                                 if confirm(&summary)? {
+                                    check_admitted_chat(config)?;
                                     ensure_active(options.cancelled)?;
                                     terminal.check(&config.brains)?;
                                     match run_diagnostic(config, diagnostic, options.cancelled) {
@@ -2090,11 +2203,17 @@ fn run_agent_with_status(
                                     serde_json::json!({"ok":false,"error":"User denied or approval expired"})
                                 }
                             }
+                            CheckedCall::RejectedDiagnostic => {
+                                diagnostic_attempted = true;
+                                serde_json::json!({"ok":false,"error":"Diagnostic command is not allowed for this request; no approval was requested and no command was executed"})
+                            }
                             CheckedCall::Inspect(topic) => {
                                 serde_json::json!({"ok":true,"data":crate::tools::inspect::execute_topic(topic)?})
                             }
                             CheckedCall::Open(destination, summary) => {
+                                check_admitted_chat(config)?;
                                 if confirm(&summary)? {
+                                    check_admitted_chat(config)?;
                                     ensure_active(options.cancelled)?;
                                     match crate::tools::open::execute(&destination) {
                                         Ok(message) => {
@@ -2110,7 +2229,9 @@ fn run_agent_with_status(
                             }
                             CheckedCall::Write(proposal, summary) => {
                                 write_attempted = true;
+                                check_admitted_chat(config)?;
                                 if confirm(&summary)? {
+                                    check_admitted_chat(config)?;
                                     ensure_active(options.cancelled)?;
                                     match crate::tools::write::execute(proposal) {
                                         Ok(message) => {
@@ -2129,7 +2250,9 @@ fn run_agent_with_status(
                             }
                         };
                         let content = result.to_string();
-                        if matches!(call.name(), "open" | "write" | "diagnostic") {
+                        if !rejected_diagnostic
+                            && matches!(call.name(), "open" | "write" | "diagnostic")
+                        {
                             if call.name() == "diagnostic" {
                                 if let Some(exit) = result["exit_code"].as_i64() {
                                     action_outcomes
@@ -2393,6 +2516,7 @@ fn emit_while_active(
         .lock()
         .map_err(|_| io::Error::other("Answer emission state poisoned"))?;
     ensure_active(cancelled)?;
+    check_admitted_chat(config)?;
     on_answer(text)
 }
 
@@ -2525,6 +2649,10 @@ mod tests {
             terminal_grant: None,
             brains: crate::projects::selection::BrainRouter::new(engine.clone()).unwrap(),
             engine,
+            admitted_chat: None,
+            admitted_turn_key: None,
+            admitted_references: Vec::new(),
+            private_engine: None,
             reasoning: Arc::new(coordinator::ReasoningCoordinator::new()),
             context_started: true,
             screen_source: std::sync::Arc::new(crate::screen_capture::FixtureSource),
@@ -2543,6 +2671,284 @@ mod tests {
         ));
         config.brains.set_general(config.engine.clone()).unwrap();
         config
+    }
+
+    fn project_with_ready_terminal(listener: &TcpListener) -> (tempfile::TempDir, AgentConfig) {
+        let temp = tempfile::tempdir().unwrap();
+        let parent = temp.path().join(".config");
+        fs::create_dir(&parent).unwrap();
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+        let root = temp.path().join("source");
+        fs::create_dir(&root).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(
+            root.join("README.md"),
+            "Fixture project builds a small Rust assistant.",
+        )
+        .unwrap();
+        let registry = crate::projects::Registry::new(parent.join("dope-agent"));
+        let project = registry.create_existing("Fixture", &root).unwrap();
+        let mut config = test_config(listener);
+        config.memory_path = parent.join("dope-agent/memory.db");
+        config
+            .brains
+            .select_project(&registry, &project.id)
+            .unwrap();
+        let lease = config.brains.admit().unwrap();
+        config.engine = lease.engine.clone();
+        config.workspace_grant = lease.root_grant.clone();
+        config.terminal_grant = lease.terminal_grant.clone();
+        assert!(
+            config.terminal_grant.is_some(),
+            "fixture terminal must be ready"
+        );
+        let read = lease.root_grant.as_ref().unwrap();
+        let mut engine = config.engine.lock().unwrap();
+        let source = engine
+            .sync_project_document(read, &project.id, "README.md")
+            .unwrap()
+            .unwrap();
+        let epoch = engine.authority_epoch();
+        engine
+            .commit_project_fact(
+                read,
+                epoch,
+                source,
+                "Fixture project builds a small Rust assistant.",
+            )
+            .unwrap();
+        let (chat, epoch) = engine.active_chat().unwrap();
+        config.admitted_chat = Some(crate::protocol::ChatRef { id: chat.id, epoch });
+        drop(engine);
+        drop(lease);
+        (temp, config)
+    }
+
+    #[test]
+    fn project_knowledge_question_reaches_provider_without_diagnostic() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let (_temp, config) = project_with_ready_terminal(&listener);
+        let chat_id = config.admitted_chat.as_ref().unwrap().id.clone();
+        let provider = thread::spawn(move || {
+            let (mut wire, _) = listener.accept().unwrap();
+            let body = mock_request(&mut wire);
+            assert_eq!(
+                body["messages"].as_array().unwrap().last().unwrap()["content"],
+                "Tell me what you know about this project"
+            );
+            assert!(
+                body.to_string()
+                    .contains("Fixture project builds a small Rust assistant.")
+            );
+            assert!(!body["tools"].as_array().is_some_and(|tools| {
+                tools
+                    .iter()
+                    .any(|tool| tool["function"]["name"] == "diagnostic")
+            }));
+            mock_response(
+                &mut wire,
+                "200 OK",
+                &text_reply("This project builds a small Rust assistant.").to_string(),
+            );
+        });
+        let reply = ask_selected_context_outcome(
+            &config,
+            "Tell me what you know about this project",
+            TurnSelection::default(),
+            &mut |_| panic!("No diagnostic approval expected"),
+        )
+        .unwrap();
+        assert_eq!(reply.text, "This project builds a small Rust assistant.");
+        provider.join().unwrap();
+        let (turns, _) = config
+            .engine
+            .lock()
+            .unwrap()
+            .chat_turn_page(&chat_id, None)
+            .unwrap();
+        assert_eq!(turns.len(), 1);
+    }
+
+    #[test]
+    fn try_again_in_new_project_chat_is_clarification_without_diagnostic() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let (_temp, mut config) = project_with_ready_terminal(&listener);
+        let (old_chat, new_chat) = {
+            let mut engine = config.engine.lock().unwrap();
+            let (old, epoch) = engine.active_chat().unwrap();
+            engine
+                .commit_exchange("Earlier request", "OLD_CHAT_RAW_ONLY", false)
+                .unwrap();
+            let new = engine.create_chat("Fresh").unwrap();
+            let epoch = engine.select_chat(&new.id, epoch).unwrap();
+            config.admitted_chat = Some(crate::protocol::ChatRef {
+                id: new.id.clone(),
+                epoch,
+            });
+            (old.id, new.id)
+        };
+        let provider = thread::spawn(move || {
+            let (mut wire, _) = listener.accept().unwrap();
+            let body = mock_request(&mut wire);
+            assert_eq!(
+                body["messages"].as_array().unwrap().last().unwrap()["content"],
+                "try again"
+            );
+            assert!(!body.to_string().contains("OLD_CHAT_RAW_ONLY"));
+            assert!(!body["tools"].as_array().is_some_and(|tools| {
+                tools
+                    .iter()
+                    .any(|tool| tool["function"]["name"] == "diagnostic")
+            }));
+            mock_response(
+                &mut wire,
+                "200 OK",
+                &text_reply("What would you like me to retry?").to_string(),
+            );
+        });
+        let reply = ask_selected_context_outcome(
+            &config,
+            "try again",
+            TurnSelection::default(),
+            &mut |_| panic!("No diagnostic approval expected"),
+        )
+        .unwrap();
+        assert_eq!(reply.text, "What would you like me to retry?");
+        provider.join().unwrap();
+        let engine = config.engine.lock().unwrap();
+        assert_eq!(engine.chat_turn_page(&old_chat, None).unwrap().0.len(), 1);
+        let (turns, _) = engine.chat_turn_page(&new_chat, None).unwrap();
+        assert_eq!(turns.len(), 1);
+        assert_eq!(
+            engine.transcript_usage().unwrap().active_chat_unsaved_gaps,
+            0
+        );
+    }
+
+    #[test]
+    fn explicit_git_request_advertises_diagnostic_and_invalid_command_never_runs() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let (_temp, config) = project_with_ready_terminal(&listener);
+        let chat_id = config.admitted_chat.as_ref().unwrap().id.clone();
+        let provider = thread::spawn(move || {
+            let (mut wire, _) = listener.accept().unwrap();
+            let body = mock_request(&mut wire);
+            assert!(
+                body["tools"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|tool| tool["function"]["name"] == "diagnostic")
+            );
+            mock_response(
+                &mut wire,
+                "200 OK",
+                &tool_call(
+                    "diagnostic",
+                    r#"{"executable":"/usr/bin/git","argv":["status","--porcelain"]}"#,
+                )
+                .to_string(),
+            );
+            let (mut wire, _) = listener.accept().unwrap();
+            let body = mock_request(&mut wire);
+            let messages = body["messages"].as_array().unwrap();
+            assert_eq!(
+                messages[messages.len() - 2]["tool_calls"][0]["id"],
+                "call_001"
+            );
+            assert_eq!(messages.last().unwrap()["tool_call_id"], "call_001");
+            let result: serde_json::Value =
+                serde_json::from_str(messages.last().unwrap()["content"].as_str().unwrap())
+                    .unwrap();
+            assert_eq!(result["ok"], false);
+            assert!(
+                result["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("no approval was requested and no command was executed")
+            );
+            assert!(!body["tools"].as_array().is_some_and(|tools| {
+                tools
+                    .iter()
+                    .any(|tool| tool["function"]["name"] == "diagnostic")
+            }));
+            mock_response(
+                &mut wire,
+                "200 OK",
+                &text_reply("That command was rejected; use the fixed Git status profile.")
+                    .to_string(),
+            );
+        });
+        let reply = ask_selected_context_outcome(
+            &config,
+            "Run git status for this project",
+            TurnSelection::default(),
+            &mut |_| panic!("Invalid proposal reached approval"),
+        )
+        .unwrap();
+        assert_eq!(
+            reply.text,
+            "That command was rejected; use the fixed Git status profile."
+        );
+        provider.join().unwrap();
+        assert_eq!(
+            config
+                .engine
+                .lock()
+                .unwrap()
+                .chat_turn_page(&chat_id, None)
+                .unwrap()
+                .0
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn unadvertised_diagnostic_proposal_does_not_break_project_knowledge_answer() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let (_temp, config) = project_with_ready_terminal(&listener);
+        let provider = thread::spawn(move || {
+            let (mut wire, _) = listener.accept().unwrap();
+            let body = mock_request(&mut wire);
+            assert!(!body["tools"].as_array().is_some_and(|tools| {
+                tools
+                    .iter()
+                    .any(|tool| tool["function"]["name"] == "diagnostic")
+            }));
+            mock_response(
+                &mut wire,
+                "200 OK",
+                &tool_call(
+                    "diagnostic",
+                    r#"{"executable":"/usr/bin/git","argv":["status","--porcelain"]}"#,
+                )
+                .to_string(),
+            );
+            let (mut wire, _) = listener.accept().unwrap();
+            let body = mock_request(&mut wire);
+            let result: serde_json::Value = serde_json::from_str(
+                body["messages"].as_array().unwrap().last().unwrap()["content"]
+                    .as_str()
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(result["ok"], false);
+            mock_response(
+                &mut wire,
+                "200 OK",
+                &text_reply("Fixture project builds a Rust assistant.").to_string(),
+            );
+        });
+        let reply = ask_selected_context_outcome(
+            &config,
+            "Tell me what you know about this project",
+            TurnSelection::default(),
+            &mut |_| panic!("Unadvertised proposal reached approval"),
+        )
+        .unwrap();
+        assert_eq!(reply.text, "Fixture project builds a Rust assistant.");
+        provider.join().unwrap();
     }
 
     #[test]
@@ -2785,6 +3191,13 @@ mod tests {
         fs::write(&path, "F1 selected content").unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let config = test_config(&listener);
+        let epoch = config.engine.lock().unwrap().active_chat().unwrap().1;
+        config
+            .engine
+            .lock()
+            .unwrap()
+            .set_active_saved_memory(epoch, false)
+            .unwrap();
         let server = thread::spawn(move || {
             let (mut wire, _) = listener.accept().unwrap();
             let body = mock_request(&mut wire);
@@ -4824,6 +5237,10 @@ mod tests {
             terminal_grant: None,
             brains: crate::projects::selection::BrainRouter::new(engine.clone()).unwrap(),
             engine,
+            admitted_chat: None,
+            admitted_turn_key: None,
+            admitted_references: Vec::new(),
+            private_engine: None,
             reasoning: Arc::new(coordinator::ReasoningCoordinator::new()),
             context_started: true,
             screen_source: std::sync::Arc::new(crate::screen_capture::FixtureSource),
@@ -5026,6 +5443,10 @@ mod tests {
             terminal_grant: None,
             brains: crate::projects::selection::BrainRouter::new(engine.clone()).unwrap(),
             engine,
+            admitted_chat: None,
+            admitted_turn_key: None,
+            admitted_references: Vec::new(),
+            private_engine: None,
             reasoning: Arc::new(coordinator::ReasoningCoordinator::new()),
             context_started: true,
             screen_source: std::sync::Arc::new(crate::screen_capture::FixtureSource),
@@ -5872,7 +6293,7 @@ mod tests {
     }
 
     #[test]
-    fn ordinary_or_questions_reach_the_provider_through_streamed_ask() {
+    fn ordinary_or_questions_reach_provider_in_saved_memory_off_chat() {
         let prompts = [
             "For a synthetic test, is a square or a circle the shape with four corners?",
             "For a synthetic test, is Git or Mercurial a version control system?",
@@ -5880,7 +6301,19 @@ mod tests {
             "For a synthetic test, is the marker left or right of the circle?",
         ];
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let config = test_config(&listener);
+        let mut config = test_config(&listener);
+        let chat = {
+            let mut engine = config.engine.lock().unwrap();
+            let (chat, epoch) = engine.active_chat().unwrap();
+            engine.set_active_saved_memory(epoch, false).unwrap();
+            chat
+        };
+        let (selected, epoch) = config.engine.lock().unwrap().active_chat().unwrap();
+        assert_eq!(selected.id, chat.id);
+        config.admitted_chat = Some(crate::protocol::ChatRef {
+            id: chat.id.clone(),
+            epoch,
+        });
         let server = thread::spawn(move || {
             for prompt in prompts {
                 let (mut wire, _) = listener.accept().unwrap();
@@ -5895,58 +6328,66 @@ mod tests {
             }
         });
         for (index, prompt) in prompts.into_iter().enumerate() {
-            let answer = ask_selected_stream(
-                &config,
-                96_020 + index as u64,
-                prompt,
-                None,
-                None,
-                &mut |_| panic!("No action"),
-                &mut |_| Ok(()),
-            )
-            .unwrap();
-            assert_eq!(answer, "provider answer");
+            assert_eq!(
+                ask_selected_stream(
+                    &config,
+                    96_020 + index as u64,
+                    prompt,
+                    None,
+                    None,
+                    &mut |_| panic!("No action"),
+                    &mut |_| Ok(())
+                )
+                .unwrap(),
+                "provider answer"
+            );
         }
         server.join().unwrap();
+        let engine = config.engine.lock().unwrap();
         assert_eq!(
-            config
-                .engine
-                .lock()
-                .unwrap()
-                .recent_exchanges()
-                .unwrap()
-                .len(),
+            engine.chat_turn_page(&chat.id, None).unwrap().0.len(),
             prompts.len()
+        );
+        assert_eq!(
+            engine.transcript_usage().unwrap().active_chat_unsaved_gaps,
+            0
         );
     }
 
     #[test]
-    fn visible_ambiguous_clarification_is_recorded_but_private_one_is_not() {
+    fn clarification_is_recorded_or_visibly_marked_unsaved_in_active_chat() {
         let dir = private_tempdir();
         let path = dir.path().join("memory.db");
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let config = enabled_config(&listener, &path);
+        let mut config = enabled_config(&listener, &path);
         let prompt = "What about it?";
         let clarification =
             "Which topic do you mean? Please name it so I can use the right context.";
-        let mut visible = String::new();
-        assert_eq!(
-            ask_selected_stream(
-                &config,
-                96_030,
-                prompt,
-                None,
-                None,
-                &mut |_| panic!("No action"),
-                &mut |text| {
-                    visible.push_str(text);
-                    Ok(())
-                }
-            )
-            .unwrap(),
-            clarification
-        );
-        assert_eq!(visible, clarification);
+        let (chat, epoch) = config.engine.lock().unwrap().active_chat().unwrap();
+        config.admitted_chat = Some(crate::protocol::ChatRef {
+            id: chat.id.clone(),
+            epoch,
+        });
+        let reply = ask_selected_stream(
+            &config,
+            96_030,
+            prompt,
+            None,
+            None,
+            &mut |_| panic!("No action"),
+            &mut |_| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(reply, clarification);
+        {
+            let engine = config.engine.lock().unwrap();
+            let (turns, _) = engine.chat_turn_page(&chat.id, None).unwrap();
+            assert_eq!(turns.len(), 1);
+            assert_eq!(
+                engine.transcript_usage().unwrap().active_chat_unsaved_gaps,
+                0
+            );
+        }
         assert_eq!(
             stored_rows(&path),
             vec![(prompt.into(), clarification.into(), 0)]
@@ -5955,9 +6396,34 @@ mod tests {
             ask_private(&config, prompt, None, None, &mut |_| panic!("No action")).unwrap(),
             clarification
         );
+        assert_eq!(stored_rows(&path).len(), 1);
+
+        {
+            let mut engine = config.engine.lock().unwrap();
+            for index in 0..9 {
+                engine
+                    .commit_exchange(&format!("filler {index}"), "prior", false)
+                    .unwrap();
+            }
+            engine.configure_transcript_turn_limit(10).unwrap();
+        }
+        let unsaved = ask_selected_stream(
+            &config,
+            96_031,
+            prompt,
+            None,
+            None,
+            &mut |_| panic!("No action"),
+            &mut |_| Ok(()),
+        )
+        .unwrap();
+        assert!(unsaved.starts_with(clarification));
+        assert!(unsaved.contains("Not saved to this chat"));
+        let engine = config.engine.lock().unwrap();
+        assert_eq!(engine.transcript_usage().unwrap().retained_turns, 10);
         assert_eq!(
-            stored_rows(&path),
-            vec![(prompt.into(), clarification.into(), 0)]
+            engine.transcript_usage().unwrap().active_chat_unsaved_gaps,
+            1
         );
     }
 

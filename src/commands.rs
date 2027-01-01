@@ -1,5 +1,6 @@
 use crate::protocol::{
-    MemoryTarget, ObservationAction, ObservationScope, ObservationStatus, Request, Response,
+    BrainId, MemoryTarget, ObservationAction, ObservationScope, ObservationStatus, Request,
+    Response,
 };
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::process::ExitCode;
@@ -111,6 +112,115 @@ pub fn ipc_action(request: Request) -> ExitCode {
 
         Ok(Response::Message { text }) => {
             println!("{text}");
+            ExitCode::SUCCESS
+        }
+
+        Ok(Response::ChatStatus {
+            brain,
+            brain_epoch,
+            chat,
+            chat_epoch,
+            usage,
+            private_active,
+        }) => {
+            println!(
+                "Chat {}: {} ({brain:?}, brain epoch {brain_epoch}, chat epoch {chat_epoch}; {}, {}, saved memory {}; {}/{} turns, {}/{} payload bytes, {} unsaved gaps)",
+                chat.id,
+                chat.title,
+                chat.completeness,
+                if chat.archived {
+                    "archived"
+                } else {
+                    "unarchived"
+                },
+                if chat.use_saved_memory { "on" } else { "off" },
+                usage.retained_turns,
+                usage.turn_limit,
+                usage.payload_bytes,
+                usage.payload_limit_bytes,
+                usage.active_chat_unsaved_gaps
+            );
+            if private_active {
+                println!("Private RAM chat is active");
+            }
+            ExitCode::SUCCESS
+        }
+
+        Ok(Response::ChatCreated {
+            brain,
+            brain_epoch,
+            chat,
+        }) => {
+            println!(
+                "Created chat {}: {} ({brain:?}, brain epoch {brain_epoch})",
+                chat.id, chat.title
+            );
+            ExitCode::SUCCESS
+        }
+
+        Ok(Response::ChatPage {
+            entries,
+            next_after,
+            ..
+        }) => {
+            for chat in entries {
+                println!(
+                    "{}  {}  [{}{}]",
+                    chat.id,
+                    chat.title,
+                    chat.completeness,
+                    if chat.archived { ", archived" } else { "" }
+                );
+            }
+            if let Some(cursor) = next_after {
+                println!("More chats: dope-agent chat list {cursor}");
+            }
+            ExitCode::SUCCESS
+        }
+
+        Ok(Response::ChatTurnPage {
+            entries,
+            next_before,
+            ..
+        }) => {
+            for turn in entries {
+                println!(
+                    "{}:{}  {}  User: {}  Assistant: {}{}",
+                    turn.exchange_id,
+                    turn.revision,
+                    turn.created_at,
+                    turn.user_preview,
+                    turn.answer_preview,
+                    if turn.tool_backed {
+                        " [tool-backed]"
+                    } else {
+                        ""
+                    }
+                );
+            }
+            if let Some(cursor) = next_before {
+                println!("More turns before ID {cursor}");
+            }
+            ExitCode::SUCCESS
+        }
+
+        Ok(Response::ChatExportPrepared { ticket }) => {
+            println!(
+                "Export preview ready: {} bytes, SHA-256 {}, {} included turns",
+                ticket.bytes, ticket.sha256, ticket.included_turns
+            );
+            ExitCode::SUCCESS
+        }
+        Ok(Response::ChatExportChunk { text, .. }) => {
+            print!("{text}");
+            ExitCode::SUCCESS
+        }
+        Ok(Response::ChatExportSaved {
+            path,
+            bytes,
+            sha256,
+        }) => {
+            println!("Saved {bytes} bytes to {path} (SHA-256 {sha256})");
             ExitCode::SUCCESS
         }
 
@@ -459,7 +569,8 @@ pub fn ipc_action(request: Request) -> ExitCode {
             | Response::SpeechAudio { .. }
             | Response::SpeechCancelled { .. }
             | Response::SpeechError { .. }
-            | Response::Models { .. },
+            | Response::Models { .. }
+            | Response::ChatTurnTextChunk { .. },
         ) => ExitCode::FAILURE,
 
         Ok(Response::Error { message }) => {
@@ -561,6 +672,296 @@ pub fn version() {
     println!("Dope Agent v{}", env!("CARGO_PKG_VERSION"));
 }
 
+/// Build every owner chat command from a fresh daemon status. The echoed
+/// brain and chat epochs prevent a second client from retargeting it.
+pub fn chat_action(args: &[String]) -> ExitCode {
+    let status = crate::ipc::request_with_approval(&Request::ChatStatus, &mut |_, _| Ok(false));
+    let (brain, epoch, chat, chat_epoch) = match status {
+        Ok(Response::ChatStatus {
+            brain,
+            brain_epoch,
+            chat,
+            chat_epoch,
+            ..
+        }) => (brain, brain_epoch, chat, chat_epoch),
+        Ok(Response::Error { message }) => {
+            eprintln!("{message}");
+            return ExitCode::FAILURE;
+        }
+        Ok(other) => {
+            eprintln!("Unexpected chat status: {other:?}");
+            return ExitCode::FAILURE;
+        }
+        Err(error) => {
+            eprintln!("Could not contact Dope Agent: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if args
+        .first()
+        .is_some_and(|action| action == "export-preview" || action == "export-save")
+    {
+        return chat_export_action(args, brain, epoch, chat_epoch);
+    }
+    let request = match args {
+        [action] if action == "status" => Request::ChatStatus,
+        [action] if action == "list" => Request::ChatList {
+            brain,
+            epoch,
+            after_id: None,
+            query: None,
+        },
+        [action, after] if action == "list" => Request::ChatList {
+            brain,
+            epoch,
+            after_id: Some(after.clone()),
+            query: None,
+        },
+        [action, words @ ..] if action == "search" && !words.is_empty() => Request::ChatList {
+            brain,
+            epoch,
+            after_id: None,
+            query: Some(words.join(" ")),
+        },
+        [action, id] if action == "turns" => Request::ChatTurns {
+            brain,
+            epoch,
+            chat_id: id.clone(),
+            before_id: None,
+        },
+        [action, id, raw_before] if action == "turns" => {
+            let Ok(before_id) = raw_before.parse::<i64>() else {
+                eprintln!("Turn cursor must be a positive ID.");
+                return ExitCode::FAILURE;
+            };
+            Request::ChatTurns {
+                brain,
+                epoch,
+                chat_id: id.clone(),
+                before_id: Some(before_id),
+            }
+        }
+        [action, words @ ..] if action == "new" && !words.is_empty() => Request::ChatCreate {
+            brain,
+            epoch,
+            title: words.join(" "),
+        },
+        [action, id] if action == "select" => Request::ChatSelect {
+            brain,
+            epoch,
+            chat_id: id.clone(),
+            expected_chat_epoch: chat_epoch,
+        },
+        [action, words @ ..] if action == "rename" && !words.is_empty() => Request::ChatRename {
+            brain,
+            epoch,
+            chat_id: chat.id,
+            expected_chat_epoch: chat_epoch,
+            title: words.join(" "),
+        },
+        [action] if action == "archive" || action == "unarchive" => Request::ChatArchive {
+            brain,
+            epoch,
+            chat_id: chat.id,
+            expected_chat_epoch: chat_epoch,
+            archived: action == "archive",
+        },
+        [action, id] if action == "delete" => Request::ChatDelete {
+            brain,
+            epoch,
+            chat_id: id.clone(),
+            expected_chat_epoch: chat_epoch,
+            confirm_id: id.clone(),
+        },
+        [action] if action == "clear" => Request::ChatClear {
+            brain,
+            epoch,
+            chat_id: chat.id,
+            expected_chat_epoch: chat_epoch,
+        },
+        [action, state] if action == "memory" && (state == "on" || state == "off") => {
+            Request::ChatSavedMemory {
+                brain,
+                epoch,
+                chat_id: chat.id,
+                expected_chat_epoch: chat_epoch,
+                enabled: state == "on",
+            }
+        }
+        [action] if action == "private-close" => Request::PrivateChatClose,
+        [action, source_chat, raw_id, raw_revision, words @ ..]
+            if action == "ask-with" && !words.is_empty() =>
+        {
+            let (Ok(exchange_id), Ok(revision)) =
+                (raw_id.parse::<i64>(), raw_revision.parse::<i64>())
+            else {
+                eprintln!("Turn ID and revision must be positive integers.");
+                return ExitCode::FAILURE;
+            };
+            Request::ScopedAsk {
+                brain,
+                epoch,
+                chat: Some(crate::protocol::ChatRef {
+                    id: chat.id,
+                    epoch: chat_epoch,
+                }),
+                turn_key: None,
+                references: vec![crate::protocol::ChatTurnRef {
+                    chat_id: source_chat.clone(),
+                    exchange_id,
+                    revision,
+                }],
+                prompt: words.join(" "),
+                read_path: None,
+                write_path: None,
+                model: None,
+                image_path: None,
+                private: false,
+            }
+        }
+        _ => {
+            eprintln!(
+                "Usage: chat status|list [after-id]|search <query>|turns <chat-id> [before-id]|new <title>|select <id>|rename <title>|archive|unarchive|delete <active-id>|clear|memory on|off|private-close|ask-with <chat-id> <turn-id> <revision> <prompt>|export-preview <chat-id> [id:revision ...] [--include-tools]|export-save <chat-id> <path> [id:revision ...] [--include-tools]"
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+    ipc_action(request)
+}
+
+/// CLI Save prints the exact preview first and requires an interactive
+/// confirmation. The daemon still rechecks every source and the preview hash.
+fn chat_export_action(args: &[String], brain: BrainId, epoch: u64, chat_epoch: i64) -> ExitCode {
+    let save = args[0] == "export-save";
+    let minimum = if save { 3 } else { 2 };
+    if args.len() < minimum {
+        eprintln!(
+            "Usage: chat export-preview <chat-id> [id:revision ...] [--include-tools] | chat export-save <chat-id> <absolute.md> [id:revision ...] [--include-tools]"
+        );
+        return ExitCode::FAILURE;
+    }
+    let chat_id = args[1].clone();
+    let path = save.then(|| args[2].clone());
+    let raw_turns = &args[minimum..];
+    let include_tool_backed = raw_turns
+        .last()
+        .is_some_and(|part| part == "--include-tools");
+    let raw_turns = if include_tool_backed {
+        &raw_turns[..raw_turns.len() - 1]
+    } else {
+        raw_turns
+    };
+    if raw_turns.len() > 16 {
+        eprintln!("Select at most 16 turns for one export.");
+        return ExitCode::FAILURE;
+    }
+    let mut turns = Vec::new();
+    for raw in raw_turns {
+        let Some((id, revision)) = raw.split_once(':') else {
+            eprintln!("Use exact turn IDs as id:revision from chat turns.");
+            return ExitCode::FAILURE;
+        };
+        let (Ok(exchange_id), Ok(revision)) = (id.parse::<i64>(), revision.parse::<i64>()) else {
+            eprintln!("Use exact positive turn IDs and revisions.");
+            return ExitCode::FAILURE;
+        };
+        turns.push(crate::protocol::ChatTurnRef {
+            chat_id: chat_id.clone(),
+            exchange_id,
+            revision,
+        });
+    }
+    let response = crate::ipc::request_with_approval(
+        &Request::ChatExportPreview {
+            brain,
+            epoch,
+            chat_id,
+            expected_chat_epoch: chat_epoch,
+            turns,
+            include_tool_backed,
+        },
+        &mut |_, _| Ok(false),
+    );
+    let ticket = match response {
+        Ok(Response::ChatExportPrepared { ticket }) => ticket,
+        Ok(Response::Error { message }) => {
+            eprintln!("{message}");
+            return ExitCode::FAILURE;
+        }
+        Ok(other) => {
+            eprintln!("Unexpected export preview: {other:?}");
+            return ExitCode::FAILURE;
+        }
+        Err(error) => {
+            eprintln!("Could not preview export: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let mut markdown = String::with_capacity(ticket.bytes);
+    let mut offset = 0;
+    loop {
+        let response = crate::ipc::request_with_approval(
+            &Request::ChatExportRead {
+                ticket: ticket.clone(),
+                offset,
+            },
+            &mut |_, _| Ok(false),
+        );
+        match response {
+            Ok(Response::ChatExportChunk {
+                offset: returned,
+                text,
+                next_offset,
+            }) if returned == offset => {
+                markdown.push_str(&text);
+                match next_offset {
+                    Some(next) if next > offset => offset = next,
+                    None => break,
+                    _ => {
+                        eprintln!("Invalid export preview chunk");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
+            Ok(Response::Error { message }) => {
+                eprintln!("{message}");
+                return ExitCode::FAILURE;
+            }
+            Ok(other) => {
+                eprintln!("Unexpected export chunk: {other:?}");
+                return ExitCode::FAILURE;
+            }
+            Err(error) => {
+                eprintln!("Could not read export preview: {error}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    use sha2::{Digest, Sha256};
+    if markdown.len() != ticket.bytes
+        || format!("{:x}", Sha256::digest(markdown.as_bytes())) != ticket.sha256
+    {
+        eprintln!("Export preview changed; preview again.");
+        return ExitCode::FAILURE;
+    }
+    print!("{markdown}");
+    if !save {
+        return ExitCode::SUCCESS;
+    }
+    let path = path.expect("save path checked above");
+    if !io::stdin().is_terminal() {
+        eprintln!("Interactive review is required before saving an export.");
+        return ExitCode::FAILURE;
+    }
+    println!("\nSave this exact preview to {path}? Type yes to continue:");
+    let mut answer = String::new();
+    if io::stdin().read_line(&mut answer).is_err() || answer.trim() != "yes" {
+        eprintln!("Export was not saved.");
+        return ExitCode::FAILURE;
+    }
+    ipc_action(Request::ChatExportSave { ticket, path })
+}
+
 pub fn help() {
     println!(
         "{}",
@@ -570,7 +971,9 @@ pub fn help() {
             "desktop  Open the Slint desktop client\n",
             "ask      Ask the agent a question\n",
             "ask --file <path> <message>  Ask about a selected file\n",
-            "ask --private <message>      Ask one isolated private turn\n",
+            "ask --private <message>      Continue an isolated RAM chat until close or switch\n",
+            "chat status|list|search|turns|new|select|rename|archive|unarchive|delete|clear|memory|private-close|ask-with  Manage the selected brain's chats\n",
+            "chat export-preview|export-save  Review selected completed turns as Markdown, then save to a chosen .md path\n",
             "memory list [before-id]  Show bounded context previews\n",
             "memory search <query>    Search active context, including uncertain records\n",
             "memory inspect <id>     Show source, scope, uncertainty and provenance\n",

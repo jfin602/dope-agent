@@ -9,6 +9,75 @@ pub enum BrainId {
     Project(String),
 }
 
+/// The daemon reports this opaque identity with one selected brain. Clients
+/// echo it on scoped turns so an old window cannot silently target a new chat.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatRef {
+    pub id: String,
+    pub epoch: i64,
+}
+
+/// A one-request owner selection of a completed turn in another chat of the
+/// currently selected brain. The daemon rechecks each field in SQLite.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatTurnRef {
+    pub chat_id: String,
+    pub exchange_id: i64,
+    pub revision: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatSummary {
+    pub id: String,
+    pub title: String,
+    pub created_at: String,
+    pub updated_at: String,
+    pub archived: bool,
+    pub use_saved_memory: bool,
+    pub completeness: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatUsage {
+    pub retained_turns: i64,
+    pub turn_limit: i64,
+    pub payload_bytes: i64,
+    pub payload_limit_bytes: i64,
+    pub active_chat_unsaved_gaps: i64,
+}
+
+/// A bounded owner-facing transcript row. The preview is display text only;
+/// one-turn references and exports recheck the stable ID and revision.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatTurnSummary {
+    pub chat_id: String,
+    pub exchange_id: i64,
+    pub revision: i64,
+    pub created_at: String,
+    pub user_preview: String,
+    pub answer_preview: String,
+    pub tool_backed: bool,
+}
+
+/// Stateless preview identity. Each read and save re-renders authoritative
+/// rows and compares the SHA-256, so changed sources require a new preview.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatExportTicket {
+    pub brain: BrainId,
+    pub brain_epoch: u64,
+    pub chat_id: String,
+    pub expected_chat_epoch: i64,
+    pub turns: Vec<ChatTurnRef>,
+    pub include_tool_backed: bool,
+    pub exported_at: String,
+    pub sha256: String,
+    pub bytes: usize,
+    pub included_turns: usize,
+    pub omitted_tool_backed: usize,
+    pub omitted_ineligible: usize,
+    pub completeness: String,
+}
+
 /// Owner-authored learning notes. These labels never assert that a model
 /// response or a file change proved mastery.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -41,6 +110,89 @@ pub enum Request {
     },
     Models,
     BrainStatus,
+    ChatStatus,
+    ChatList {
+        brain: BrainId,
+        epoch: u64,
+        after_id: Option<String>,
+        query: Option<String>,
+    },
+    ChatTurns {
+        brain: BrainId,
+        epoch: u64,
+        chat_id: String,
+        before_id: Option<i64>,
+    },
+    ChatTurnText {
+        brain: BrainId,
+        epoch: u64,
+        chat_id: String,
+        exchange_id: i64,
+        revision: i64,
+        offset: usize,
+    },
+    ChatCreate {
+        brain: BrainId,
+        epoch: u64,
+        title: String,
+    },
+    ChatSelect {
+        brain: BrainId,
+        epoch: u64,
+        chat_id: String,
+        expected_chat_epoch: i64,
+    },
+    ChatDelete {
+        brain: BrainId,
+        epoch: u64,
+        chat_id: String,
+        expected_chat_epoch: i64,
+        confirm_id: String,
+    },
+    ChatRename {
+        brain: BrainId,
+        epoch: u64,
+        chat_id: String,
+        expected_chat_epoch: i64,
+        title: String,
+    },
+    ChatArchive {
+        brain: BrainId,
+        epoch: u64,
+        chat_id: String,
+        expected_chat_epoch: i64,
+        archived: bool,
+    },
+    ChatSavedMemory {
+        brain: BrainId,
+        epoch: u64,
+        chat_id: String,
+        expected_chat_epoch: i64,
+        enabled: bool,
+    },
+    ChatClear {
+        brain: BrainId,
+        epoch: u64,
+        chat_id: String,
+        expected_chat_epoch: i64,
+    },
+    ChatExportPreview {
+        brain: BrainId,
+        epoch: u64,
+        chat_id: String,
+        expected_chat_epoch: i64,
+        turns: Vec<ChatTurnRef>,
+        include_tool_backed: bool,
+    },
+    ChatExportRead {
+        ticket: ChatExportTicket,
+        offset: usize,
+    },
+    ChatExportSave {
+        ticket: ChatExportTicket,
+        path: String,
+    },
+    PrivateChatClose,
     TerminalStatus,
     TerminalChange {
         brain: BrainId,
@@ -72,6 +224,14 @@ pub enum Request {
     ScopedAsk {
         brain: BrainId,
         epoch: u64,
+        #[serde(default)]
+        chat: Option<ChatRef>,
+        /// Stable across a client retry. Older clients omit this and use the
+        /// selected chat without delivery reconciliation.
+        #[serde(default)]
+        turn_key: Option<String>,
+        #[serde(default)]
+        references: Vec<ChatTurnRef>,
         prompt: String,
         read_path: Option<String>,
         write_path: Option<String>,
@@ -82,6 +242,12 @@ pub enum Request {
     ScopedAskStream {
         brain: BrainId,
         epoch: u64,
+        #[serde(default)]
+        chat: Option<ChatRef>,
+        #[serde(default)]
+        turn_key: Option<String>,
+        #[serde(default)]
+        references: Vec<ChatTurnRef>,
         turn_id: u64,
         prompt: String,
         read_path: Option<String>,
@@ -320,6 +486,56 @@ pub enum Response {
         root: Option<String>,
         epoch: u64,
         read_granted: bool,
+    },
+    ChatStatus {
+        brain: BrainId,
+        brain_epoch: u64,
+        chat: ChatSummary,
+        chat_epoch: i64,
+        usage: ChatUsage,
+        private_active: bool,
+    },
+    ChatCreated {
+        brain: BrainId,
+        brain_epoch: u64,
+        chat: ChatSummary,
+    },
+    ChatPage {
+        brain: BrainId,
+        brain_epoch: u64,
+        entries: Vec<ChatSummary>,
+        next_after: Option<String>,
+    },
+    ChatTurnPage {
+        brain: BrainId,
+        brain_epoch: u64,
+        chat_id: String,
+        entries: Vec<ChatTurnSummary>,
+        next_before: Option<i64>,
+    },
+    ChatTurnTextChunk {
+        brain: BrainId,
+        brain_epoch: u64,
+        chat_id: String,
+        exchange_id: i64,
+        revision: i64,
+        offset: usize,
+        user_bytes: usize,
+        text: String,
+        next_offset: Option<usize>,
+    },
+    ChatExportPrepared {
+        ticket: ChatExportTicket,
+    },
+    ChatExportChunk {
+        offset: usize,
+        text: String,
+        next_offset: Option<usize>,
+    },
+    ChatExportSaved {
+        path: String,
+        bytes: usize,
+        sha256: String,
     },
     TerminalStatus {
         brain: BrainId,

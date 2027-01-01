@@ -1,6 +1,6 @@
 # Chats and exportable transcripts — implementation stack
 
-**Status: prepared on 2026-12-31; no prompt executed.** The owner approved the product design in [CHATS.md](../../CHATS.md) and requested these prompts and an [orchestrator](ORCHESTRATOR.md). This documentation request does not authorize source implementation, a real-profile database migration, installed-service changes or an Idea Miner write. The historical learner checkpoint remains MVP 4.1.
+**Status: 01–07 source/fixture boundaries completed in an isolated worktree; integrated qualification remains PARTIAL overall on 2026-12-31.** The owner separately authorized execution of the [orchestrator](ORCHESTRATOR.md). See the [qualification receipts](qualification/) for each accepted boundary. This does not qualify the real profile, installed service, live model or physical voice. The historical learner checkpoint remains MVP 4.1.
 
 ## Fixed contract
 

@@ -7,17 +7,24 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io;
+use std::ops::Deref;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
-use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, Savepoint, Transaction, params};
 use serde::{Deserialize, Serialize};
 
 use crate::config::AgentPaths;
 
 mod derived;
 mod diagnostic;
+mod export;
+pub(crate) use export::RenderedExport;
 mod project_source;
+// Some owner-facing chat operations are intentionally wired by later bounds.
+#[allow(dead_code)]
+mod chats;
+pub(crate) use chats::valid_turn_key;
 pub(crate) use derived::{
     Attribution, ConsolidationSource, DerivedCandidate, DerivedKind, ObservationOrigin, ProjectFact,
 };
@@ -26,7 +33,10 @@ use derived::{
 };
 pub(crate) use diagnostic::VerifiedDiagnostic;
 
-const VERSION: i64 = 11;
+const VERSION: i64 = 14;
+const LIFECYCLE_PREVIOUS_VERSION: i64 = 13;
+const TURN_KEY_PREVIOUS_VERSION: i64 = 12;
+const CHAT_PREVIOUS_VERSION: i64 = 11;
 const PROJECT_SOURCE_PREVIOUS_VERSION: i64 = 10;
 const DIAGNOSTIC_PREVIOUS_VERSION: i64 = 9;
 const MAINTENANCE_VERSION: i64 = 8;
@@ -78,6 +88,18 @@ CREATE VIRTUAL TABLE derived_fts USING fts5(text, tokenize='unicode61')";
 /// A consumed source revision remains consumed after its generated claim is
 /// forgotten. This is bounded bookkeeping in the same authoritative store.
 const MAINTENANCE_SCHEMA: &str = "CREATE TABLE maintenance_sources (source_id INTEGER NOT NULL CHECK(source_id > 0), source_revision INTEGER NOT NULL CHECK(source_revision > 0), PRIMARY KEY(source_id, source_revision))";
+// A chat groups existing exchange rows. Payloads and provenance stay in
+// documents; ON DELETE CASCADE removes membership with an exchange or chat.
+const CHAT_SCHEMA: &str = "CREATE TABLE chats (id TEXT PRIMARY KEY CHECK(length(id) = 32 AND id NOT GLOB '*[^0-9a-f]*'), title TEXT NOT NULL CHECK(length(CAST(title AS BLOB)) BETWEEN 1 AND 256), created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')), updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')), archived INTEGER NOT NULL DEFAULT 0 CHECK(archived IN (0, 1)), use_saved_memory INTEGER NOT NULL DEFAULT 1 CHECK(use_saved_memory IN (0, 1)), completeness TEXT NOT NULL CHECK(completeness IN ('complete', 'legacy_unknown')));\
+CREATE TABLE chat_state (id INTEGER PRIMARY KEY CHECK(id = 1), active_chat_id TEXT NOT NULL REFERENCES chats(id), epoch INTEGER NOT NULL CHECK(epoch > 0));\
+CREATE TABLE chat_exchanges (exchange_id INTEGER PRIMARY KEY REFERENCES documents(id) ON DELETE CASCADE, chat_id TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE);\
+CREATE INDEX chat_exchanges_chat_id ON chat_exchanges(chat_id, exchange_id)";
+const TURN_KEY_SCHEMA: &str = "ALTER TABLE chat_exchanges ADD COLUMN turn_key TEXT;\
+CREATE UNIQUE INDEX chat_exchanges_turn_key ON chat_exchanges(turn_key) WHERE turn_key IS NOT NULL";
+/// One bounded metadata row per chat records working-context reset and any
+/// acknowledged unsaved gap. It contains no dialogue or copied answer text.
+const CHAT_LIFECYCLE_SCHEMA: &str = "CREATE TABLE chat_lifecycle (chat_id TEXT PRIMARY KEY REFERENCES chats(id) ON DELETE CASCADE, working_cutoff INTEGER NOT NULL DEFAULT 0 CHECK(working_cutoff >= 0), gap_count INTEGER NOT NULL DEFAULT 0 CHECK(gap_count >= 0));\
+INSERT INTO chat_lifecycle(chat_id) SELECT id FROM chats";
 const MAX_REQUEST_BYTES: usize = 4096;
 const MAX_ANSWER_BYTES: usize = 32 * 1024;
 const MAX_CORRECTION_BYTES: usize = 2048;
@@ -105,11 +127,50 @@ const LINEAGE_SQL: &str = "WITH RECURSIVE lineage(id) AS (\
  AND (c.expires_at IS NULL OR (strftime('%Y-%m-%dT%H:%M:%fZ', c.expires_at) = c.expires_at \
  AND c.expires_at > ?1))) ";
 
+/// Standalone fixture upgrades use an ordinary transaction, preserving the
+/// existing byte-for-byte rollback contract. During a multi-version open the
+/// outer savepoint owns the file rollback and each step nests beneath it.
+enum MigrationTransaction<'a> {
+    Outer(Transaction<'a>),
+    Nested(Savepoint<'a>),
+}
+
+impl<'a> MigrationTransaction<'a> {
+    fn begin(connection: &'a mut Connection) -> rusqlite::Result<Self> {
+        if connection.is_autocommit() {
+            connection.transaction().map(Self::Outer)
+        } else {
+            connection.savepoint().map(Self::Nested)
+        }
+    }
+
+    fn commit(self) -> rusqlite::Result<()> {
+        match self {
+            Self::Outer(transaction) => transaction.commit(),
+            Self::Nested(savepoint) => savepoint.commit(),
+        }
+    }
+}
+
+impl Deref for MigrationTransaction<'_> {
+    type Target = Connection;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Outer(transaction) => transaction,
+            Self::Nested(savepoint) => savepoint,
+        }
+    }
+}
+
 /// Legacy v1 IDs are imported unchanged. AUTOINCREMENT prevents their reuse
 /// after an owner deletes the highest migrated document.
 pub(crate) struct ContextEngine {
     connection: Connection,
     path: Option<PathBuf>,
+    /// Per-brain completed-turn capacity. The hard schema bound remains 500;
+    /// a lower configured value never deletes existing rows on startup.
+    transcript_turn_limit: i64,
     /// In-process mutation fence for request snapshots; never a second store.
     authority_epoch: u64,
 }
@@ -231,14 +292,28 @@ struct RecallRow {
 }
 
 impl ContextEngine {
+    /// Startup-only policy; lower limits fail future saves without pruning
+    /// historical rows. The hard ceiling keeps existing scans bounded.
+    pub(crate) fn configure_transcript_turn_limit(&mut self, limit: i64) -> io::Result<()> {
+        if !(10..=MAX_DOCUMENTS).contains(&limit) {
+            return Err(input("Transcript turn limit must be between 10 and 500"));
+        }
+        self.transcript_turn_limit = limit;
+        Ok(())
+    }
+
     /// Make a disposable engine with the same schema and validation as disk mode.
     pub(crate) fn transient() -> io::Result<Self> {
         let mut connection = Connection::open_in_memory().map_err(db_error)?;
         check_capabilities(&connection)?;
+        connection
+            .execute_batch("PRAGMA foreign_keys = ON")
+            .map_err(db_error)?;
         create_schema(&mut connection)?;
         Ok(Self {
             connection,
             path: None,
+            transcript_turn_limit: MAX_DOCUMENTS,
             authority_epoch: 0,
         })
     }
@@ -304,7 +379,12 @@ impl ContextEngine {
         check_capabilities(&readonly)?;
         if !matches!(
             database_version(&readonly)?,
-            VERSION | PROJECT_SOURCE_PREVIOUS_VERSION | DIAGNOSTIC_PREVIOUS_VERSION
+            VERSION
+                | LIFECYCLE_PREVIOUS_VERSION
+                | TURN_KEY_PREVIOUS_VERSION
+                | CHAT_PREVIOUS_VERSION
+                | PROJECT_SOURCE_PREVIOUS_VERSION
+                | DIAGNOSTIC_PREVIOUS_VERSION
         ) {
             return Err(invalid("Project brain needs a controlled schema upgrade"));
         }
@@ -364,54 +444,24 @@ impl ContextEngine {
 
         let mut connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)
             .map_err(db_error)?;
+        connection
+            .execute_batch("PRAGMA foreign_keys = ON")
+            .map_err(db_error)?;
         check_private_file(&fs::symlink_metadata(path)?)?;
         check_capabilities(&connection)?;
         if existed {
             // Recheck after opening writable; the earlier read-only check must
             // never be the sole basis for changing an existing file.
             validate_existing(&connection)?;
-            match database_version(&connection)? {
-                EXCHANGE_VERSION => migrate_v1(&mut connection)?,
-                LEGACY_VERSION => {
-                    upgrade_v5(&mut connection)?;
-                    upgrade_v6(&mut connection)?;
-                    upgrade_v7(&mut connection)?;
-                    upgrade_v8(&mut connection)?;
-                    upgrade_v9(&mut connection)?;
-                    upgrade_v10(&mut connection)?;
+            if database_version(&connection)? == VERSION {
+                if validate_v9_index(&connection).is_err() {
+                    // The primary rows were validated read-only above. A derived
+                    // index can be rebuilt without changing their identity.
+                    rebuild_fts(&mut connection)?;
+                    validate_v9_index(&connection)?;
                 }
-                PREVIOUS_VERSION => {
-                    upgrade_v6(&mut connection)?;
-                    upgrade_v7(&mut connection)?;
-                    upgrade_v8(&mut connection)?;
-                    upgrade_v9(&mut connection)?;
-                    upgrade_v10(&mut connection)?;
-                }
-                DERIVED_VERSION => {
-                    upgrade_v7(&mut connection)?;
-                    upgrade_v8(&mut connection)?;
-                    upgrade_v9(&mut connection)?;
-                    upgrade_v10(&mut connection)?;
-                }
-                MAINTENANCE_VERSION => {
-                    upgrade_v8(&mut connection)?;
-                    upgrade_v9(&mut connection)?;
-                    upgrade_v10(&mut connection)?;
-                }
-                DIAGNOSTIC_PREVIOUS_VERSION => {
-                    upgrade_v9(&mut connection)?;
-                    upgrade_v10(&mut connection)?;
-                }
-                PROJECT_SOURCE_PREVIOUS_VERSION => upgrade_v10(&mut connection)?,
-                VERSION => {
-                    if validate_v9_index(&connection).is_err() {
-                        // The primary records were validated read-only above. A derived
-                        // index can be rebuilt without changing their identity or bytes.
-                        rebuild_fts(&mut connection)?;
-                        validate_v9_index(&connection)?;
-                    }
-                }
-                _ => return Err(invalid("Unsupported context database version")),
+            } else {
+                upgrade_to_chat_schema(&mut connection)?;
             }
         } else {
             create_schema(&mut connection)?;
@@ -419,6 +469,7 @@ impl ContextEngine {
         Ok(Self {
             connection,
             path: Some(path.to_path_buf()),
+            transcript_turn_limit: MAX_DOCUMENTS,
             authority_epoch: 0,
         })
     }
@@ -445,12 +496,42 @@ impl ContextEngine {
         now_utc(&self.connection)
     }
 
-    /// Atomically insert one verified answer and enforce bounded retention.
+    /// Atomically insert one verified answer. Capacity never silently evicts
+    /// an older chat; callers surface a failed save beside the answer.
     pub(crate) fn commit_exchange(
         &mut self,
         request: &str,
         answer: &str,
         tool_backed: bool,
+    ) -> io::Result<i64> {
+        self.commit_exchange_inner(request, answer, tool_backed, None)
+    }
+
+    /// A routed turn must still own the selected chat when it reaches SQLite.
+    /// Both the payload and membership commit together or neither exists.
+    pub(crate) fn commit_exchange_for_chat(
+        &mut self,
+        request: &str,
+        answer: &str,
+        tool_backed: bool,
+        chat_id: &str,
+        chat_epoch: i64,
+        turn_key: Option<&str>,
+    ) -> io::Result<i64> {
+        self.commit_exchange_inner(
+            request,
+            answer,
+            tool_backed,
+            Some((chat_id, chat_epoch, turn_key)),
+        )
+    }
+
+    fn commit_exchange_inner(
+        &mut self,
+        request: &str,
+        answer: &str,
+        tool_backed: bool,
+        expected_chat: Option<(&str, i64, Option<&str>)>,
     ) -> io::Result<i64> {
         let next_epoch = self
             .authority_epoch
@@ -463,6 +544,38 @@ impl ContextEngine {
             return Err(input("Exchange payload exceeds the document limit"));
         }
         let transaction = self.connection.transaction().map_err(db_error)?;
+        let (active_chat_id, active_chat_epoch): (String, i64) = transaction
+            .query_row(
+                "SELECT active_chat_id, epoch FROM chat_state WHERE id = 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .map_err(db_error)?;
+        if expected_chat
+            .is_some_and(|(id, epoch, _)| id != active_chat_id || epoch != active_chat_epoch)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "Chat selection changed before exchange commit",
+            ));
+        }
+        let turn_key = expected_chat.and_then(|(_, _, key)| key);
+        if turn_key.is_some_and(|key| !chats::valid_turn_key(key)) {
+            return Err(input("Invalid committed turn key"));
+        }
+        let retained_turns: i64 = transaction.query_row(
+            "SELECT count(*) FROM documents WHERE kind = 'exchange' AND scope = 'normal' AND source = 'user_turn'",
+            [], |row| row.get(0),
+        ).map_err(db_error)?;
+        if retained_turns >= self.transcript_turn_limit {
+            return Err(io::Error::new(
+                io::ErrorKind::StorageFull,
+                format!(
+                    "Transcript turn limit reached ({}); answer was not saved",
+                    self.transcript_turn_limit
+                ),
+            ));
+        }
         transaction.execute(
             "INSERT INTO documents (kind, scope, source, revision, lifecycle, tool_backed, payload) VALUES ('exchange', 'normal', 'user_turn', 1, 'active', ?1, ?2)",
             params![i64::from(tool_backed), encoded],
@@ -474,18 +587,16 @@ impl ContextEngine {
                 params![id, request],
             )
             .map_err(db_error)?;
-        let mut old = transaction.prepare(
-            "SELECT id FROM documents WHERE kind = 'exchange' ORDER BY id DESC LIMIT -1 OFFSET ?1"
-        ).map_err(db_error)?;
-        let old_ids = old
-            .query_map([MAX_DOCUMENTS], |row| row.get::<_, i64>(0))
-            .map_err(db_error)?
-            .collect::<Result<Vec<_>, _>>()
+        transaction
+            .execute(
+                "INSERT INTO chat_exchanges(exchange_id, chat_id, turn_key) VALUES (?1, ?2, ?3)",
+                params![id, active_chat_id, turn_key],
+            )
             .map_err(db_error)?;
-        drop(old);
-        for old_id in old_ids {
-            delete_subtree(&transaction, old_id)?;
-        }
+        transaction.execute(
+            "UPDATE chats SET updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = (SELECT active_chat_id FROM chat_state WHERE id = 1)",
+            [],
+        ).map_err(db_error)?;
         check_payload_budget(&transaction)?;
         transaction.commit().map_err(db_error)?;
         self.authority_epoch = next_epoch;
@@ -717,7 +828,7 @@ impl ContextEngine {
         self.ensure_private()?;
         let now = now_utc(&self.connection)?;
         let mut statement = self.connection.prepare(
-            "SELECT id, created_at, tool_backed, payload FROM documents WHERE kind = 'exchange' AND scope = 'normal' AND source = 'user_turn' AND revision = 1 AND lifecycle = 'active' AND id > (SELECT clear_cutoff FROM context_meta WHERE id = 1) AND (expires_at IS NULL OR (strftime('%Y-%m-%dT%H:%M:%fZ', expires_at) = expires_at AND expires_at > ?1)) ORDER BY id DESC LIMIT ?2"
+            "SELECT d.id, d.created_at, d.tool_backed, d.payload FROM documents d JOIN chat_exchanges m ON m.exchange_id = d.id JOIN chat_state s ON s.active_chat_id = m.chat_id AND s.id = 1 JOIN chat_lifecycle l ON l.chat_id = m.chat_id WHERE d.kind = 'exchange' AND d.scope = 'normal' AND d.source = 'user_turn' AND d.revision = 1 AND d.lifecycle = 'active' AND d.id > (SELECT clear_cutoff FROM context_meta WHERE id = 1) AND d.id > l.working_cutoff AND (d.expires_at IS NULL OR (strftime('%Y-%m-%dT%H:%M:%fZ', d.expires_at) = d.expires_at AND d.expires_at > ?1)) ORDER BY d.id DESC LIMIT ?2"
         ).map_err(db_error)?;
         let rows = statement
             .query_map(params![now, MAX_RECENT], |row| {
@@ -828,8 +939,20 @@ impl ContextEngine {
                 target = Some(parsed);
             }
             if row.kind == "exchange" {
-                return if row.source == "user_turn" && row.revision == 1 {
-                    Ok(target)
+                if row.source != "user_turn" || row.revision != 1 {
+                    return Ok(None);
+                }
+                let (active_chat, saved_memory) = self.active_chat_policy()?;
+                let Some(item) = target else { return Ok(None) };
+                // Raw dialogue is eligible only in its own chat. An explicit
+                // correction is saved knowledge, so it may cross chats only
+                // while this chat's saved-memory choice is on.
+                return if (item.kind == "exchange"
+                    && self.source_chat_id(row.id)?.as_deref() == Some(active_chat.as_str())
+                    && row.id > self.active_working_cutoff()?)
+                    || (item.kind == "correction" && saved_memory)
+                {
+                    Ok(Some(item))
                 } else {
                     Ok(None)
                 };
@@ -1094,6 +1217,74 @@ impl ContextEngine {
     }
 }
 
+/// The old version hops each use a nested savepoint. This outer savepoint
+/// keeps the entire recognized-version chain atomic if the final chat copy or
+/// validation fails after earlier marker changes.
+fn upgrade_to_chat_schema(connection: &mut Connection) -> io::Result<()> {
+    upgrade_to_chat_schema_steps(connection, || Ok(()))
+}
+
+fn upgrade_to_chat_schema_steps(
+    connection: &mut Connection,
+    before_release: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    let original_version = database_version(connection)?;
+    connection
+        .execute_batch("SAVEPOINT context_upgrade")
+        .map_err(db_error)?;
+    let result = (|| {
+        match original_version {
+            EXCHANGE_VERSION => migrate_v1(connection)?,
+            LEGACY_VERSION => upgrade_v5(connection)?,
+            PREVIOUS_VERSION
+            | DERIVED_VERSION
+            | MAINTENANCE_VERSION
+            | DIAGNOSTIC_PREVIOUS_VERSION
+            | PROJECT_SOURCE_PREVIOUS_VERSION
+            | CHAT_PREVIOUS_VERSION
+            | LIFECYCLE_PREVIOUS_VERSION
+            | TURN_KEY_PREVIOUS_VERSION => {}
+            _ => return Err(invalid("Unsupported context database version")),
+        }
+        if database_version(connection)? == PREVIOUS_VERSION {
+            upgrade_v6(connection)?;
+        }
+        if database_version(connection)? == DERIVED_VERSION {
+            upgrade_v7(connection)?;
+        }
+        if database_version(connection)? == MAINTENANCE_VERSION {
+            upgrade_v8(connection)?;
+        }
+        if database_version(connection)? == DIAGNOSTIC_PREVIOUS_VERSION {
+            upgrade_v9(connection)?;
+        }
+        if database_version(connection)? == PROJECT_SOURCE_PREVIOUS_VERSION {
+            upgrade_v10(connection)?;
+        }
+        if database_version(connection)? == CHAT_PREVIOUS_VERSION {
+            upgrade_v11(connection)?;
+        }
+        if database_version(connection)? == TURN_KEY_PREVIOUS_VERSION {
+            upgrade_v12(connection)?;
+        }
+        if database_version(connection)? == LIFECYCLE_PREVIOUS_VERSION {
+            upgrade_v13(connection)?;
+        }
+        validate_existing(connection)?;
+        validate_v9_index(connection)?;
+        before_release()
+    })();
+    if let Err(error) = result {
+        connection
+            .execute_batch("ROLLBACK TO context_upgrade; RELEASE context_upgrade")
+            .map_err(db_error)?;
+        return Err(error);
+    }
+    connection
+        .execute_batch("RELEASE context_upgrade")
+        .map_err(db_error)
+}
+
 impl ExchangePayload {
     fn new(request: &str, answer: &str) -> io::Result<Self> {
         if request.trim().is_empty()
@@ -1280,7 +1471,10 @@ fn check_payload_budget(connection: &Connection) -> io::Result<()> {
         )
         .map_err(db_error)?;
     if bytes > MAX_TOTAL_PAYLOAD_BYTES {
-        return Err(input("Context payload budget exceeded"));
+        return Err(io::Error::new(
+            io::ErrorKind::StorageFull,
+            "Context payload budget exceeded; answer was not saved",
+        ));
     }
     Ok(())
 }
@@ -1511,6 +1705,9 @@ fn create_schema(connection: &mut Connection) -> io::Result<()> {
 }
 
 fn create_schema_for_version(connection: &mut Connection, version: i64) -> io::Result<()> {
+    connection
+        .execute_batch("PRAGMA foreign_keys = ON")
+        .map_err(db_error)?;
     let transaction = connection.transaction().map_err(db_error)?;
     let count: i64 = transaction
         .query_row("SELECT count(*) FROM sqlite_master", [], |row| row.get(0))
@@ -1536,6 +1733,19 @@ fn create_schema_for_version(connection: &mut Connection, version: i64) -> io::R
     if version >= MAINTENANCE_VERSION {
         transaction
             .execute_batch(MAINTENANCE_SCHEMA)
+            .map_err(db_error)?;
+    }
+    if version >= TURN_KEY_PREVIOUS_VERSION {
+        chats::initialize_chat(&transaction, false)?;
+    }
+    if version >= LIFECYCLE_PREVIOUS_VERSION {
+        transaction
+            .execute_batch(TURN_KEY_SCHEMA)
+            .map_err(db_error)?;
+    }
+    if version >= VERSION {
+        transaction
+            .execute_batch(CHAT_LIFECYCLE_SCHEMA)
             .map_err(db_error)?;
     }
     transaction
@@ -1596,7 +1806,7 @@ fn migrate_v1_steps(
     connection: &mut Connection,
     before_commit: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<()> {
-    let transaction = connection.transaction().map_err(db_error)?;
+    let transaction = MigrationTransaction::begin(connection).map_err(db_error)?;
     validate_v1(&transaction)?;
     let rows = {
         let mut statement = transaction.prepare(
@@ -1639,6 +1849,13 @@ fn migrate_v1_steps(
     }
     check_payload_budget(&transaction)?;
     backfill_fts(&transaction)?;
+    chats::initialize_chat(&transaction, true)?;
+    transaction
+        .execute_batch(TURN_KEY_SCHEMA)
+        .map_err(db_error)?;
+    transaction
+        .execute_batch(CHAT_LIFECYCLE_SCHEMA)
+        .map_err(db_error)?;
     transaction
         .execute_batch("DROP TABLE exchanges")
         .map_err(db_error)?;
@@ -1709,6 +1926,9 @@ fn validate_existing(connection: &Connection) -> io::Result<()> {
             | MAINTENANCE_VERSION
             | DIAGNOSTIC_PREVIOUS_VERSION
             | PROJECT_SOURCE_PREVIOUS_VERSION
+            | CHAT_PREVIOUS_VERSION
+            | TURN_KEY_PREVIOUS_VERSION
+            | LIFECYCLE_PREVIOUS_VERSION
             | VERSION
     ) {
         return Err(invalid("Unsupported context database version"));
@@ -1718,15 +1938,27 @@ fn validate_existing(connection: &Connection) -> io::Result<()> {
     }
     if matches!(
         version,
-        VERSION | PROJECT_SOURCE_PREVIOUS_VERSION | DIAGNOSTIC_PREVIOUS_VERSION
+        VERSION
+            | LIFECYCLE_PREVIOUS_VERSION
+            | TURN_KEY_PREVIOUS_VERSION
+            | CHAT_PREVIOUS_VERSION
+            | PROJECT_SOURCE_PREVIOUS_VERSION
+            | DIAGNOSTIC_PREVIOUS_VERSION
     ) {
-        validate_v9_schema(connection)?;
+        if version >= TURN_KEY_PREVIOUS_VERSION {
+            validate_chat_schema(connection, version)?;
+        } else {
+            validate_v9_schema(connection)?;
+        }
         validate_documents(connection, true, true)?;
-        if version == VERSION {
+        if version >= CHAT_PREVIOUS_VERSION {
             project_source::validate_collection(connection)?;
         }
         validate_derived(connection)?;
         validate_maintenance_sources(connection)?;
+        if version >= TURN_KEY_PREVIOUS_VERSION {
+            chats::validate_chats(connection)?;
+        }
         return Ok(());
     }
     if version == MAINTENANCE_VERSION {
@@ -1791,7 +2023,7 @@ fn validate_documents(
 ) -> io::Result<()> {
     let version = database_version(connection)?;
     let allow_diagnostic = version >= PROJECT_SOURCE_PREVIOUS_VERSION;
-    let allow_project_source = version == VERSION;
+    let allow_project_source = version >= CHAT_PREVIOUS_VERSION;
     let expiry = if has_expiry { ", expires_at" } else { "" };
     let mut rows = connection
         .prepare(&format!("SELECT id, kind, scope, source, revision, lifecycle, created_at, updated_at, tool_backed, payload{expiry} FROM documents"))
@@ -1951,7 +2183,7 @@ fn upgrade_v5_steps(
     connection: &mut Connection,
     before_commit: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<()> {
-    let transaction = connection.transaction().map_err(db_error)?;
+    let transaction = MigrationTransaction::begin(connection).map_err(db_error)?;
     transaction.execute_batch(EXPIRY_COLUMN).map_err(db_error)?;
     transaction.execute_batch(FTS_SCHEMA).map_err(db_error)?;
     backfill_fts(&transaction)?;
@@ -1995,7 +2227,12 @@ fn backfill_fts(connection: &Connection) -> io::Result<()> {
 
 /// Rebuild only from validated primary rows, and roll back on any FTS failure.
 fn rebuild_fts(connection: &mut Connection) -> io::Result<()> {
-    validate_v9_schema(connection)?;
+    if database_version(connection)? >= TURN_KEY_PREVIOUS_VERSION {
+        validate_chat_schema(connection, database_version(connection)?)?;
+        chats::validate_chats(connection)?;
+    } else {
+        validate_v9_schema(connection)?;
+    }
     validate_maintenance_sources(connection)?;
     validate_documents(connection, true, true)?;
     validate_derived(connection)?;
@@ -2086,6 +2323,15 @@ fn validate_v9_schema(connection: &Connection) -> io::Result<()> {
     validate_context_metadata(connection)
 }
 
+fn validate_chat_schema(connection: &Connection, version: i64) -> io::Result<()> {
+    let mut expected = Connection::open_in_memory().map_err(db_error)?;
+    create_schema_for_version(&mut expected, version)?;
+    if schema_objects(connection)? != schema_objects(&expected)? {
+        return Err(invalid("Unexpected chat context database schema"));
+    }
+    validate_context_metadata(connection)
+}
+
 fn upgrade_v6(connection: &mut Connection) -> io::Result<()> {
     upgrade_v6_steps(connection, || Ok(()))
 }
@@ -2094,7 +2340,7 @@ fn upgrade_v6_steps(
     connection: &mut Connection,
     before_commit: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<()> {
-    let transaction = connection.transaction().map_err(db_error)?;
+    let transaction = MigrationTransaction::begin(connection).map_err(db_error)?;
     transaction
         .execute_batch(DERIVED_SCHEMA)
         .map_err(db_error)?;
@@ -2112,7 +2358,7 @@ fn upgrade_v6_steps(
 }
 
 fn upgrade_v7(connection: &mut Connection) -> io::Result<()> {
-    let transaction = connection.transaction().map_err(db_error)?;
+    let transaction = MigrationTransaction::begin(connection).map_err(db_error)?;
     transaction
         .execute_batch(MAINTENANCE_SCHEMA)
         .map_err(db_error)?;
@@ -2132,7 +2378,7 @@ fn upgrade_v7(connection: &mut Connection) -> io::Result<()> {
 /// Version 9 raises the encoded payload ceiling so every valid legacy v1
 /// exchange, including control-character-heavy text, has a lossless home.
 fn upgrade_v8(connection: &mut Connection) -> io::Result<()> {
-    let transaction = connection.transaction().map_err(db_error)?;
+    let transaction = MigrationTransaction::begin(connection).map_err(db_error)?;
     validate_v8_schema(&transaction)?;
     let prior_sequence: i64 = transaction
         .query_row(
@@ -2189,7 +2435,7 @@ fn upgrade_v9_steps(
     before_commit: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<()> {
     validate_v9_index(connection)?;
-    let transaction = connection.transaction().map_err(db_error)?;
+    let transaction = MigrationTransaction::begin(connection).map_err(db_error)?;
     transaction
         .execute_batch(&format!(
             "PRAGMA user_version = {PROJECT_SOURCE_PREVIOUS_VERSION}"
@@ -2210,10 +2456,74 @@ fn upgrade_v10_steps(
     before_commit: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<()> {
     validate_v9_index(connection)?;
-    let transaction = connection.transaction().map_err(db_error)?;
+    let transaction = MigrationTransaction::begin(connection).map_err(db_error)?;
+    transaction
+        .execute_batch(&format!("PRAGMA user_version = {CHAT_PREVIOUS_VERSION}"))
+        .map_err(db_error)?;
+    before_commit()?;
+    transaction.commit().map_err(db_error)
+}
+
+/// Version 12 introduces chat metadata and one membership per surviving
+/// eligible exchange. Both tables and the marker commit together; no exchange
+/// payload, source edge or FTS row is rewritten.
+fn upgrade_v11(connection: &mut Connection) -> io::Result<()> {
+    upgrade_v11_steps(connection, || Ok(()))
+}
+
+fn upgrade_v11_steps(
+    connection: &mut Connection,
+    before_commit: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    validate_v9_index(connection)?;
+    let transaction = MigrationTransaction::begin(connection).map_err(db_error)?;
+    chats::initialize_chat(&transaction, true)?;
+    transaction
+        .execute_batch(&format!(
+            "PRAGMA user_version = {TURN_KEY_PREVIOUS_VERSION}"
+        ))
+        .map_err(db_error)?;
+    chats::validate_chats(&transaction)?;
+    before_commit()?;
+    transaction.commit().map_err(db_error)
+}
+
+/// Version 13 reserves a unique durable key for a committed turn. Existing
+/// pairs remain unkeyed because their old clients had no retry identity.
+fn upgrade_v12(connection: &mut Connection) -> io::Result<()> {
+    validate_v9_index(connection)?;
+    let transaction = MigrationTransaction::begin(connection).map_err(db_error)?;
+    transaction
+        .execute_batch(TURN_KEY_SCHEMA)
+        .map_err(db_error)?;
+    transaction
+        .execute_batch(&format!(
+            "PRAGMA user_version = {LIFECYCLE_PREVIOUS_VERSION}"
+        ))
+        .map_err(db_error)?;
+    chats::validate_chats(&transaction)?;
+    transaction.commit().map_err(db_error)
+}
+
+/// Version 14 adds bounded per-chat reset and gap metadata without touching
+/// existing payloads, IDs or the v13 retry keys.
+fn upgrade_v13(connection: &mut Connection) -> io::Result<()> {
+    upgrade_v13_steps(connection, || Ok(()))
+}
+
+fn upgrade_v13_steps(
+    connection: &mut Connection,
+    before_commit: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    validate_v9_index(connection)?;
+    let transaction = MigrationTransaction::begin(connection).map_err(db_error)?;
+    transaction
+        .execute_batch(CHAT_LIFECYCLE_SCHEMA)
+        .map_err(db_error)?;
     transaction
         .execute_batch(&format!("PRAGMA user_version = {VERSION}"))
         .map_err(db_error)?;
+    chats::validate_chats(&transaction)?;
     before_commit()?;
     transaction.commit().map_err(db_error)
 }
@@ -2235,7 +2545,13 @@ fn validate_maintenance_sources(connection: &Connection) -> io::Result<()> {
 }
 
 fn validate_v9_index(connection: &Connection) -> io::Result<()> {
-    validate_v9_schema(connection)?;
+    let version = database_version(connection)?;
+    if version >= TURN_KEY_PREVIOUS_VERSION {
+        validate_chat_schema(connection, version)?;
+        chats::validate_chats(connection)?;
+    } else {
+        validate_v9_schema(connection)?;
+    }
     validate_maintenance_sources(connection)?;
     validate_index_contents(connection)
 }
@@ -2450,7 +2766,7 @@ mod tests {
         assert_eq!(database_version(&connection).unwrap(), LEGACY_VERSION);
         assert_eq!(schema_objects(&connection).unwrap().len(), 2);
         drop(connection);
-        assert_eq!(fs::read(&path).unwrap(), before_bytes);
+        assert!(fs::read(&path).unwrap() == before_bytes);
         let engine = ContextEngine::open_at(&path).unwrap();
         let before = primary_rows(&engine.connection);
         engine
@@ -2474,16 +2790,23 @@ mod tests {
     }
 
     #[test]
-    fn retention_and_private_turns_do_not_leave_durable_search_text() {
+    fn full_transcript_preserves_old_search_and_private_turns_leave_no_durable_text() {
         let dir = private_dir();
         let path = dir.path().join("memory.db");
         let mut durable = ContextEngine::open_at(&path).unwrap();
         durable
             .commit_exchange("uniqueold", "answer", false)
             .unwrap();
-        for _ in 0..MAX_DOCUMENTS {
+        for _ in 1..MAX_DOCUMENTS {
             durable.commit_exchange("routine", "answer", false).unwrap();
         }
+        assert_eq!(
+            durable
+                .commit_exchange("overflow", "answer", false)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::StorageFull
+        );
         assert_eq!(
             durable
                 .connection
@@ -2493,7 +2816,7 @@ mod tests {
                     |row| row.get::<_, i64>(0)
                 )
                 .unwrap(),
-            0
+            1
         );
         assert_eq!(
             durable
@@ -2762,6 +3085,8 @@ mod tests {
         );
         assert!(engine.connection.execute("INSERT INTO documents (kind, scope, source, revision, lifecycle, tool_backed, payload) VALUES ('exchange','normal','user_turn',1,'active',0,'not json')", []).is_err());
         engine.connection.execute("INSERT INTO documents (kind, scope, source, revision, lifecycle, tool_backed, payload) VALUES ('exchange','normal','user_turn',1,'active',0,'{}')", []).unwrap();
+        let malformed_id = engine.connection.last_insert_rowid();
+        engine.connection.execute("INSERT INTO chat_exchanges(exchange_id, chat_id) SELECT ?1, active_chat_id FROM chat_state WHERE id = 1", [malformed_id]).unwrap();
         assert!(engine.recent_exchanges().is_err());
     }
 
@@ -2776,7 +3101,7 @@ mod tests {
             fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
             let before = fs::read(&path).unwrap();
             assert!(ContextEngine::open_at(&path).is_err());
-            assert_eq!(fs::read(&path).unwrap(), before);
+            assert!(fs::read(&path).unwrap() == before);
         }
     }
 
@@ -2855,7 +3180,7 @@ mod tests {
             vec![("table".into(), "exchanges".into(), V1_SCHEMA.into())]
         );
         drop(connection);
-        assert_eq!(fs::read(&path).unwrap(), before);
+        assert!(fs::read(&path).unwrap() == before);
     }
 
     #[test]
@@ -2925,7 +3250,10 @@ mod tests {
             PROJECT_SOURCE_PREVIOUS_VERSION
         );
         upgrade_v10(&mut connection).unwrap();
-        assert_eq!(database_version(&connection).unwrap(), VERSION);
+        assert_eq!(
+            database_version(&connection).unwrap(),
+            CHAT_PREVIOUS_VERSION
+        );
         let matches: i64 = connection
             .query_row(
                 "SELECT count(*) FROM document_fts WHERE document_fts MATCH 'café'",
@@ -2970,7 +3298,10 @@ mod tests {
             PROJECT_SOURCE_PREVIOUS_VERSION
         );
         upgrade_v10(&mut connection).unwrap();
-        assert_eq!(database_version(&connection).unwrap(), VERSION);
+        assert_eq!(
+            database_version(&connection).unwrap(),
+            CHAT_PREVIOUS_VERSION
+        );
         assert_eq!(primary_rows(&connection), before);
     }
 
@@ -2998,7 +3329,10 @@ mod tests {
         );
         assert_eq!(primary_rows(&connection), before);
         upgrade_v10(&mut connection).unwrap();
-        assert_eq!(database_version(&connection).unwrap(), VERSION);
+        assert_eq!(
+            database_version(&connection).unwrap(),
+            CHAT_PREVIOUS_VERSION
+        );
         assert_eq!(primary_rows(&connection), before);
         assert_eq!(
             connection
@@ -3044,7 +3378,7 @@ mod tests {
             engine
                 .connection
                 .execute_batch(&format!(
-                    "PRAGMA user_version = {PROJECT_SOURCE_PREVIOUS_VERSION}"
+                    "DROP TABLE chat_lifecycle; DROP TABLE chat_exchanges; DROP TABLE chat_state; DROP TABLE chats; PRAGMA user_version = {PROJECT_SOURCE_PREVIOUS_VERSION}"
                 ))
                 .unwrap();
             drop(engine);
@@ -3054,6 +3388,11 @@ mod tests {
             let reopened = ContextEngine::open_at(&path).unwrap();
             assert_eq!(database_version(&reopened.connection).unwrap(), VERSION);
             assert_eq!(primary_rows(&reopened.connection), before);
+            let assigned: i64 = reopened
+                .connection
+                .query_row("SELECT count(*) FROM chat_exchanges", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(assigned, 2);
             assert_eq!(reopened.search_recall("correction", true).unwrap().len(), 1);
             assert_eq!(
                 reopened.derived_recall("architecture", None).unwrap().len(),
@@ -3061,6 +3400,713 @@ mod tests {
             );
             assert!(!fs::read(&backup).unwrap().is_empty());
         }
+    }
+
+    #[test]
+    fn v11_chat_migration_preserves_rows_and_rolls_back_on_late_failure() {
+        let directory = private_dir();
+        let path = directory.path().join("memory.db");
+        let mut engine = ContextEngine::open_at(&path).unwrap();
+        let first = engine
+            .commit_exchange("first note", "first answer", false)
+            .unwrap();
+        engine.correct(first, 1, "corrected note").unwrap();
+        let second = engine
+            .commit_exchange("second note", "second answer", false)
+            .unwrap();
+        let before = primary_rows(&engine.connection);
+        // Recreate the exact v11 layout while retaining the v11-compatible
+        // document and index rows produced above.
+        engine.connection.execute_batch(&format!(
+            "DROP TABLE chat_lifecycle; DROP TABLE chat_exchanges; DROP TABLE chat_state; DROP TABLE chats; PRAGMA user_version = {CHAT_PREVIOUS_VERSION}"
+        )).unwrap();
+        drop(engine);
+        let original_bytes = fs::read(&path).unwrap();
+        let mut connection = Connection::open(&path).unwrap();
+        assert!(
+            upgrade_v11_steps(&mut connection, || Err(io::Error::other(
+                "injected late failure"
+            )))
+            .is_err()
+        );
+        assert_eq!(
+            database_version(&connection).unwrap(),
+            CHAT_PREVIOUS_VERSION
+        );
+        assert_eq!(primary_rows(&connection), before);
+        drop(connection);
+        assert!(fs::read(&path).unwrap() == original_bytes);
+
+        let mut migrated = ContextEngine::open_at(&path).unwrap();
+        assert_eq!(primary_rows(&migrated.connection), before);
+        let (earlier, _) = migrated.active_chat().unwrap();
+        assert_eq!(earlier.title, "Earlier conversation");
+        assert_eq!(earlier.completeness, "legacy_unknown");
+        let members: Vec<i64> = migrated
+            .connection
+            .prepare("SELECT exchange_id FROM chat_exchanges ORDER BY exchange_id")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(members, [first, second]);
+        assert_eq!(migrated.list_chats().unwrap().len(), 1);
+        let created = migrated.create_chat("Separate topic").unwrap();
+        assert_eq!(migrated.inspect_chat(&created.id).unwrap(), Some(created));
+        let next = migrated.commit_exchange("later", "answer", false).unwrap();
+        let owner: String = migrated
+            .connection
+            .query_row(
+                "SELECT chat_id FROM chat_exchanges WHERE exchange_id = ?1",
+                [next],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(owner, earlier.id);
+        drop(migrated);
+        let reopened = ContextEngine::open_at(&path).unwrap();
+        assert_eq!(reopened.list_chats().unwrap().len(), 2);
+        assert_eq!(primary_rows(&reopened.connection).len(), before.len() + 1);
+        reopened
+            .connection
+            .execute("DELETE FROM chat_exchanges WHERE exchange_id = ?1", [first])
+            .unwrap();
+        drop(reopened);
+        assert!(ContextEngine::open_at(&path).is_err());
+    }
+
+    #[test]
+    fn old_multistep_upgrade_is_one_rollback_boundary() {
+        let directory = private_dir();
+        let path = directory.path().join("memory.db");
+        version_five_fixture(&path);
+        let mut connection = Connection::open(&path).unwrap();
+        let before = primary_rows(&connection);
+        assert!(
+            upgrade_to_chat_schema_steps(&mut connection, || {
+                Err(io::Error::other("injected after all version hops"))
+            })
+            .is_err()
+        );
+        assert_eq!(database_version(&connection).unwrap(), LEGACY_VERSION);
+        assert_eq!(schema_objects(&connection).unwrap().len(), 2);
+        assert_eq!(primary_rows(&connection), before);
+        drop(connection);
+        let engine = ContextEngine::open_at(&path).unwrap();
+        assert_eq!(database_version(&engine.connection).unwrap(), VERSION);
+        assert_eq!(
+            engine.active_chat().unwrap().0.title,
+            "Earlier conversation"
+        );
+    }
+
+    #[test]
+    fn every_supported_document_version_backfills_one_chat_without_rewriting_rows() {
+        let directory = private_dir();
+        for version in PREVIOUS_VERSION..=CHAT_PREVIOUS_VERSION {
+            let path = directory.path().join(format!("v{version}.db"));
+            let mut connection = Connection::open(&path).unwrap();
+            create_schema_for_version(&mut connection, version).unwrap();
+            let payload = serde_json::to_string(
+                &ExchangePayload::new("same stable request", "same stable answer").unwrap(),
+            )
+            .unwrap();
+            connection.execute(
+                "INSERT INTO documents(id, kind, scope, source, revision, lifecycle, tool_backed, payload) VALUES (7, 'exchange', 'normal', 'user_turn', 1, 'active', 0, ?1)",
+                [payload],
+            ).unwrap();
+            if version >= PREVIOUS_VERSION {
+                backfill_fts(&connection).unwrap();
+            }
+            let before = primary_rows(&connection);
+            drop(connection);
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+            let upgraded = ContextEngine::open_at(&path)
+                .unwrap_or_else(|error| panic!("v{version} upgrade failed: {error}"));
+            assert_eq!(database_version(&upgraded.connection).unwrap(), VERSION);
+            assert_eq!(primary_rows(&upgraded.connection), before);
+            assert_eq!(
+                upgraded.active_chat().unwrap().0.title,
+                "Earlier conversation"
+            );
+            let member: i64 = upgraded
+                .connection
+                .query_row("SELECT exchange_id FROM chat_exchanges", [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(member, 7);
+        }
+    }
+
+    #[test]
+    fn v12_chat_store_adds_retry_keys_without_rewriting_existing_pairs() {
+        let directory = private_dir();
+        let path = directory.path().join("v12.db");
+        let mut connection = Connection::open(&path).unwrap();
+        create_schema_for_version(&mut connection, TURN_KEY_PREVIOUS_VERSION).unwrap();
+        let payload = serde_json::to_string(
+            &ExchangePayload::new("earlier request", "earlier answer").unwrap(),
+        )
+        .unwrap();
+        connection.execute(
+            "INSERT INTO documents(id, kind, scope, source, revision, lifecycle, tool_backed, payload) VALUES (41, 'exchange', 'normal', 'user_turn', 1, 'active', 0, ?1)",
+            [payload],
+        ).unwrap();
+        let chat_id: String = connection
+            .query_row(
+                "SELECT active_chat_id FROM chat_state WHERE id = 1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO chat_exchanges(exchange_id, chat_id) VALUES (41, ?1)",
+                [&chat_id],
+            )
+            .unwrap();
+        backfill_fts(&connection).unwrap();
+        let before = primary_rows(&connection);
+        drop(connection);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let mut upgraded = ContextEngine::open_at(&path).unwrap();
+        assert_eq!(database_version(&upgraded.connection).unwrap(), VERSION);
+        assert_eq!(primary_rows(&upgraded.connection), before);
+        assert_eq!(upgraded.active_chat().unwrap().0.id, chat_id);
+        let key = "d".repeat(32);
+        let epoch = upgraded.active_chat().unwrap().1;
+        upgraded
+            .commit_exchange_for_chat(
+                "new request",
+                "new answer",
+                false,
+                &chat_id,
+                epoch,
+                Some(&key),
+            )
+            .unwrap();
+        assert!(
+            upgraded
+                .commit_exchange_for_chat(
+                    "duplicate",
+                    "must roll back",
+                    false,
+                    &chat_id,
+                    epoch,
+                    Some(&key),
+                )
+                .is_err()
+        );
+        drop(upgraded);
+        let reopened = ContextEngine::open_at(&path).unwrap();
+        let (stored_chat, exchange) = reopened.committed_turn(&key).unwrap().unwrap();
+        assert_eq!(stored_chat, chat_id);
+        assert_eq!(exchange.request, "new request");
+        assert_eq!(exchange.answer, "new answer");
+        assert_eq!(reopened.recent_exchanges().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn v13_lifecycle_upgrade_preserves_keys_and_rolls_back_on_late_failure() {
+        let directory = private_dir();
+        let path = directory.path().join("v13.db");
+        let mut connection = Connection::open(&path).unwrap();
+        create_schema_for_version(&mut connection, LIFECYCLE_PREVIOUS_VERSION).unwrap();
+        let payload =
+            serde_json::to_string(&ExchangePayload::new("known request", "known answer").unwrap())
+                .unwrap();
+        connection.execute("INSERT INTO documents(id, kind, scope, source, revision, lifecycle, tool_backed, payload) VALUES (41, 'exchange', 'normal', 'user_turn', 1, 'active', 0, ?1)", [payload]).unwrap();
+        connection
+            .execute(
+                "INSERT INTO document_fts(rowid, request_text) VALUES (41, 'known request')",
+                [],
+            )
+            .unwrap();
+        connection.execute("INSERT INTO chat_exchanges(exchange_id, chat_id, turn_key) SELECT 41, active_chat_id, ?1 FROM chat_state WHERE id = 1", ["a".repeat(32)]).unwrap();
+        let before = primary_rows(&connection);
+        drop(connection);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let original = fs::read(&path).unwrap();
+        let mut connection = Connection::open(&path).unwrap();
+        assert!(
+            upgrade_v13_steps(&mut connection, || Err(io::Error::other(
+                "injected late failure"
+            )))
+            .is_err()
+        );
+        assert_eq!(
+            database_version(&connection).unwrap(),
+            LIFECYCLE_PREVIOUS_VERSION
+        );
+        assert_eq!(primary_rows(&connection), before);
+        drop(connection);
+        assert_eq!(fs::read(&path).unwrap(), original);
+        let upgraded = ContextEngine::open_at(&path).unwrap();
+        assert_eq!(database_version(&upgraded.connection).unwrap(), VERSION);
+        assert_eq!(primary_rows(&upgraded.connection), before);
+        assert_eq!(
+            upgraded
+                .committed_turn(&"a".repeat(32))
+                .unwrap()
+                .unwrap()
+                .1
+                .id,
+            41
+        );
+        assert_eq!(upgraded.transcript_usage().unwrap().retained_turns, 1);
+        assert_eq!(upgraded.active_chat().unwrap().0.completeness, "complete");
+    }
+
+    #[test]
+    fn keyed_turn_survives_legacy_pair_limit_and_overflow_rolls_back() {
+        let mut engine = ContextEngine::transient().unwrap();
+        let (chat, epoch) = engine.active_chat().unwrap();
+        let first_key = "e".repeat(32);
+        engine
+            .commit_exchange_for_chat("first", "answer", false, &chat.id, epoch, Some(&first_key))
+            .unwrap();
+        for index in 1..MAX_DOCUMENTS {
+            engine
+                .commit_exchange(&format!("unkeyed {index}"), "answer", false)
+                .unwrap();
+        }
+        assert_eq!(
+            engine
+                .commit_exchange("one more", "answer", false)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::StorageFull
+        );
+        assert_eq!(
+            engine
+                .committed_turn(&first_key)
+                .unwrap()
+                .unwrap()
+                .1
+                .request,
+            "first"
+        );
+        let retained: i64 = engine
+            .connection
+            .query_row(
+                "SELECT count(*) FROM documents WHERE kind = 'exchange'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(retained, MAX_DOCUMENTS);
+
+        // A full transcript cannot be trimmed, whether keyed or not. The
+        // next commit fails atomically until the owner makes room.
+        let mut keyed = ContextEngine::transient().unwrap();
+        let (chat, epoch) = keyed.active_chat().unwrap();
+        for index in 0..MAX_DOCUMENTS {
+            keyed
+                .commit_exchange_for_chat(
+                    &format!("keyed {index}"),
+                    "answer",
+                    false,
+                    &chat.id,
+                    epoch,
+                    Some(&format!("{index:032x}")),
+                )
+                .unwrap();
+        }
+        assert!(
+            keyed
+                .commit_exchange_for_chat(
+                    "overflow",
+                    "answer",
+                    false,
+                    &chat.id,
+                    epoch,
+                    Some(&"f".repeat(32))
+                )
+                .is_err()
+        );
+        let retained: i64 = keyed
+            .connection
+            .query_row(
+                "SELECT count(*) FROM documents WHERE kind = 'exchange'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(retained, MAX_DOCUMENTS);
+        assert!(keyed.committed_turn(&"f".repeat(32)).unwrap().is_none());
+    }
+
+    #[test]
+    fn active_chat_filters_raw_recall_and_saved_memory_controls_shared_corrections() {
+        let mut engine = ContextEngine::transient().unwrap();
+        let (first, first_epoch) = engine.active_chat().unwrap();
+        let raw = engine
+            .commit_exchange("violet starlight", "first answer", false)
+            .unwrap();
+        let corrected = engine
+            .commit_exchange("river source", "old answer", false)
+            .unwrap();
+        engine
+            .correct(corrected, 1, "river corrected shared fact")
+            .unwrap();
+        let tool = engine
+            .commit_exchange("tool secret", "tool answer", true)
+            .unwrap();
+        let second = engine.create_chat("Second").unwrap();
+        engine.select_chat(&second.id, first_epoch).unwrap();
+
+        assert!(engine.recent_exchanges().unwrap().is_empty());
+        assert!(engine.search_recall("violet", true).unwrap().is_empty());
+        assert_eq!(
+            engine.search_recall("river corrected", true).unwrap().len(),
+            1
+        );
+        let selected = crate::protocol::ChatTurnRef {
+            chat_id: first.id.clone(),
+            exchange_id: raw,
+            revision: 1,
+        };
+        let excerpts = engine
+            .selected_chat_turns(std::slice::from_ref(&selected))
+            .unwrap();
+        assert_eq!(excerpts.len(), 1);
+        assert!(excerpts[0].request.contains("first answer"));
+        let latest = "current request ".repeat(200);
+        let baseline = crate::context::agent_context::AgentContext::new()
+            .build_snapshot(&latest, &[], true, |_| Ok(true))
+            .unwrap();
+        let cap = serde_json::to_vec(&baseline).unwrap().len() + 4;
+        let trimmed = crate::context::agent_context::AgentContext::new()
+            .build_snapshot(&latest, &excerpts, true, |messages| {
+                Ok(serde_json::to_vec(messages).unwrap().len() <= cap)
+            })
+            .unwrap();
+        assert_eq!(trimmed.len(), 2);
+        assert_eq!(
+            serde_json::to_value(&trimmed).unwrap()[1]["content"],
+            latest
+        );
+        assert!(
+            ContextEngine::transient()
+                .unwrap()
+                .selected_chat_turns(std::slice::from_ref(&selected))
+                .is_err()
+        );
+        let stale = crate::protocol::ChatTurnRef {
+            revision: 2,
+            ..selected.clone()
+        };
+        assert!(engine.selected_chat_turns(&[stale]).is_err());
+        assert!(
+            engine
+                .selected_chat_turns(&[crate::protocol::ChatTurnRef {
+                    chat_id: first.id.clone(),
+                    exchange_id: tool,
+                    revision: 1,
+                }])
+                .is_err()
+        );
+        let epoch = engine.active_chat().unwrap().1;
+        engine.set_active_saved_memory(epoch, false).unwrap();
+        assert!(
+            engine
+                .search_recall("river corrected", true)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            engine
+                .selected_chat_turns(std::slice::from_ref(&selected))
+                .unwrap()
+                .len(),
+            1
+        );
+        engine
+            .connection
+            .execute(
+                "UPDATE documents SET expires_at = '2000-01-01T00:00:00.000Z' WHERE id = ?1",
+                [raw],
+            )
+            .unwrap();
+        assert!(
+            engine
+                .selected_chat_turns(std::slice::from_ref(&selected))
+                .is_err()
+        );
+        engine
+            .connection
+            .execute(
+                "UPDATE documents SET expires_at = NULL WHERE id = ?1",
+                [raw],
+            )
+            .unwrap();
+        let second_raw = engine
+            .commit_exchange("violet in second", "second answer", false)
+            .unwrap();
+        assert_eq!(
+            engine
+                .recent_exchanges()
+                .unwrap()
+                .iter()
+                .map(|item| item.id)
+                .collect::<Vec<_>>(),
+            [second_raw]
+        );
+        engine.forget(raw).unwrap();
+        assert!(engine.selected_chat_turns(&[selected]).is_err());
+        let second_epoch = engine.active_chat().unwrap().1;
+        engine.select_chat(&first.id, second_epoch).unwrap();
+        assert!(
+            engine
+                .recent_exchanges()
+                .unwrap()
+                .iter()
+                .all(|item| item.id != second_raw)
+        );
+    }
+
+    #[test]
+    fn chat_capacity_clear_archive_and_delete_preserve_survivors() {
+        let mut engine = ContextEngine::transient().unwrap();
+        engine.configure_transcript_turn_limit(10).unwrap();
+        let (first, first_epoch) = engine.active_chat().unwrap();
+        let source = engine
+            .commit_exchange("amber source", "first", false)
+            .unwrap();
+        let candidate = DerivedCandidate {
+            kind: DerivedKind::Knowledge,
+            text: "amber derived claim".into(),
+            attribution: Attribution::UncertainInference,
+            origin: None,
+            sources: vec![(source, 1)],
+        };
+        let derived = engine
+            .commit_consolidation(engine.authority_epoch(), &candidate, None, None)
+            .unwrap()
+            .unwrap();
+        for index in 1..5 {
+            engine
+                .commit_exchange(&format!("amber {index}"), "answer", false)
+                .unwrap();
+        }
+        let second = engine.create_chat("Second").unwrap();
+        let second_epoch = engine.select_chat(&second.id, first_epoch).unwrap();
+        let survivor = engine
+            .commit_exchange("cobalt survivor", "second", false)
+            .unwrap();
+        for index in 1..5 {
+            engine
+                .commit_exchange(&format!("cobalt {index}"), "answer", false)
+                .unwrap();
+        }
+        let before: i64 = engine
+            .connection
+            .query_row(
+                "SELECT count(*) FROM documents WHERE kind = 'exchange'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(before, 10);
+        assert_eq!(
+            engine
+                .commit_exchange("overflow", "not stored", false)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::StorageFull
+        );
+        engine.record_unsaved_gap(&second.id, second_epoch).unwrap();
+        assert_eq!(engine.active_chat().unwrap().0.completeness, "incomplete");
+        assert_eq!(engine.transcript_usage().unwrap().retained_turns, 10);
+        assert_eq!(
+            engine
+                .connection
+                .query_row(
+                    "SELECT count(*) FROM documents WHERE kind = 'exchange'",
+                    [],
+                    |row| row.get::<_, i64>(0)
+                )
+                .unwrap(),
+            before
+        );
+        let archived_epoch = engine
+            .archive_active_chat(&second.id, second_epoch, true)
+            .unwrap();
+        assert!(engine.active_chat().unwrap().0.archived);
+        assert_eq!(engine.recent_exchanges().unwrap().len(), 5);
+        let cleared_epoch = engine
+            .clear_active_chat_context(&second.id, archived_epoch)
+            .unwrap();
+        assert!(engine.recent_exchanges().unwrap().is_empty());
+        assert!(engine.inspect_document(survivor).is_ok());
+
+        // A failed descendant deletion rolls back both the replacement
+        // selection and every primary and FTS row.
+        engine.connection.execute_batch("CREATE TRIGGER reject_chat_delete BEFORE DELETE ON documents BEGIN SELECT RAISE(ABORT, 'blocked'); END").unwrap();
+        assert!(
+            engine
+                .delete_active_chat(&second.id, cleared_epoch)
+                .is_err()
+        );
+        assert_eq!(engine.active_chat().unwrap().0.id, second.id);
+        assert!(engine.inspect_document(survivor).is_ok());
+        engine
+            .connection
+            .execute_batch("DROP TRIGGER reject_chat_delete")
+            .unwrap();
+        let stale_epoch = engine.authority_epoch();
+        engine
+            .delete_active_chat(&second.id, cleared_epoch)
+            .unwrap();
+        assert_eq!(engine.active_chat().unwrap().0.id, first.id);
+        assert!(engine.inspect_chat(&second.id).unwrap().is_none());
+        assert!(engine.inspect_document(survivor).is_err());
+        assert!(engine.inspect_document(source).is_ok());
+        assert!(engine.inspect_document(derived).is_ok());
+        assert_eq!(
+            engine
+                .connection
+                .query_row(
+                    "SELECT count(*) FROM document_fts WHERE document_fts MATCH 'cobalt'",
+                    [],
+                    |row| row.get::<_, i64>(0)
+                )
+                .unwrap(),
+            0
+        );
+        assert!(
+            engine
+                .commit_consolidation(
+                    stale_epoch,
+                    &DerivedCandidate {
+                        kind: DerivedKind::Knowledge,
+                        text: "stale cobalt".into(),
+                        attribution: Attribution::UncertainInference,
+                        origin: None,
+                        sources: vec![(survivor, 1)],
+                    },
+                    None,
+                    None
+                )
+                .is_err()
+        );
+        let first_epoch = engine.active_chat().unwrap().1;
+        engine.delete_active_chat(&first.id, first_epoch).unwrap();
+        assert!(engine.inspect_document(source).is_err());
+        assert!(engine.inspect_document(derived).is_err());
+        assert_eq!(engine.list_chats().unwrap().len(), 1);
+        assert_eq!(
+            engine
+                .connection
+                .query_row(
+                    "SELECT count(*) FROM document_fts WHERE document_fts MATCH 'amber'",
+                    [],
+                    |row| row.get::<_, i64>(0)
+                )
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            engine
+                .connection
+                .query_row(
+                    "SELECT count(*) FROM derived_fts WHERE derived_fts MATCH 'amber'",
+                    [],
+                    |row| row.get::<_, i64>(0)
+                )
+                .unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn chat_search_pages_titles_and_only_eligible_turns() {
+        let mut engine = ContextEngine::transient().unwrap();
+        let (first, epoch) = engine.active_chat().unwrap();
+        let source = engine
+            .commit_exchange("orchid marker", "garden answer", false)
+            .unwrap();
+        engine
+            .commit_exchange("private file quote", "tool answer", true)
+            .unwrap();
+        for _ in 0..9 {
+            engine.create_chat("Twin title").unwrap();
+        }
+        let (page, next) = engine.chat_page(None, None).unwrap();
+        assert_eq!(page.len(), 4);
+        let (second_page, end) = engine.chat_page(next.as_deref(), None).unwrap();
+        assert_eq!(second_page.len(), 4);
+        let (third_page, final_cursor) = engine.chat_page(end.as_deref(), None).unwrap();
+        assert_eq!(third_page.len(), 2);
+        assert!(final_cursor.is_none());
+        assert_eq!(
+            engine.chat_page(Some("missing"), None).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        let (matches, _) = engine.chat_page(None, Some("orchid marker")).unwrap();
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].id, first.id);
+        assert!(
+            engine
+                .chat_page(None, Some("private file quote"))
+                .unwrap()
+                .0
+                .is_empty()
+        );
+        let (turns, _) = engine.chat_turn_page(&first.id, None).unwrap();
+        assert_eq!(turns.len(), 2);
+        assert_eq!(turns[1].exchange_id, source);
+        engine.delete_active_chat(&first.id, epoch).unwrap();
+        assert!(
+            engine
+                .chat_page(None, Some("orchid marker"))
+                .unwrap()
+                .0
+                .is_empty()
+        );
+        assert!(engine.chat_turn_page(&first.id, None).is_err());
+    }
+
+    #[test]
+    fn chat_transcript_pages_reach_oldest_turn_with_complete_text() {
+        let mut engine = ContextEngine::transient().unwrap();
+        let (chat, _) = engine.active_chat().unwrap();
+        let turns = (0..7)
+            .map(|index| {
+                engine
+                    .commit_exchange(
+                        &format!("Full user question {index} with a second line\ncontinued"),
+                        &format!("Full answer {index} with a second line\ncontinued"),
+                        false,
+                    )
+                    .unwrap()
+            })
+            .collect::<Vec<_>>();
+        let mut before = None;
+        let mut seen = Vec::new();
+        loop {
+            let (page, next) = engine.chat_turn_page(&chat.id, before).unwrap();
+            for turn in page {
+                let (user, answer) = engine
+                    .chat_turn_text(&chat.id, turn.exchange_id, turn.revision)
+                    .unwrap();
+                assert!(user.contains("\ncontinued"));
+                assert!(answer.contains("\ncontinued"));
+                seen.push(turn.exchange_id);
+            }
+            match next {
+                Some(cursor) => before = Some(cursor),
+                None => break,
+            }
+        }
+        assert_eq!(seen, turns.into_iter().rev().collect::<Vec<_>>());
+        let other = engine.create_chat("Other").unwrap();
+        let (_, epoch) = engine.active_chat().unwrap();
+        engine.select_chat(&other.id, epoch).unwrap();
+        assert!(engine.chat_turn_text(&chat.id, seen[0], 1).is_err());
     }
 
     #[test]
@@ -3107,7 +4153,7 @@ mod tests {
         drop(engine);
         let before = fs::read(&path).unwrap();
         assert!(ContextEngine::open_at(&path).is_err());
-        assert_eq!(fs::read(&path).unwrap(), before);
+        assert!(fs::read(&path).unwrap() == before);
         let alias = dir.path().join("alias.db");
         std::os::unix::fs::symlink(&path, &alias).unwrap();
         assert!(ContextEngine::open_at(&alias).is_err());
@@ -3489,6 +4535,10 @@ mod tests {
                     params![id, request],
                 )
                 .unwrap();
+            transaction.execute(
+                "INSERT INTO chat_exchanges(exchange_id, chat_id) SELECT ?1, active_chat_id FROM chat_state WHERE id = 1",
+                [id],
+            ).unwrap();
         }
         transaction.commit().unwrap();
         let search_started = std::time::Instant::now();
