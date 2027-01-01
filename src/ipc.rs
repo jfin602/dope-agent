@@ -5944,7 +5944,7 @@ mod tests {
     }
 
     #[test]
-    fn general_and_revoked_project_never_advertise_diagnostic() {
+    fn general_and_revoked_project_reject_unadvertised_diagnostic_and_continue() {
         let temp = tempfile::tempdir().unwrap();
         let parent = temp.path().join(".config");
         fs::create_dir(&parent).unwrap();
@@ -5957,7 +5957,7 @@ mod tests {
         let model = TcpListener::bind("127.0.0.1:0").unwrap();
         let endpoint = format!("http://{}/v1/chat/completions", model.local_addr().unwrap());
         let provider = thread::spawn(move || {
-            for round in 0..3 {
+            for round in 0..5 {
                 let (mut wire, _) = model.accept().unwrap();
                 let request = mock_model_request(&mut wire);
                 assert!(!request["tools"].as_array().is_some_and(|tools| {
@@ -5965,7 +5965,20 @@ mod tests {
                         .iter()
                         .any(|tool| tool["function"]["name"] == "diagnostic")
                 }));
-                let reply = if round == 2 {
+                if round == 1 || round == 3 {
+                    let messages = request["messages"].as_array().unwrap();
+                    let result: serde_json::Value =
+                        serde_json::from_str(messages.last().unwrap()["content"].as_str().unwrap())
+                            .unwrap();
+                    assert_eq!(result["ok"], false);
+                    assert!(
+                        result["error"]
+                            .as_str()
+                            .unwrap()
+                            .contains("no approval was requested")
+                    );
+                }
+                let reply = if round == 1 || round == 3 || round == 4 {
                     serde_json::json!({"choices":[{"message":{"content":"Normal Ask recovered."}}]})
                 } else {
                     serde_json::json!({"choices":[{"message":{"content":null,"tool_calls":[{
@@ -5983,7 +5996,7 @@ mod tests {
             server.request(&Request::Ask {
                 prompt: "Run project status".into()
             }),
-            Response::Error { .. }
+            Response::Message { text } if text == "Normal Ask recovered."
         ));
         let selected = request_at_with_approval(
             &Request::ProjectSelect {
@@ -6023,7 +6036,7 @@ mod tests {
                 image_path: None,
                 private: false
             }),
-            Response::Error { .. }
+            Response::Message { text } if text == "Normal Ask recovered."
         ));
         assert!(matches!(server.request(&Request::ScopedAsk {
             brain: BrainId::Project(project.id), epoch, chat: None, turn_key: None, references: Vec::new(), prompt: "Continue the lesson".into(),

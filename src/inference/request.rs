@@ -88,10 +88,16 @@ pub(super) fn build_with_tools(
             "diagnostic" => json!({
                 "type":"function", "function": {
                     "name":"diagnostic",
-                    "description":"Propose one offline, read-only project diagnostic. The owner must approve the exact executable and argv. No shell, network or source writes.",
+                    "description":"Propose one offline, read-only project diagnostic only when requested. Allowed exact executable and argv pairs: /usr/bin/git [-c, core.pager=cat, status, --short]; /usr/bin/git [-c, core.pager=cat, diff, --no-ext-diff]; /toolchain/bin/cargo [--version], [check, --locked, --offline], or [test, --locked, --offline]. The owner must approve the exact command. No shell, network or source writes.",
                     "parameters":{"type":"object","properties":{
                         "executable":{"type":"string","enum":["/usr/bin/git","/toolchain/bin/cargo"]},
-                        "argv":{"type":"array","items":{"type":"string"},"maxItems":4}
+                        "argv":{"type":"array","enum":[
+                            ["-c","core.pager=cat","status","--short"],
+                            ["-c","core.pager=cat","diff","--no-ext-diff"],
+                            ["--version"],
+                            ["check","--locked","--offline"],
+                            ["test","--locked","--offline"]
+                        ]}
                     },"required":["executable","argv"],"additionalProperties":false}
                 }
             }),
