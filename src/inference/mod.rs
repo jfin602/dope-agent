@@ -1163,7 +1163,7 @@ fn ask_selected_inner(
             || open_enabled
             || workspace_enabled
             || terminal_enabled);
-    let (messages, snapshot_epoch) = {
+    let (messages, snapshot_epoch, clarify_topic) = {
         let (projection, recent_activity, derived, selected, epoch) = match private_engine.as_ref()
         {
             Some(engine) => {
@@ -1216,75 +1216,71 @@ fn ask_selected_inner(
                 )
             }
         };
-        if projection.relation == crate::context::engine::ActivityRelation::Ambiguous
+        let clarify_topic = projection.relation
+            == crate::context::engine::ActivityRelation::Ambiguous
             && !tool_turn
-            && !local_capabilities
-        {
-            let clarification =
-                "Which topic do you mean? Please name it so I can use the right context.";
-            if turn_id.is_some() {
-                emit_while_active(config, cancelled, on_answer, clarification)?;
-            }
-            let authority_epoch = match epoch {
-                Some(epoch) => epoch,
-                None => active_authority_epoch(config)?,
-            };
-            return Ok(AskOutcome {
-                text: clarification.into(),
-                authority_epoch,
-            });
-        }
-        let history = AgentContext::from_stored(projection.exchanges)
-            .with_activity_relation(projection.relation);
-        // The router's admitted brain, not project files or a tool response,
-        // decides whether this request receives the trusted teaching layer.
-        let history = if matches!(config.brains.status()?.0, BrainId::Project(_)) {
-            history.with_mentor_policy()
+            && !local_capabilities;
+        if clarify_topic {
+            // The normal commit path records this visible reply in the active chat.
+            (Vec::new(), epoch, true)
         } else {
-            history
-        };
-        let mut possible_tools = Vec::new();
-        if grant.is_some() {
-            possible_tools.push("read");
+            let history = AgentContext::from_stored(projection.exchanges)
+                .with_activity_relation(projection.relation);
+            // The router's admitted brain, not project files or a tool response,
+            // decides whether this request receives the trusted teaching layer.
+            let history = if matches!(config.brains.status()?.0, BrainId::Project(_)) {
+                history.with_mentor_policy()
+            } else {
+                history
+            };
+            let mut possible_tools = Vec::new();
+            if grant.is_some() {
+                possible_tools.push("read");
+            }
+            if workspace_enabled {
+                possible_tools.extend(["workspace_read", "workspace_list"]);
+            }
+            if terminal_enabled {
+                possible_tools.push("diagnostic");
+            }
+            if inspect_enabled {
+                possible_tools.push("inspect");
+            }
+            if open_enabled {
+                possible_tools.push("open");
+            }
+            if write_path.is_some() {
+                possible_tools.push("write");
+            }
+            tracing::debug!(selected_turn_ids = ?selected.iter().map(|item| item.id).collect::<Vec<_>>(), "One-request chat evidence selected");
+            let mut evidence = selected;
+            evidence.extend(projection.evidence);
+            evidence.extend(recent_activity);
+            evidence.extend(derived);
+            let messages =
+                history.build_snapshot(&selected_prompt, &evidence, !tool_turn, |messages| {
+                    let body = request::build_with_tools(
+                        &config.model,
+                        messages,
+                        config.budget.reserved_output,
+                        &possible_tools,
+                        grant.is_some(),
+                        &[],
+                    );
+                    request_fits(config, &body, turn_id.is_some())
+                })?;
+            (messages, epoch, false)
         }
-        if workspace_enabled {
-            possible_tools.extend(["workspace_read", "workspace_list"]);
-        }
-        if terminal_enabled {
-            possible_tools.push("diagnostic");
-        }
-        if inspect_enabled {
-            possible_tools.push("inspect");
-        }
-        if open_enabled {
-            possible_tools.push("open");
-        }
-        if write_path.is_some() {
-            possible_tools.push("write");
-        }
-        tracing::debug!(selected_turn_ids = ?selected.iter().map(|item| item.id).collect::<Vec<_>>(), "One-request chat evidence selected");
-        let mut evidence = selected;
-        evidence.extend(projection.evidence);
-        evidence.extend(recent_activity);
-        evidence.extend(derived);
-        let messages =
-            history.build_snapshot(&selected_prompt, &evidence, !tool_turn, |messages| {
-                let body = request::build_with_tools(
-                    &config.model,
-                    messages,
-                    config.budget.reserved_output,
-                    &possible_tools,
-                    grant.is_some(),
-                    &[],
-                );
-                request_fits(config, &body, turn_id.is_some())
-            })?;
-        (messages, epoch)
     };
     let mut workspace_used = false;
     let mut tool_used = false;
     let mut verified_diagnostic = None;
-    let (mut answer, persistable) = if local_capabilities {
+    let (mut answer, persistable) = if clarify_topic {
+        (
+            "Which topic do you mean? Please name it so I can use the right context.".into(),
+            true,
+        )
+    } else if local_capabilities {
         (
             if config.workspace_grant.is_some() {
                 request::project_capability_answer()
@@ -5957,6 +5953,141 @@ mod tests {
         assert_eq!(
             ask(&config, "What about it?").unwrap(),
             "Which topic do you mean? Please name it so I can use the right context."
+        );
+    }
+
+    #[test]
+    fn ordinary_or_questions_reach_provider_in_saved_memory_off_chat() {
+        let prompts = [
+            "For a synthetic test, is a square or a circle the shape with four corners?",
+            "For a synthetic test, is Git or Mercurial a version control system?",
+            "For a synthetic test, answer yes or no: does a square have four corners?",
+            "For a synthetic test, is the marker left or right of the circle?",
+        ];
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut config = test_config(&listener);
+        let chat = {
+            let mut engine = config.engine.lock().unwrap();
+            let (chat, epoch) = engine.active_chat().unwrap();
+            engine.set_active_saved_memory(epoch, false).unwrap();
+            chat
+        };
+        let (selected, epoch) = config.engine.lock().unwrap().active_chat().unwrap();
+        assert_eq!(selected.id, chat.id);
+        config.admitted_chat = Some(crate::protocol::ChatRef {
+            id: chat.id.clone(),
+            epoch,
+        });
+        let server = thread::spawn(move || {
+            for prompt in prompts {
+                let (mut wire, _) = listener.accept().unwrap();
+                let body = mock_request(&mut wire);
+                assert_eq!(
+                    body["messages"].as_array().unwrap().last().unwrap()["content"],
+                    prompt
+                );
+                let event = serde_json::json!({"choices":[{"index":0,"delta":{"content":"provider answer"},"finish_reason":"stop"}]});
+                let payload = format!("data: {event}\n\ndata: [DONE]\n\n");
+                write!(wire, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}", payload.len()).unwrap();
+            }
+        });
+        for (index, prompt) in prompts.into_iter().enumerate() {
+            assert_eq!(
+                ask_selected_stream(
+                    &config,
+                    96_020 + index as u64,
+                    prompt,
+                    None,
+                    None,
+                    &mut |_| panic!("No action"),
+                    &mut |_| Ok(())
+                )
+                .unwrap(),
+                "provider answer"
+            );
+        }
+        server.join().unwrap();
+        let engine = config.engine.lock().unwrap();
+        assert_eq!(
+            engine.chat_turn_page(&chat.id, None).unwrap().0.len(),
+            prompts.len()
+        );
+        assert_eq!(
+            engine.transcript_usage().unwrap().active_chat_unsaved_gaps,
+            0
+        );
+    }
+
+    #[test]
+    fn clarification_is_recorded_or_visibly_marked_unsaved_in_active_chat() {
+        let dir = private_tempdir();
+        let path = dir.path().join("memory.db");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut config = enabled_config(&listener, &path);
+        let prompt = "What about it?";
+        let clarification =
+            "Which topic do you mean? Please name it so I can use the right context.";
+        let (chat, epoch) = config.engine.lock().unwrap().active_chat().unwrap();
+        config.admitted_chat = Some(crate::protocol::ChatRef {
+            id: chat.id.clone(),
+            epoch,
+        });
+        let reply = ask_selected_stream(
+            &config,
+            96_030,
+            prompt,
+            None,
+            None,
+            &mut |_| panic!("No action"),
+            &mut |_| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(reply, clarification);
+        {
+            let engine = config.engine.lock().unwrap();
+            let (turns, _) = engine.chat_turn_page(&chat.id, None).unwrap();
+            assert_eq!(turns.len(), 1);
+            assert_eq!(
+                engine.transcript_usage().unwrap().active_chat_unsaved_gaps,
+                0
+            );
+        }
+        assert_eq!(
+            stored_rows(&path),
+            vec![(prompt.into(), clarification.into(), 0)]
+        );
+        assert_eq!(
+            ask_private(&config, prompt, None, None, &mut |_| panic!("No action")).unwrap(),
+            clarification
+        );
+        assert_eq!(stored_rows(&path).len(), 1);
+
+        {
+            let mut engine = config.engine.lock().unwrap();
+            for index in 0..9 {
+                engine
+                    .commit_exchange(&format!("filler {index}"), "prior", false)
+                    .unwrap();
+            }
+            engine.configure_transcript_turn_limit(10).unwrap();
+        }
+        let unsaved = ask_selected_stream(
+            &config,
+            96_031,
+            prompt,
+            None,
+            None,
+            &mut |_| panic!("No action"),
+            &mut |_| Ok(()),
+        )
+        .unwrap();
+        assert!(unsaved.starts_with(clarification));
+        assert!(unsaved.contains("Not saved to this chat"));
+        let engine = config.engine.lock().unwrap();
+        assert_eq!(engine.transcript_usage().unwrap().retained_turns, 10);
+        assert_eq!(
+            engine.transcript_usage().unwrap().active_chat_unsaved_gaps,
+            1
         );
     }
 
