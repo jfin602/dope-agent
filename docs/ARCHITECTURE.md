@@ -40,14 +40,14 @@ Slint UI (ui/assistant.slint) ---- X11 adapters (position + Sticky)
  input / reply / error                       | placement / WM state / focus
  frameless / drag / Pin / Sticky
         |
-ipc::request_with_approval(Request::Ask or selected paths)
+streamed Ask IPC (legacy CLI also uses request_with_approval)
         |
 existing daemon ---- bounded context ---- local model provider
 ```
 
 Slint owns rendering and the event loop; Rust owns callbacks, client lifecycle, IPC and narrow native window behavior. The desktop client, Slint markup and build integration are implemented. The existing CLI and daemon stay intact.
 
-The source GUI hosts input and model responses in the same window with optional chat navigation, a compact current-chat indicator and an export preview. Hiding it does not reset daemon memory or cancel an in-flight request. A worker calls blocking `ipc::request_with_approval`; the UI accepts its result only for the current request ID. Processing prevents another submission and errors return the input to a usable state.
+The source GUI hosts retained chat turns, the current request and streamed model answers in the same window with optional chat navigation, a compact current-chat indicator and an export preview. Hiding it does not reset daemon memory or cancel an in-flight request. A worker uses blocking streamed Ask IPC for desktop text and voice; the legacy CLI retains its non-streamed path. The UI accepts progress only for the current request ID. Processing prevents another submission and errors return the input to a usable state. The source does not yet render a collapsible per-turn work section or receive general tool-activity events.
 
 ### Window behavior contract — Mint/Cinnamon/X11
 
@@ -71,6 +71,8 @@ A reachable daemon and local model are required for live Ask. Keep existing CLI 
 ### Desktop answer presentation contract
 
 The Slint answer area renders ordinary Markdown structure in text and voice replies: headings, paragraphs, emphasis, lists and fenced code should be visually distinguishable rather than shown as raw markup. Streamed updates may appear at complete sentence or Markdown-line boundaries; the final answer must flush any remaining text exactly once. A malformed or unsupported fragment falls back to readable plain text. Styling is a client presentation step: IPC, saved exchanges, citations and speech receive the original answer text, and no renderer may turn answer content into a tool permission or executable action. This contract applies equally to General and selected-project turns. Verify a source-built desktop with a representative structured answer and then the actual installed binary; a source test alone does not establish installed behavior.
+
+**Planned live turn layout:** Keep the answer renderer below a separate, collapsible Working section in the same turn. Add bounded, turn-ordered status and validated tool-action summaries over the existing same-user stream; the daemon remains the authority for action state, approval and final settlement. Rust desktop state rejects stale brain/chat/turn events and keeps the disclosure available during approval. Verified completion collapses it and shows measured duration; failure, cancellation and uncertain settlement retain their real labels. Work details stay in client memory for the open desktop session and never enter the context engine or Markdown export. The provider parser currently ignores `reasoning_content`, and the IPC stream has no general tool-activity event; neither is a current UI feature. See [CHATS.md](CHATS.md#live-turn-presentation--planned-not-implemented) for the presentation and privacy contract.
 
 ## Projects management and per-project brains (2026-12-28)
 

@@ -2,6 +2,8 @@
 
 **Status: 01–07 source/fixture boundaries completed in an isolated worktree; integrated qualification remains PARTIAL overall on 2026-12-31.** The owner separately authorized execution of the [orchestrator](ORCHESTRATOR.md). See the [qualification receipts](qualification/) for each accepted boundary. This does not qualify the real profile, installed service, live model or physical voice. The historical learner checkpoint remains MVP 4.1.
 
+The [live turn presentation plan](../../CHATS.md#live-turn-presentation--planned-not-implemented) is a later, separate UI/stream slice. The completed 01–07 receipts did not implement or qualify a collapsible Working section, tool-activity feed or measured Finished row. Keep that boundary explicit when describing the source or planning its next exercises.
+
 ## Fixed contract
 
 One daemon and one context-engine implementation serve General and physically separate project brains. A chat is a bounded conversation within one brain, not a project, model, permission grant or new database. Text and finalized voice use the active chat. New Chat starts without other chats' raw turns; same-brain saved knowledge is a visible per-chat choice; explicitly selected other-chat turns are one-request evidence. Private multi-turn chats are RAM-only. Completed eligible pairs form exportable transcripts; no raw audio, screenshots, tool results or automatically imported Idea Miner material. The [design contract](../../CHATS.md) governs details when a prompt is terse.

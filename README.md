@@ -12,6 +12,8 @@ The `main` source uses one SQLite-backed document-relational context engine impl
 
 **Chat and transcript source phase:** General and each project have named chats inside their existing SQLite brain. New Chat starts fresh conversational context; same-brain saved memory is separately controllable per chat. The Slint window and CLI manage chats and preview bounded Markdown export for Idea Miner. The [contract](docs/CHATS.md), [stack](docs/tasks/chats/README.md) and [qualification receipts](docs/tasks/chats/qualification/) describe source and disposable checks. The owner profile, installed service, live model and physical voice have not been qualified for this phase.
 
+**Planned transcript presentation:** A future Slint turn view will stream observed work above the answer, then collapse that work section when the final answer completes. Its details will remain available in the open desktop session, while saved chats and Markdown exports retain completed user/answer pairs. The current source has retained chat turns and streamed answers, but no collapsible work section or general tool-activity feed. See [the live turn plan](docs/CHATS.md#live-turn-presentation--planned-not-implemented).
+
 ## Projects and automatic Mentor Mode (in progress)
 
 The [Mentor online research plan](docs/tasks/mentor-mode/google-ai-overview-tool.md) selects Playwright Core with Chrome Headless Shell as the lean browser bundle for a future permitted source. Google's Search robots instructions block the proposed automated AI Overview route. No browser or research tool is included in this build.
