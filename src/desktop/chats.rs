@@ -14,7 +14,61 @@ use slint::{ComponentHandle, Model, ModelRc, Timer, TimerMode, VecModel};
 
 use super::projects::{self, BrainScope};
 use super::{AnswerBlock, AssistantWindow, ChatRow, ChatTurnRow, TranscriptTurnRow};
-use crate::protocol::{ChatTurnSummary, Request, Response};
+use crate::protocol::{ActivityTool, ChatTurnSummary, Request, Response, ToolPhase, TurnActivity};
+
+const MAX_ACTIVITY_LINES: usize = 32;
+const MAX_ACTIVITY_BYTES: usize = 2048;
+
+/// Closed enum labels are the only activity text admitted to the Slint row.
+/// No provider-controlled field or tool argument is formatted here.
+fn activity_label(activity: TurnActivity) -> String {
+    match activity {
+        TurnActivity::ModelRequest => "Consulting model".into(),
+        TurnActivity::RejectedCall => "Tool request rejected".into(),
+        TurnActivity::Tool { tool, phase } => {
+            let name = match tool {
+                ActivityTool::Read => "Read file",
+                ActivityTool::Inspect => "Inspect system",
+                ActivityTool::Open => "Open target",
+                ActivityTool::Write => "Write file",
+                ActivityTool::WorkspaceRead => "Read project file",
+                ActivityTool::WorkspaceList => "List project files",
+                ActivityTool::RustDocs => "Look up Rust docs",
+                ActivityTool::Diagnostic => "Run diagnostic",
+            };
+            let state = match phase {
+                ToolPhase::Proposed => "proposed",
+                ToolPhase::AwaitingApproval => "awaiting approval",
+                ToolPhase::Approved => "approved",
+                ToolPhase::NotApproved => "not approved",
+                ToolPhase::Started => "started",
+                ToolPhase::Succeeded => "succeeded",
+                ToolPhase::Failed => "failed",
+                ToolPhase::Rejected => "rejected",
+            };
+            format!("{name}: {state}")
+        }
+    }
+}
+
+fn bounded_activity(existing: &str, activity: TurnActivity) -> String {
+    let label = activity_label(activity);
+    if existing.lines().count() >= MAX_ACTIVITY_LINES
+        || existing.len() + label.len() + usize::from(!existing.is_empty()) > MAX_ACTIVITY_BYTES
+    {
+        return existing.to_owned();
+    }
+    if existing.is_empty() {
+        label
+    } else {
+        format!("{existing}\n{label}")
+    }
+}
+
+pub(super) fn append_activity(ui: &AssistantWindow, activity: TurnActivity) {
+    let next = bounded_activity(ui.get_current_work_details().as_str(), activity);
+    ui.set_current_work_details(next.into());
+}
 
 fn chat_rows(entries: Vec<crate::protocol::ChatSummary>) -> ModelRc<ChatRow> {
     ModelRc::new(VecModel::from(
@@ -764,6 +818,27 @@ mod tests {
         );
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].turn_key.as_str(), "old");
+    }
+
+    #[test]
+    fn activity_labels_are_static_and_bounded() {
+        let proposed = TurnActivity::Tool {
+            tool: ActivityTool::Write,
+            phase: ToolPhase::Proposed,
+        };
+        let denied = TurnActivity::Tool {
+            tool: ActivityTool::Write,
+            phase: ToolPhase::NotApproved,
+        };
+        let mut details = bounded_activity("", proposed);
+        details = bounded_activity(&details, denied);
+        assert_eq!(details, "Write file: proposed\nWrite file: not approved");
+        assert!(!details.contains("/secret"));
+        for _ in 0..100 {
+            details = bounded_activity(&details, TurnActivity::ModelRequest);
+        }
+        assert_eq!(details.lines().count(), MAX_ACTIVITY_LINES);
+        assert!(details.len() <= MAX_ACTIVITY_BYTES);
     }
 
     #[test]

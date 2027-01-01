@@ -812,6 +812,10 @@ pub enum StreamEvent {
     Delta {
         text: String,
     },
+    /// Only typed, payload-free observations from Rust's checked tool path.
+    Activity {
+        activity: TurnActivity,
+    },
     /// The client must acknowledge applying this stage to its visible window
     /// before work continues; native rendering remains a separate gate.
     Observation {
@@ -825,6 +829,44 @@ pub enum StreamEvent {
     Error {
         message: String,
     },
+}
+
+/// UI work summaries must never carry model text, arguments, results or paths.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum TurnActivity {
+    ModelRequest,
+    RejectedCall,
+    Tool {
+        tool: ActivityTool,
+        phase: ToolPhase,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActivityTool {
+    Read,
+    Inspect,
+    Open,
+    Write,
+    WorkspaceRead,
+    WorkspaceList,
+    RustDocs,
+    Diagnostic,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolPhase {
+    Proposed,
+    AwaitingApproval,
+    Approved,
+    NotApproved,
+    Started,
+    Succeeded,
+    Failed,
+    Rejected,
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]

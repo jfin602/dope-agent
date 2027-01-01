@@ -803,6 +803,23 @@ fn should_apply_progress(active_id: u64, result_id: u64, state: &str, cancelled:
     !cancelled && should_apply_result(active_id, result_id, state)
 }
 
+/// Activity is client-only and must still belong to the displayed turn after
+/// an asynchronous UI callback crosses a chat, brain or cancellation edge.
+fn should_apply_activity(
+    active_id: u64,
+    result_id: u64,
+    shown_turn_id: &str,
+    state: &str,
+    scope_matches: bool,
+    cancelled: bool,
+) -> bool {
+    active_id == result_id
+        && shown_turn_id == result_id.to_string()
+        && scope_matches
+        && !cancelled
+        && matches!(state, "processing" | "approval")
+}
+
 fn should_acknowledge(
     active_id: u64,
     request_id: u64,
@@ -842,7 +859,6 @@ fn show_acknowledgement(
 
 enum SpeechWork {
     Acknowledge,
-    Provisional(String),
     Answer(String),
 }
 
@@ -866,11 +882,6 @@ fn speak_queued(
                 return acknowledgement
                     .as_ref()
                     .map_or(Ok(()), |ack| ack.speak(config.output_device()));
-            }
-            SpeechWork::Provisional(text) => {
-                return acknowledgement
-                    .as_ref()
-                    .map_or(Ok(()), |ack| ack.speak_text(config.output_device(), &text));
             }
             SpeechWork::Answer(phrase) => phrase,
         };
@@ -2131,34 +2142,40 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
                             });
                         }
                         Ok(())
-                    }, &mut |thought| {
+                    }, &mut |_thought| {
                         worker_pending_provisional.store(false, Ordering::Release);
                         let status_window = worker_window.clone();
                         let status_generation = result_generation.clone();
                         let status_scope = scope.clone();
                         let status_ack = acknowledgement.clone();
                         let status_sender = worker_timer_sender.clone();
-                        let thought = thought.map(str::to_owned);
                         let _ = status_window.upgrade_in_event_loop(move |ui| {
                             if !should_apply_result(status_generation.load(Ordering::Relaxed), request_id,
                                 &ui.get_inference_state()) || !projects::same_scope(&ui, &status_scope)
                                 || !ui.window().is_visible() { return; }
-                            match thought {
-                                Some(text) => {
-                                    if let Some(ack) = &status_ack {
-                                        if !ack.announce_provisional() { return; }
-                                        if let Some(sender) = status_sender.upgrade() {
-                                            let _ = sender.try_send(SpeechWork::Provisional(text.clone()));
-                                        }
-                                    }
-                                    ui.set_request_progress(format!("Temporary thought: {text}").into());
-                                }
-                                None => {
-                                    if let Some(ack) = &status_ack {
-                                        show_acknowledgement(&ui, &status_generation, request_id,
-                                            ack, &status_sender, false);
-                                    }
-                                }
+                            // A provisional model message is never UI work or speech.
+                            // The ordinary timed cue may still acknowledge the turn.
+                            if let Some(ack) = &status_ack {
+                                show_acknowledgement(&ui, &status_generation, request_id,
+                                    ack, &status_sender, false);
+                            }
+                        });
+                        Ok(())
+                    }, &mut |activity| {
+                        let activity_window = worker_window.clone();
+                        let activity_generation = result_generation.clone();
+                        let activity_scope = scope.clone();
+                        let activity_cancelled = cancelled.clone();
+                        let _ = activity_window.upgrade_in_event_loop(move |ui| {
+                            if should_apply_activity(
+                                activity_generation.load(Ordering::Relaxed),
+                                request_id,
+                                ui.get_current_turn_id().as_str(),
+                                ui.get_inference_state().as_str(),
+                                projects::same_scope(&ui, &activity_scope),
+                                activity_cancelled.as_ref().is_some_and(|flag| flag.load(Ordering::Acquire)),
+                            ) {
+                                chats::append_activity(&ui, activity);
                             }
                         });
                         Ok(())
@@ -2520,8 +2537,8 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::{
-        answer, elapsed_label, should_acknowledge, should_apply_progress, should_apply_result,
-        spawn_ask, utc_now,
+        answer, elapsed_label, should_acknowledge, should_apply_activity, should_apply_progress,
+        should_apply_result, spawn_ask, utc_now,
     };
     use crate::protocol::Response;
     use std::io;
@@ -2585,6 +2602,25 @@ mod tests {
     }
 
     #[test]
+    fn activity_rejects_wrong_turn_scope_cancelled_and_finished_callbacks() {
+        assert!(should_apply_activity(8, 8, "8", "processing", true, false));
+        assert!(should_apply_activity(8, 8, "8", "approval", true, false));
+        assert!(!should_apply_activity(8, 7, "8", "processing", true, false));
+        assert!(!should_apply_activity(8, 8, "7", "processing", true, false));
+        assert!(!should_apply_activity(
+            8,
+            8,
+            "8",
+            "processing",
+            false,
+            false
+        ));
+        assert!(!should_apply_activity(8, 8, "8", "processing", true, true));
+        assert!(!should_apply_activity(8, 8, "8", "success", true, false));
+        assert!(!should_apply_activity(8, 8, "8", "settling", true, false));
+    }
+
+    #[test]
     fn delayed_cue_requires_the_visible_active_processing_turn() {
         assert!(should_acknowledge(2, 2, "processing", "thinking", true));
         for state in ["approval", "error", "settling", "success", "idle"] {
@@ -2609,7 +2645,6 @@ mod tests {
                 events.push("cue failed");
                 Err(io::Error::other("TTS unavailable"))
             }
-            SpeechWork::Provisional(_) => unreachable!("No provisional work in this fixture"),
             SpeechWork::Answer(text) => {
                 assert_eq!((id, text.as_str()), (1, "Four."));
                 events.push("answer played");

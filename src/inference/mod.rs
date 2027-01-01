@@ -30,7 +30,8 @@ use crate::context::engine::{
 };
 use crate::observation::{ObservationLease, ObservationPolicy};
 use crate::protocol::{
-    BrainId, LearningKind, ObservationPhase, ObservationScope, Response, TurnState,
+    ActivityTool, BrainId, LearningKind, ObservationPhase, ObservationScope, Response, ToolPhase,
+    TurnActivity, TurnState,
 };
 use crate::tools::read::ReadGrant;
 use coordinator::{ReasoningLease, WorkKind};
@@ -645,6 +646,7 @@ pub(crate) fn ask_selected_context_outcome(
         },
         confirm,
         &mut |_| Ok(()),
+        &mut |_| Ok(()),
     )
 }
 
@@ -679,6 +681,7 @@ pub(crate) fn ask_private_outcome(
             private: true,
         },
         confirm,
+        &mut |_| Ok(()),
         &mut |_| Ok(()),
     )
 }
@@ -723,6 +726,7 @@ pub(crate) fn ask_selected_stream_outcome(
     )
 }
 
+#[cfg(test)]
 pub(crate) fn ask_selected_stream_context_outcome(
     config: &AgentConfig,
     turn_id: u64,
@@ -730,6 +734,26 @@ pub(crate) fn ask_selected_stream_context_outcome(
     selection: TurnSelection<'_>,
     confirm: &mut dyn FnMut(&str) -> io::Result<bool>,
     on_answer: &mut dyn FnMut(&str) -> io::Result<()>,
+) -> AgentResult<AskOutcome> {
+    ask_selected_stream_context_with_activity(
+        config,
+        turn_id,
+        prompt,
+        selection,
+        confirm,
+        on_answer,
+        &mut |_| Ok(()),
+    )
+}
+
+pub(crate) fn ask_selected_stream_context_with_activity(
+    config: &AgentConfig,
+    turn_id: u64,
+    prompt: &str,
+    selection: TurnSelection<'_>,
+    confirm: &mut dyn FnMut(&str) -> io::Result<bool>,
+    on_answer: &mut dyn FnMut(&str) -> io::Result<()>,
+    on_activity: &mut dyn FnMut(TurnActivity) -> io::Result<()>,
 ) -> AgentResult<AskOutcome> {
     ask_selected_inner(
         config,
@@ -741,6 +765,7 @@ pub(crate) fn ask_selected_stream_context_outcome(
         },
         confirm,
         on_answer,
+        on_activity,
     )
 }
 
@@ -760,6 +785,7 @@ pub(crate) fn ask_private_stream(
     .map(|reply| reply.text)
 }
 
+#[cfg(test)]
 pub(crate) fn ask_private_stream_outcome(
     config: &AgentConfig,
     turn_id: u64,
@@ -768,6 +794,31 @@ pub(crate) fn ask_private_stream_outcome(
     write_path: Option<&Path>,
     confirm: &mut dyn FnMut(&str) -> io::Result<bool>,
     on_answer: &mut dyn FnMut(&str) -> io::Result<()>,
+) -> AgentResult<AskOutcome> {
+    ask_private_stream_with_activity(
+        config,
+        turn_id,
+        prompt,
+        read_path,
+        write_path,
+        confirm,
+        on_answer,
+        &mut |_| Ok(()),
+    )
+}
+
+// Keep the private stream's explicit read/write grants and the two typed sinks
+// visible at the call site; bundling them would obscure the per-turn boundary.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn ask_private_stream_with_activity(
+    config: &AgentConfig,
+    turn_id: u64,
+    prompt: &str,
+    read_path: Option<&Path>,
+    write_path: Option<&Path>,
+    confirm: &mut dyn FnMut(&str) -> io::Result<bool>,
+    on_answer: &mut dyn FnMut(&str) -> io::Result<()>,
+    on_activity: &mut dyn FnMut(TurnActivity) -> io::Result<()>,
 ) -> AgentResult<AskOutcome> {
     ask_selected_inner(
         config,
@@ -783,6 +834,7 @@ pub(crate) fn ask_private_stream_outcome(
         },
         confirm,
         on_answer,
+        on_activity,
     )
 }
 
@@ -1065,6 +1117,7 @@ fn ask_selected_inner(
     mode: AskMode,
     confirm: &mut dyn FnMut(&str) -> io::Result<bool>,
     on_answer: &mut dyn FnMut(&str) -> io::Result<()>,
+    on_activity: &mut dyn FnMut(TurnActivity) -> io::Result<()>,
 ) -> AgentResult<AskOutcome> {
     let TurnSelection {
         read_path,
@@ -1322,6 +1375,7 @@ fn ask_selected_inner(
             AgentRun {
                 other_tools: true,
                 on_answer: turn_id.map(|_| on_answer as &mut AnswerSink<'_>),
+                on_activity: turn_id.map(|_| on_activity as &mut ActivitySink<'_>),
                 cancelled,
                 reasoning: Some(&mut reasoning),
                 workspace_used: Some(&mut workspace_used),
@@ -1709,11 +1763,28 @@ enum CheckedCall {
     WriteAlreadyDone,
 }
 
+impl CheckedCall {
+    fn activity_tool(&self) -> ActivityTool {
+        match self {
+            Self::Read(_) => ActivityTool::Read,
+            Self::WorkspaceRead(_) => ActivityTool::WorkspaceRead,
+            Self::WorkspaceList(_) => ActivityTool::WorkspaceList,
+            Self::RustDocs(_) => ActivityTool::RustDocs,
+            Self::Diagnostic(_) | Self::RejectedDiagnostic => ActivityTool::Diagnostic,
+            Self::Inspect(_) => ActivityTool::Inspect,
+            Self::Open(..) => ActivityTool::Open,
+            Self::Write(..) | Self::WriteAlreadyDone => ActivityTool::Write,
+        }
+    }
+}
+
 type AnswerSink<'a> = dyn FnMut(&str) -> io::Result<()> + 'a;
+type ActivitySink<'a> = dyn FnMut(TurnActivity) -> io::Result<()> + 'a;
 
 struct AgentRun<'a, 'b> {
     other_tools: bool,
     on_answer: Option<&'a mut AnswerSink<'a>>,
+    on_activity: Option<&'a mut ActivitySink<'a>>,
     cancelled: Option<&'a AtomicBool>,
     reasoning: Option<&'a mut ReasoningLease<'b>>,
     workspace_used: Option<&'a mut bool>,
@@ -1886,6 +1957,12 @@ fn run_agent_with_status(
             let reply = loop {
                 ensure_active(options.cancelled)?;
                 check_admitted_chat(config)?;
+                record_activity(
+                    config,
+                    options.cancelled,
+                    options.on_activity.as_deref_mut(),
+                    TurnActivity::ModelRequest,
+                )?;
                 let timeout = recovery::remaining(deadline)?;
                 if let Some(reasoning) = options.reasoning.as_deref_mut() {
                     reasoning.provider_started();
@@ -1978,6 +2055,12 @@ fn run_agent_with_status(
                             || call.arguments().len() > MAX_ARGUMENT_BYTES
                             || !seen_ids.insert(call.id().to_owned())
                         {
+                            record_activity(
+                                config,
+                                options.cancelled,
+                                options.on_activity.as_deref_mut(),
+                                TurnActivity::RejectedCall,
+                            )?;
                             return Err(io::Error::new(
                                 io::ErrorKind::InvalidData,
                                 "Malformed, oversized or duplicate tool call",
@@ -1985,6 +2068,12 @@ fn run_agent_with_status(
                             .into());
                         }
                         if !enabled.contains(&call.name()) && call.name() != "diagnostic" {
+                            record_activity(
+                                config,
+                                options.cancelled,
+                                options.on_activity.as_deref_mut(),
+                                TurnActivity::RejectedCall,
+                            )?;
                             return Err(io::Error::new(
                                 io::ErrorKind::PermissionDenied,
                                 "Tool is not enabled for this request",
@@ -2023,59 +2112,92 @@ fn run_agent_with_status(
                                 .into());
                             }
                         }
-                        let item = match call.name() {
-                            "read" => CheckedCall::Read(
-                                grant
-                                    .as_ref()
-                                    .expect("read enabled")
-                                    .authorize(call.arguments())?,
-                            ),
-                            "workspace_read" => CheckedCall::WorkspaceRead(
-                                crate::tools::workspace_read::parse(call.arguments(), false)?,
-                            ),
-                            "workspace_list" => CheckedCall::WorkspaceList(
-                                crate::tools::workspace_read::parse(call.arguments(), true)?,
-                            ),
-                            "rust_docs" => CheckedCall::RustDocs(crate::tools::rust_docs::parse(
-                                call.arguments(),
-                            )?),
-                            "diagnostic" => {
-                                // Even an unadvertised model proposal gets a paired
-                                // rejection, so the provider can finish the answer.
-                                if enabled.contains(&"diagnostic") {
-                                    match crate::tools::terminal_sandbox::Diagnostic::parse(
-                                        call.arguments(),
-                                    ) {
-                                        Ok(diagnostic) => CheckedCall::Diagnostic(diagnostic),
-                                        Err(_) => CheckedCall::RejectedDiagnostic,
+                        let item: AgentResult<CheckedCall> = (|| {
+                            Ok(match call.name() {
+                                "read" => CheckedCall::Read(
+                                    grant
+                                        .as_ref()
+                                        .expect("read enabled")
+                                        .authorize(call.arguments())?,
+                                ),
+                                "workspace_read" => CheckedCall::WorkspaceRead(
+                                    crate::tools::workspace_read::parse(call.arguments(), false)?,
+                                ),
+                                "workspace_list" => CheckedCall::WorkspaceList(
+                                    crate::tools::workspace_read::parse(call.arguments(), true)?,
+                                ),
+                                "rust_docs" => CheckedCall::RustDocs(
+                                    crate::tools::rust_docs::parse(call.arguments())?,
+                                ),
+                                "diagnostic" => {
+                                    // Even an unadvertised model proposal gets a paired
+                                    // rejection, so the provider can finish the answer.
+                                    if enabled.contains(&"diagnostic") {
+                                        match crate::tools::terminal_sandbox::Diagnostic::parse(
+                                            call.arguments(),
+                                        ) {
+                                            Ok(diagnostic) => CheckedCall::Diagnostic(diagnostic),
+                                            Err(_) => CheckedCall::RejectedDiagnostic,
+                                        }
+                                    } else {
+                                        CheckedCall::RejectedDiagnostic
                                     }
-                                } else {
-                                    CheckedCall::RejectedDiagnostic
                                 }
-                            }
-                            "inspect" => CheckedCall::Inspect(crate::tools::inspect::parse(
-                                call.arguments(),
-                            )?),
-                            "open" => {
-                                let (target, summary) =
-                                    crate::tools::open::validate(call.arguments())?;
-                                CheckedCall::Open(target, summary)
-                            }
-                            "write" => {
-                                if write_attempted || writes_in_round > 0 {
-                                    CheckedCall::WriteAlreadyDone
-                                } else {
-                                    let (target, summary) = crate::tools::write::prepare(
-                                        write_path.expect("write enabled"),
-                                        call.arguments(),
-                                    )?;
-                                    writes_in_round += 1;
-                                    CheckedCall::Write(target, summary)
+                                "inspect" => CheckedCall::Inspect(crate::tools::inspect::parse(
+                                    call.arguments(),
+                                )?),
+                                "open" => {
+                                    let (target, summary) =
+                                        crate::tools::open::validate(call.arguments())?;
+                                    CheckedCall::Open(target, summary)
                                 }
+                                "write" => {
+                                    if write_attempted || writes_in_round > 0 {
+                                        CheckedCall::WriteAlreadyDone
+                                    } else {
+                                        let (target, summary) = crate::tools::write::prepare(
+                                            write_path.expect("write enabled"),
+                                            call.arguments(),
+                                        )?;
+                                        writes_in_round += 1;
+                                        CheckedCall::Write(target, summary)
+                                    }
+                                }
+                                _ => unreachable!(),
+                            })
+                        })();
+                        let item = match item {
+                            Ok(item) => item,
+                            Err(error) => {
+                                record_activity(
+                                    config,
+                                    options.cancelled,
+                                    options.on_activity.as_deref_mut(),
+                                    TurnActivity::RejectedCall,
+                                )?;
+                                return Err(error);
                             }
-                            _ => unreachable!(),
                         };
                         checked.push(item);
+                    }
+                    for item in &checked {
+                        let phase = if matches!(
+                            item,
+                            CheckedCall::RejectedDiagnostic | CheckedCall::WriteAlreadyDone
+                        ) {
+                            ToolPhase::Rejected
+                        } else {
+                            ToolPhase::Proposed
+                        };
+                        record_activity(
+                            config,
+                            options.cancelled,
+                            options.on_activity.as_deref_mut(),
+                            TurnActivity::Tool {
+                                tool: item.activity_tool(),
+                                phase,
+                            },
+                        )?;
                     }
                     let mut results = Vec::new();
                     if calls.iter().any(|call| call.name() != "rust_docs") {
@@ -2090,165 +2212,326 @@ fn run_agent_with_status(
                     for (call, item) in calls.iter().zip(checked) {
                         ensure_active(options.cancelled)?;
                         let rejected_diagnostic = matches!(item, CheckedCall::RejectedDiagnostic);
-                        let result = match item {
-                            CheckedCall::Read(name) => {
-                                let (content, truncated) = crate::tools::read::read_prefix(
-                                    grant.as_mut().expect("read enabled"),
-                                    &name,
-                                    4096,
-                                )?;
-                                read_succeeded = true;
-                                serde_json::json!({"ok":true,"text":content,"truncated":truncated})
-                            }
-                            CheckedCall::WorkspaceRead(path) => {
-                                workspace_operations += 1;
-                                workspace_file_read = true;
-                                if let Some(used) = options.workspace_used.as_deref_mut() {
-                                    *used = true;
+                        let tool = item.activity_tool();
+                        let requires_approval = matches!(
+                            item,
+                            CheckedCall::Diagnostic(_)
+                                | CheckedCall::Open(..)
+                                | CheckedCall::Write(..)
+                        );
+                        let rejected = matches!(
+                            item,
+                            CheckedCall::RejectedDiagnostic | CheckedCall::WriteAlreadyDone
+                        );
+                        let mut started = false;
+                        if !requires_approval && !rejected {
+                            record_activity(
+                                config,
+                                options.cancelled,
+                                options.on_activity.as_deref_mut(),
+                                TurnActivity::Tool {
+                                    tool,
+                                    phase: ToolPhase::Started,
+                                },
+                            )?;
+                            started = true;
+                        }
+                        let result: AgentResult<serde_json::Value> = (|| {
+                            Ok(match item {
+                                CheckedCall::Read(name) => {
+                                    let (content, truncated) = crate::tools::read::read_prefix(
+                                        grant.as_mut().expect("read enabled"),
+                                        &name,
+                                        4096,
+                                    )?;
+                                    read_succeeded = true;
+                                    serde_json::json!({"ok":true,"text":content,"truncated":truncated})
                                 }
-                                let (content, truncated) = run_workspace_operation(
-                                    &mut workspace_time_remaining,
-                                    |deadline| {
-                                        crate::tools::workspace_read::read(
-                                            config
-                                                .workspace_grant
-                                                .as_deref()
-                                                .expect("workspace read enabled"),
-                                            &path,
-                                            deadline,
-                                        )
-                                    },
-                                )?;
-                                serde_json::json!({"ok":true,"path":path,"text":content,"truncated":truncated})
-                            }
-                            CheckedCall::WorkspaceList(path) => {
-                                workspace_operations += 1;
-                                if let Some(used) = options.workspace_used.as_deref_mut() {
-                                    *used = true;
-                                }
-                                let (entries, truncated) = run_workspace_operation(
-                                    &mut workspace_time_remaining,
-                                    |deadline| {
-                                        crate::tools::workspace_read::list(
-                                            config
-                                                .workspace_grant
-                                                .as_deref()
-                                                .expect("workspace list enabled"),
-                                            &path,
-                                            deadline,
-                                        )
-                                    },
-                                )?;
-                                serde_json::json!({"ok":true,"path":path,"entries":entries,"truncated":truncated})
-                            }
-                            CheckedCall::RustDocs(items) => {
-                                rust_doc_lookups += 1;
-                                let root = config
-                                    .workspace_grant
-                                    .as_deref()
-                                    .expect("Rust docs are project-only");
-                                root.check_current()?;
-                                let result = crate::tools::rust_docs::lookup(&items, &root.root);
-                                root.check_current()?;
-                                match result {
-                                    Ok(value) => value,
-                                    Err(error) => {
-                                        serde_json::json!({"ok":false,"items":items,"error":error.to_string()})
+                                CheckedCall::WorkspaceRead(path) => {
+                                    workspace_operations += 1;
+                                    workspace_file_read = true;
+                                    if let Some(used) = options.workspace_used.as_deref_mut() {
+                                        *used = true;
                                     }
+                                    let (content, truncated) = run_workspace_operation(
+                                        &mut workspace_time_remaining,
+                                        |deadline| {
+                                            crate::tools::workspace_read::read(
+                                                config
+                                                    .workspace_grant
+                                                    .as_deref()
+                                                    .expect("workspace read enabled"),
+                                                &path,
+                                                deadline,
+                                            )
+                                        },
+                                    )?;
+                                    serde_json::json!({"ok":true,"path":path,"text":content,"truncated":truncated})
                                 }
-                            }
-                            CheckedCall::Diagnostic(diagnostic) => {
-                                diagnostic_attempted = true;
-                                if let Some(used) = options.workspace_used.as_deref_mut() {
-                                    *used = true;
+                                CheckedCall::WorkspaceList(path) => {
+                                    workspace_operations += 1;
+                                    if let Some(used) = options.workspace_used.as_deref_mut() {
+                                        *used = true;
+                                    }
+                                    let (entries, truncated) = run_workspace_operation(
+                                        &mut workspace_time_remaining,
+                                        |deadline| {
+                                            crate::tools::workspace_read::list(
+                                                config
+                                                    .workspace_grant
+                                                    .as_deref()
+                                                    .expect("workspace list enabled"),
+                                                &path,
+                                                deadline,
+                                            )
+                                        },
+                                    )?;
+                                    serde_json::json!({"ok":true,"path":path,"entries":entries,"truncated":truncated})
                                 }
-                                let terminal =
-                                    config.terminal_grant.as_ref().expect("diagnostic enabled");
-                                terminal.check(&config.brains)?;
-                                let (executable, argv) = diagnostic.argv();
-                                let summary = format!(
-                                    "Run {} {} for project {:?} at {} in the offline read-only sandbox? Cargo may create temporary build files inside the sandbox; source files are mounted read-only",
-                                    executable,
-                                    argv.join(" "),
-                                    terminal.brain,
-                                    config
+                                CheckedCall::RustDocs(items) => {
+                                    rust_doc_lookups += 1;
+                                    let root = config
                                         .workspace_grant
-                                        .as_ref()
-                                        .expect("project read grant")
-                                        .root
-                                        .display()
-                                );
-                                check_admitted_chat(config)?;
-                                if confirm(&summary)? {
-                                    check_admitted_chat(config)?;
-                                    ensure_active(options.cancelled)?;
-                                    terminal.check(&config.brains)?;
-                                    match run_diagnostic(config, diagnostic, options.cancelled) {
-                                        Ok((result, record)) => {
-                                            if let Some(slot) =
-                                                options.diagnostic_record.as_deref_mut()
-                                            {
-                                                *slot = Some(record);
-                                            }
-                                            result
-                                        }
+                                        .as_deref()
+                                        .expect("Rust docs are project-only");
+                                    root.check_current()?;
+                                    let result =
+                                        crate::tools::rust_docs::lookup(&items, &root.root);
+                                    root.check_current()?;
+                                    match result {
+                                        Ok(value) => value,
                                         Err(error) => {
-                                            terminal.check(&config.brains)?;
-                                            ensure_active(options.cancelled)?;
-                                            serde_json::json!({"ok":false,"error":error.to_string()})
+                                            serde_json::json!({"ok":false,"items":items,"error":error.to_string()})
                                         }
                                     }
-                                } else {
+                                }
+                                CheckedCall::Diagnostic(diagnostic) => {
+                                    diagnostic_attempted = true;
+                                    if let Some(used) = options.workspace_used.as_deref_mut() {
+                                        *used = true;
+                                    }
+                                    let terminal =
+                                        config.terminal_grant.as_ref().expect("diagnostic enabled");
                                     terminal.check(&config.brains)?;
-                                    serde_json::json!({"ok":false,"error":"User denied or approval expired"})
-                                }
-                            }
-                            CheckedCall::RejectedDiagnostic => {
-                                diagnostic_attempted = true;
-                                serde_json::json!({"ok":false,"error":"Diagnostic command is not allowed for this request; no approval was requested and no command was executed"})
-                            }
-                            CheckedCall::Inspect(topic) => {
-                                serde_json::json!({"ok":true,"data":crate::tools::inspect::execute_topic(topic)?})
-                            }
-                            CheckedCall::Open(destination, summary) => {
-                                check_admitted_chat(config)?;
-                                if confirm(&summary)? {
+                                    let (executable, argv) = diagnostic.argv();
+                                    let summary = format!(
+                                        "Run {} {} for project {:?} at {} in the offline read-only sandbox? Cargo may create temporary build files inside the sandbox; source files are mounted read-only",
+                                        executable,
+                                        argv.join(" "),
+                                        terminal.brain,
+                                        config
+                                            .workspace_grant
+                                            .as_ref()
+                                            .expect("project read grant")
+                                            .root
+                                            .display()
+                                    );
                                     check_admitted_chat(config)?;
-                                    ensure_active(options.cancelled)?;
-                                    match crate::tools::open::execute(&destination) {
-                                        Ok(message) => {
-                                            serde_json::json!({"ok":true,"message":message})
+                                    record_activity(
+                                        config,
+                                        options.cancelled,
+                                        options.on_activity.as_deref_mut(),
+                                        TurnActivity::Tool {
+                                            tool,
+                                            phase: ToolPhase::AwaitingApproval,
+                                        },
+                                    )?;
+                                    let approved = confirm(&summary)?;
+                                    record_activity(
+                                        config,
+                                        options.cancelled,
+                                        options.on_activity.as_deref_mut(),
+                                        TurnActivity::Tool {
+                                            tool,
+                                            phase: if approved {
+                                                ToolPhase::Approved
+                                            } else {
+                                                ToolPhase::NotApproved
+                                            },
+                                        },
+                                    )?;
+                                    if approved {
+                                        check_admitted_chat(config)?;
+                                        ensure_active(options.cancelled)?;
+                                        terminal.check(&config.brains)?;
+                                        record_activity(
+                                            config,
+                                            options.cancelled,
+                                            options.on_activity.as_deref_mut(),
+                                            TurnActivity::Tool {
+                                                tool,
+                                                phase: ToolPhase::Started,
+                                            },
+                                        )?;
+                                        started = true;
+                                        match run_diagnostic(config, diagnostic, options.cancelled)
+                                        {
+                                            Ok((result, record)) => {
+                                                if let Some(slot) =
+                                                    options.diagnostic_record.as_deref_mut()
+                                                {
+                                                    *slot = Some(record);
+                                                }
+                                                result
+                                            }
+                                            Err(error) => {
+                                                terminal.check(&config.brains)?;
+                                                ensure_active(options.cancelled)?;
+                                                serde_json::json!({"ok":false,"error":error.to_string()})
+                                            }
                                         }
-                                        Err(e) => {
-                                            serde_json::json!({"ok":false,"error":e.to_string()})
-                                        }
+                                    } else {
+                                        terminal.check(&config.brains)?;
+                                        serde_json::json!({"ok":false,"error":"User denied or approval expired"})
                                     }
-                                } else {
-                                    serde_json::json!({"ok":false,"error":"User denied or approval expired"})
                                 }
-                            }
-                            CheckedCall::Write(proposal, summary) => {
-                                write_attempted = true;
-                                check_admitted_chat(config)?;
-                                if confirm(&summary)? {
+                                CheckedCall::RejectedDiagnostic => {
+                                    diagnostic_attempted = true;
+                                    serde_json::json!({"ok":false,"error":"Diagnostic command is not allowed for this request; no approval was requested and no command was executed"})
+                                }
+                                CheckedCall::Inspect(topic) => {
+                                    serde_json::json!({"ok":true,"data":crate::tools::inspect::execute_topic(topic)?})
+                                }
+                                CheckedCall::Open(destination, summary) => {
                                     check_admitted_chat(config)?;
-                                    ensure_active(options.cancelled)?;
-                                    match crate::tools::write::execute(proposal) {
-                                        Ok(message) => {
-                                            serde_json::json!({"ok":true,"message":message})
+                                    record_activity(
+                                        config,
+                                        options.cancelled,
+                                        options.on_activity.as_deref_mut(),
+                                        TurnActivity::Tool {
+                                            tool,
+                                            phase: ToolPhase::AwaitingApproval,
+                                        },
+                                    )?;
+                                    let approved = confirm(&summary)?;
+                                    record_activity(
+                                        config,
+                                        options.cancelled,
+                                        options.on_activity.as_deref_mut(),
+                                        TurnActivity::Tool {
+                                            tool,
+                                            phase: if approved {
+                                                ToolPhase::Approved
+                                            } else {
+                                                ToolPhase::NotApproved
+                                            },
+                                        },
+                                    )?;
+                                    if approved {
+                                        check_admitted_chat(config)?;
+                                        ensure_active(options.cancelled)?;
+                                        record_activity(
+                                            config,
+                                            options.cancelled,
+                                            options.on_activity.as_deref_mut(),
+                                            TurnActivity::Tool {
+                                                tool,
+                                                phase: ToolPhase::Started,
+                                            },
+                                        )?;
+                                        started = true;
+                                        match crate::tools::open::execute(&destination) {
+                                            Ok(message) => {
+                                                serde_json::json!({"ok":true,"message":message})
+                                            }
+                                            Err(e) => {
+                                                serde_json::json!({"ok":false,"error":e.to_string()})
+                                            }
                                         }
-                                        Err(e) => {
-                                            serde_json::json!({"ok":false,"error":e.to_string()})
-                                        }
+                                    } else {
+                                        serde_json::json!({"ok":false,"error":"User denied or approval expired"})
                                     }
-                                } else {
-                                    serde_json::json!({"ok":false,"error":"User denied or approval expired"})
                                 }
-                            }
-                            CheckedCall::WriteAlreadyDone => {
-                                serde_json::json!({"ok":false,"error":"Only one write proposal is allowed per turn; no second write was executed"})
+                                CheckedCall::Write(proposal, summary) => {
+                                    write_attempted = true;
+                                    check_admitted_chat(config)?;
+                                    record_activity(
+                                        config,
+                                        options.cancelled,
+                                        options.on_activity.as_deref_mut(),
+                                        TurnActivity::Tool {
+                                            tool,
+                                            phase: ToolPhase::AwaitingApproval,
+                                        },
+                                    )?;
+                                    let approved = confirm(&summary)?;
+                                    record_activity(
+                                        config,
+                                        options.cancelled,
+                                        options.on_activity.as_deref_mut(),
+                                        TurnActivity::Tool {
+                                            tool,
+                                            phase: if approved {
+                                                ToolPhase::Approved
+                                            } else {
+                                                ToolPhase::NotApproved
+                                            },
+                                        },
+                                    )?;
+                                    if approved {
+                                        check_admitted_chat(config)?;
+                                        ensure_active(options.cancelled)?;
+                                        record_activity(
+                                            config,
+                                            options.cancelled,
+                                            options.on_activity.as_deref_mut(),
+                                            TurnActivity::Tool {
+                                                tool,
+                                                phase: ToolPhase::Started,
+                                            },
+                                        )?;
+                                        started = true;
+                                        match crate::tools::write::execute(proposal) {
+                                            Ok(message) => {
+                                                serde_json::json!({"ok":true,"message":message})
+                                            }
+                                            Err(e) => {
+                                                serde_json::json!({"ok":false,"error":e.to_string()})
+                                            }
+                                        }
+                                    } else {
+                                        serde_json::json!({"ok":false,"error":"User denied or approval expired"})
+                                    }
+                                }
+                                CheckedCall::WriteAlreadyDone => {
+                                    serde_json::json!({"ok":false,"error":"Only one write proposal is allowed per turn; no second write was executed"})
+                                }
+                            })
+                        })();
+                        let result = match result {
+                            Ok(result) => result,
+                            Err(error) => {
+                                if started {
+                                    record_activity(
+                                        config,
+                                        options.cancelled,
+                                        options.on_activity.as_deref_mut(),
+                                        TurnActivity::Tool {
+                                            tool,
+                                            phase: ToolPhase::Failed,
+                                        },
+                                    )?;
+                                }
+                                return Err(error);
                             }
                         };
+                        if started {
+                            let succeeded = result["ok"] == true
+                                || (tool == ActivityTool::Diagnostic && result["exit_code"] == 0);
+                            record_activity(
+                                config,
+                                options.cancelled,
+                                options.on_activity.as_deref_mut(),
+                                TurnActivity::Tool {
+                                    tool,
+                                    phase: if succeeded {
+                                        ToolPhase::Succeeded
+                                    } else {
+                                        ToolPhase::Failed
+                                    },
+                                },
+                            )?;
+                        }
                         let content = result.to_string();
                         if !rejected_diagnostic
                             && matches!(call.name(), "open" | "write" | "diagnostic")
@@ -2344,6 +2627,7 @@ fn run_agent(
         AgentRun {
             other_tools,
             on_answer: None,
+            on_activity: None,
             cancelled: None,
             reasoning: None,
             workspace_used: None,
@@ -2518,6 +2802,26 @@ fn emit_while_active(
     ensure_active(cancelled)?;
     check_admitted_chat(config)?;
     on_answer(text)
+}
+
+/// Work events obey the same turn, chat and deletion fence as answer deltas.
+/// Their payload is a closed enum; no provider text enters this channel.
+fn record_activity(
+    config: &AgentConfig,
+    cancelled: Option<&AtomicBool>,
+    sink: Option<&mut ActivitySink<'_>>,
+    activity: TurnActivity,
+) -> io::Result<()> {
+    let Some(sink) = sink else {
+        return Ok(());
+    };
+    let _emission = config
+        .emission_fence
+        .lock()
+        .map_err(|_| io::Error::other("Activity emission state poisoned"))?;
+    ensure_active(cancelled)?;
+    check_admitted_chat(config)?;
+    sink(activity)
 }
 
 #[cfg(test)]
@@ -5672,22 +5976,34 @@ mod tests {
             write!(wire, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
         });
         let mut deltas = 0;
-        let error = ask_selected_stream(
+        let mut activity = Vec::new();
+        let error = ask_selected_stream_context_with_activity(
             &config,
             1686,
             "Save a note",
-            None,
-            Some(&path),
+            TurnSelection {
+                write_path: Some(&path),
+                ..TurnSelection::default()
+            },
             &mut |_| panic!("No approval expected"),
             &mut |_| {
                 deltas += 1;
                 Ok(())
             },
+            &mut |item| {
+                activity.push(item);
+                Ok(())
+            },
         )
-        .unwrap_err();
+        .err()
+        .unwrap();
         assert!(error.to_string().contains("not enabled"));
         assert_eq!(deltas, 0);
         assert!(!path.exists());
+        assert_eq!(
+            activity,
+            [TurnActivity::ModelRequest, TurnActivity::RejectedCall]
+        );
         server.join().unwrap();
     }
 
@@ -5762,7 +6078,8 @@ mod tests {
                 Ok(())
             },
         )
-        .unwrap_err();
+        .err()
+        .unwrap();
         assert!(error.to_string().contains("cancelled"));
         assert_eq!(turn_status(90_010), TurnState::Settled);
         assert!(stored_rows(&path).is_empty());
@@ -5802,22 +6119,44 @@ mod tests {
             let body = format!("data: {delta}\n\ndata: {finish}\n\ndata: [DONE]\n\n");
             write!(wire, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
         });
-        let error = ask_selected_stream(
+        let mut activity = Vec::new();
+        let error = ask_selected_stream_context_with_activity(
             &config,
             90_012,
             "Save a note",
-            None,
-            Some(&path),
+            TurnSelection {
+                write_path: Some(&path),
+                ..TurnSelection::default()
+            },
             &mut |_| {
                 assert_eq!(cancel_turn(90_012), TurnState::CancelRequested);
                 Ok(true)
             },
             &mut |_| panic!("No answer delta expected"),
+            &mut |item| {
+                activity.push(item);
+                Ok(())
+            },
         )
-        .unwrap_err();
+        .err()
+        .unwrap();
         assert!(error.to_string().contains("cancelled"));
         assert!(!path.exists());
         assert_eq!(turn_status(90_012), TurnState::Settled);
+        assert_eq!(
+            activity,
+            [
+                TurnActivity::ModelRequest,
+                TurnActivity::Tool {
+                    tool: ActivityTool::Write,
+                    phase: ToolPhase::Proposed
+                },
+                TurnActivity::Tool {
+                    tool: ActivityTool::Write,
+                    phase: ToolPhase::AwaitingApproval
+                },
+            ]
+        );
         server.join().unwrap();
     }
 
@@ -5852,12 +6191,15 @@ mod tests {
         });
         let mut approvals = 0;
         let mut deltas = 0;
-        let answer = ask_selected_stream(
+        let mut activity = Vec::new();
+        let answer = ask_selected_stream_context_with_activity(
             &config,
             1770,
             "Save a note",
-            None,
-            Some(&path),
+            TurnSelection {
+                write_path: Some(&path),
+                ..TurnSelection::default()
+            },
             &mut |summary| {
                 approvals += 1;
                 assert!(summary.contains("never"));
@@ -5867,12 +6209,387 @@ mod tests {
                 deltas += 1;
                 Ok(())
             },
+            &mut |item| {
+                activity.push(item);
+                Ok(())
+            },
         )
-        .unwrap();
+        .unwrap()
+        .text;
         assert_eq!(approvals, 1);
         assert_eq!(deltas, 0);
         assert!(answer.contains("User denied or approval expired"));
         assert!(!path.exists());
+        assert_eq!(
+            activity,
+            [
+                TurnActivity::ModelRequest,
+                TurnActivity::Tool {
+                    tool: ActivityTool::Write,
+                    phase: ToolPhase::Proposed
+                },
+                TurnActivity::Tool {
+                    tool: ActivityTool::Write,
+                    phase: ToolPhase::AwaitingApproval
+                },
+                TurnActivity::Tool {
+                    tool: ActivityTool::Write,
+                    phase: ToolPhase::NotApproved
+                },
+                TurnActivity::ModelRequest,
+            ]
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn streamed_read_and_inspect_emit_only_checked_static_activity() {
+        let dir = private_tempdir();
+        let path = dir.path().join("selected.txt");
+        fs::write(&path, "SENSITIVE_FILE_MARKER").unwrap();
+        let file_name = path.file_name().unwrap().to_str().unwrap().to_owned();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let config = test_config(&listener);
+        let server = thread::spawn(move || {
+            for round in 0..3 {
+                let (mut wire, _) = listener.accept().unwrap();
+                let request = mock_request(&mut wire);
+                assert_eq!(request["stream"], true);
+                let (delta, reason) = match round {
+                    0 => (
+                        serde_json::json!({"tool_calls":[{"index":0,"id":"read_checked","type":"function","function":{"name":"read","arguments":serde_json::json!({"path":file_name}).to_string()}}]}),
+                        "tool_calls",
+                    ),
+                    1 => {
+                        assert!(
+                            request["messages"]
+                                .to_string()
+                                .contains("SENSITIVE_FILE_MARKER")
+                        );
+                        (
+                            serde_json::json!({"tool_calls":[{"index":0,"id":"inspect_checked","type":"function","function":{"name":"inspect","arguments":"{\"topic\":\"memory\"}"}}]}),
+                            "tool_calls",
+                        )
+                    }
+                    _ => (serde_json::json!({"content":"Safe final answer"}), "stop"),
+                };
+                let event = serde_json::json!({"choices":[{"index":0,"delta":delta}]});
+                let finish =
+                    serde_json::json!({"choices":[{"index":0,"delta":{},"finish_reason":reason}]});
+                let body = format!("data: {event}\n\ndata: {finish}\n\ndata: [DONE]\n\n");
+                write!(wire, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            }
+        });
+        let mut activity = Vec::new();
+        let answer = ask_selected_stream_context_with_activity(
+            &config,
+            90_222,
+            "Read the selected file and inspect system memory",
+            TurnSelection {
+                read_path: Some(&path),
+                ..TurnSelection::default()
+            },
+            &mut |_| panic!("No approval expected"),
+            &mut |_| Ok(()),
+            &mut |item| {
+                activity.push(item);
+                Ok(())
+            },
+        )
+        .unwrap()
+        .text;
+        assert_eq!(answer, "Safe final answer");
+        assert_eq!(
+            activity,
+            [
+                TurnActivity::ModelRequest,
+                TurnActivity::Tool {
+                    tool: ActivityTool::Read,
+                    phase: ToolPhase::Proposed
+                },
+                TurnActivity::Tool {
+                    tool: ActivityTool::Read,
+                    phase: ToolPhase::Started
+                },
+                TurnActivity::Tool {
+                    tool: ActivityTool::Read,
+                    phase: ToolPhase::Succeeded
+                },
+                TurnActivity::ModelRequest,
+                TurnActivity::Tool {
+                    tool: ActivityTool::Inspect,
+                    phase: ToolPhase::Proposed
+                },
+                TurnActivity::Tool {
+                    tool: ActivityTool::Inspect,
+                    phase: ToolPhase::Started
+                },
+                TurnActivity::Tool {
+                    tool: ActivityTool::Inspect,
+                    phase: ToolPhase::Succeeded
+                },
+                TurnActivity::ModelRequest,
+            ]
+        );
+        assert!(
+            !serde_json::to_string(&activity)
+                .unwrap()
+                .contains("SENSITIVE_FILE_MARKER")
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn denied_open_is_never_reported_as_started() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let config = test_config(&listener);
+        let server = thread::spawn(move || {
+            for round in 0..2 {
+                let (mut wire, _) = listener.accept().unwrap();
+                let _ = mock_request(&mut wire);
+                let (delta, reason) = if round == 0 {
+                    (
+                        serde_json::json!({"tool_calls":[{"index":0,"id":"open_denied","type":"function","function":{"name":"open","arguments":"{\"kind\":\"url\",\"url\":\"https://example.com\"}"}}]}),
+                        "tool_calls",
+                    )
+                } else {
+                    (serde_json::json!({"content":"No site was opened."}), "stop")
+                };
+                let event = serde_json::json!({"choices":[{"index":0,"delta":delta}]});
+                let finish =
+                    serde_json::json!({"choices":[{"index":0,"delta":{},"finish_reason":reason}]});
+                let body = format!("data: {event}\n\ndata: {finish}\n\ndata: [DONE]\n\n");
+                write!(wire, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            }
+        });
+        let mut activity = Vec::new();
+        let answer = ask_selected_stream_context_with_activity(
+            &config,
+            90_223,
+            "Open https://example.com",
+            TurnSelection::default(),
+            &mut |_| Ok(false),
+            &mut |_| Ok(()),
+            &mut |item| {
+                activity.push(item);
+                Ok(())
+            },
+        )
+        .unwrap()
+        .text;
+        assert!(answer.contains("User denied"));
+        assert!(activity.contains(&TurnActivity::Tool {
+            tool: ActivityTool::Open,
+            phase: ToolPhase::NotApproved
+        }));
+        assert!(!activity.iter().any(|item| matches!(
+            item,
+            TurnActivity::Tool {
+                tool: ActivityTool::Open,
+                phase: ToolPhase::Started | ToolPhase::Succeeded
+            }
+        )));
+        assert!(
+            !serde_json::to_string(&activity)
+                .unwrap()
+                .contains("example.com")
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn approved_write_reports_execution_only_after_approval() {
+        let dir = private_tempdir();
+        let path = dir.path().join("approved.md");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let config = test_config(&listener);
+        let server = thread::spawn(move || {
+            for round in 0..2 {
+                let (mut wire, _) = listener.accept().unwrap();
+                let _ = mock_request(&mut wire);
+                let (delta, reason) = if round == 0 {
+                    (
+                        serde_json::json!({"tool_calls":[{"index":0,"id":"write_approved","type":"function","function":{"name":"write","arguments":"{\"content\":\"fixture note\"}"}}]}),
+                        "tool_calls",
+                    )
+                } else {
+                    (serde_json::json!({"content":"The note was saved."}), "stop")
+                };
+                let event = serde_json::json!({"choices":[{"index":0,"delta":delta}]});
+                let finish =
+                    serde_json::json!({"choices":[{"index":0,"delta":{},"finish_reason":reason}]});
+                let body = format!("data: {event}\n\ndata: {finish}\n\ndata: [DONE]\n\n");
+                write!(wire, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            }
+        });
+        let mut activity = Vec::new();
+        let answer = ask_selected_stream_context_with_activity(
+            &config,
+            90_224,
+            "Save a note",
+            TurnSelection {
+                write_path: Some(&path),
+                ..TurnSelection::default()
+            },
+            &mut |_| Ok(true),
+            &mut |_| Ok(()),
+            &mut |item| {
+                activity.push(item);
+                Ok(())
+            },
+        )
+        .unwrap()
+        .text;
+        assert!(answer.contains("Verified actions: write:"));
+        assert_eq!(fs::read_to_string(&path).unwrap(), "fixture note");
+        let approved = activity
+            .iter()
+            .position(|item| {
+                *item
+                    == TurnActivity::Tool {
+                        tool: ActivityTool::Write,
+                        phase: ToolPhase::Approved,
+                    }
+            })
+            .unwrap();
+        let started = activity
+            .iter()
+            .position(|item| {
+                *item
+                    == TurnActivity::Tool {
+                        tool: ActivityTool::Write,
+                        phase: ToolPhase::Started,
+                    }
+            })
+            .unwrap();
+        let succeeded = activity
+            .iter()
+            .position(|item| {
+                *item
+                    == TurnActivity::Tool {
+                        tool: ActivityTool::Write,
+                        phase: ToolPhase::Succeeded,
+                    }
+            })
+            .unwrap();
+        assert!(approved < started && started < succeeded);
+        assert!(
+            !serde_json::to_string(&activity)
+                .unwrap()
+                .contains("fixture note")
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn expired_approval_never_reports_tool_execution() {
+        let dir = private_tempdir();
+        let path = dir.path().join("expired.md");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let config = test_config(&listener);
+        let server = thread::spawn(move || {
+            let (mut wire, _) = listener.accept().unwrap();
+            let _ = mock_request(&mut wire);
+            let event = serde_json::json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"write_expired","type":"function","function":{"name":"write","arguments":"{\"content\":\"never write\"}"}}]}}]});
+            let finish = serde_json::json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]});
+            let body = format!("data: {event}\n\ndata: {finish}\n\ndata: [DONE]\n\n");
+            write!(wire, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        });
+        let mut activity = Vec::new();
+        let error = ask_selected_stream_context_with_activity(
+            &config,
+            90_226,
+            "Save a note",
+            TurnSelection {
+                write_path: Some(&path),
+                ..TurnSelection::default()
+            },
+            &mut |_| Err(io::Error::new(io::ErrorKind::TimedOut, "Approval expired")),
+            &mut |_| panic!("No answer delta expected"),
+            &mut |item| {
+                activity.push(item);
+                Ok(())
+            },
+        )
+        .err()
+        .unwrap();
+        assert!(error.to_string().contains("Approval expired"));
+        assert!(!path.exists());
+        assert_eq!(
+            activity,
+            [
+                TurnActivity::ModelRequest,
+                TurnActivity::Tool {
+                    tool: ActivityTool::Write,
+                    phase: ToolPhase::Proposed
+                },
+                TurnActivity::Tool {
+                    tool: ActivityTool::Write,
+                    phase: ToolPhase::AwaitingApproval
+                },
+            ]
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn tool_read_error_reports_failure_without_payload() {
+        let dir = private_tempdir();
+        let path = dir.path().join("invalid.txt");
+        fs::write(&path, [0xff]).unwrap();
+        let name = path.file_name().unwrap().to_str().unwrap().to_owned();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let config = test_config(&listener);
+        let server = thread::spawn(move || {
+            let (mut wire, _) = listener.accept().unwrap();
+            let _ = mock_request(&mut wire);
+            let event = serde_json::json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"read_invalid","type":"function","function":{"name":"read","arguments":serde_json::json!({"path":name}).to_string()}}]}}]});
+            let finish = serde_json::json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]});
+            let body = format!("data: {event}\n\ndata: {finish}\n\ndata: [DONE]\n\n");
+            write!(wire, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        });
+        let mut activity = Vec::new();
+        let error = ask_selected_stream_context_with_activity(
+            &config,
+            90_225,
+            "Read selected file",
+            TurnSelection {
+                read_path: Some(&path),
+                ..TurnSelection::default()
+            },
+            &mut |_| panic!("No approval expected"),
+            &mut |_| Ok(()),
+            &mut |item| {
+                activity.push(item);
+                Ok(())
+            },
+        )
+        .err()
+        .unwrap();
+        assert!(error.to_string().contains("UTF-8") || error.to_string().contains("utf-8"));
+        assert_eq!(
+            activity,
+            [
+                TurnActivity::ModelRequest,
+                TurnActivity::Tool {
+                    tool: ActivityTool::Read,
+                    phase: ToolPhase::Proposed
+                },
+                TurnActivity::Tool {
+                    tool: ActivityTool::Read,
+                    phase: ToolPhase::Started
+                },
+                TurnActivity::Tool {
+                    tool: ActivityTool::Read,
+                    phase: ToolPhase::Failed
+                },
+            ]
+        );
+        assert!(
+            !serde_json::to_string(&activity)
+                .unwrap()
+                .contains("invalid.txt")
+        );
         server.join().unwrap();
     }
 
