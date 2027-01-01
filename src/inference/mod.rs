@@ -1169,13 +1169,34 @@ fn ask_selected_inner(
         {
             let clarification =
                 "Which topic do you mean? Please name it so I can use the right context.";
+            // A completed visible reply belongs to the selected brain's exchange history.
+            // Commit before streaming it so the transcript cannot silently omit it.
+            let _commit_guard = TURNS
+                .lock()
+                .map_err(|_| io::Error::other("Turn state poisoned"))?;
+            ensure_active(cancelled)?;
+            let authority_epoch = if let Some(engine) = private_engine.as_mut() {
+                engine.commit_exchange(prompt, clarification, false)?;
+                active_authority_epoch(config)?
+            } else {
+                let mut engine = config
+                    .engine
+                    .lock()
+                    .map_err(|_| io::Error::other("Context engine lock poisoned"))?;
+                if epoch.is_some_and(|expected| engine.authority_epoch() != expected) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Interrupted,
+                        "Context changed before clarification; no exchange was saved",
+                    )
+                    .into());
+                }
+                engine.commit_exchange(prompt, clarification, false)?;
+                engine.authority_epoch()
+            };
+            drop(_commit_guard);
             if turn_id.is_some() {
                 emit_while_active(config, cancelled, on_answer, clarification)?;
             }
-            let authority_epoch = match epoch {
-                Some(epoch) => epoch,
-                None => active_authority_epoch(config)?,
-            };
             return Ok(AskOutcome {
                 text: clarification.into(),
                 authority_epoch,
@@ -5847,6 +5868,96 @@ mod tests {
         assert_eq!(
             ask(&config, "What about it?").unwrap(),
             "Which topic do you mean? Please name it so I can use the right context."
+        );
+    }
+
+    #[test]
+    fn ordinary_or_questions_reach_the_provider_through_streamed_ask() {
+        let prompts = [
+            "For a synthetic test, is a square or a circle the shape with four corners?",
+            "For a synthetic test, is Git or Mercurial a version control system?",
+            "For a synthetic test, answer yes or no: does a square have four corners?",
+            "For a synthetic test, is the marker left or right of the circle?",
+        ];
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let config = test_config(&listener);
+        let server = thread::spawn(move || {
+            for prompt in prompts {
+                let (mut wire, _) = listener.accept().unwrap();
+                let body = mock_request(&mut wire);
+                assert_eq!(
+                    body["messages"].as_array().unwrap().last().unwrap()["content"],
+                    prompt
+                );
+                let event = serde_json::json!({"choices":[{"index":0,"delta":{"content":"provider answer"},"finish_reason":"stop"}]});
+                let payload = format!("data: {event}\n\ndata: [DONE]\n\n");
+                write!(wire, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}", payload.len()).unwrap();
+            }
+        });
+        for (index, prompt) in prompts.into_iter().enumerate() {
+            let answer = ask_selected_stream(
+                &config,
+                96_020 + index as u64,
+                prompt,
+                None,
+                None,
+                &mut |_| panic!("No action"),
+                &mut |_| Ok(()),
+            )
+            .unwrap();
+            assert_eq!(answer, "provider answer");
+        }
+        server.join().unwrap();
+        assert_eq!(
+            config
+                .engine
+                .lock()
+                .unwrap()
+                .recent_exchanges()
+                .unwrap()
+                .len(),
+            prompts.len()
+        );
+    }
+
+    #[test]
+    fn visible_ambiguous_clarification_is_recorded_but_private_one_is_not() {
+        let dir = private_tempdir();
+        let path = dir.path().join("memory.db");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let config = enabled_config(&listener, &path);
+        let prompt = "What about it?";
+        let clarification =
+            "Which topic do you mean? Please name it so I can use the right context.";
+        let mut visible = String::new();
+        assert_eq!(
+            ask_selected_stream(
+                &config,
+                96_030,
+                prompt,
+                None,
+                None,
+                &mut |_| panic!("No action"),
+                &mut |text| {
+                    visible.push_str(text);
+                    Ok(())
+                }
+            )
+            .unwrap(),
+            clarification
+        );
+        assert_eq!(visible, clarification);
+        assert_eq!(
+            stored_rows(&path),
+            vec![(prompt.into(), clarification.into(), 0)]
+        );
+        assert_eq!(
+            ask_private(&config, prompt, None, None, &mut |_| panic!("No action")).unwrap(),
+            clarification
+        );
+        assert_eq!(
+            stored_rows(&path),
+            vec![(prompt.into(), clarification.into(), 0)]
         );
     }
 

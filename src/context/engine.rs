@@ -1448,16 +1448,6 @@ fn activity_terms(prompt: &str) -> (Vec<String>, bool) {
                     | "answer"
             )
     };
-    if words.iter().any(|word| word == "or")
-        && words
-            .iter()
-            .filter(|word| distinctive(word))
-            .take(2)
-            .count()
-            == 2
-    {
-        return (Vec::new(), true);
-    }
     for (index, word) in words.iter().enumerate() {
         let explicit = (word == "back" || word == "return")
             && words.get(index + 1).is_some_and(|next| next == "to")
@@ -1488,23 +1478,22 @@ fn activity_terms(prompt: &str) -> (Vec<String>, bool) {
             }
         }
     }
-    let ambiguous = (words.iter().any(|word| word == "or") && terms.len() > 1)
-        || (terms.is_empty()
-            && words.iter().any(|word| {
-                matches!(
-                    word.as_str(),
-                    "it" | "that"
-                        | "this"
-                        | "those"
-                        | "them"
-                        | "there"
-                        | "earlier"
-                        | "previous"
-                        | "continue"
-                        | "again"
-                        | "back"
-                )
-            }));
+    let ambiguous = terms.is_empty()
+        && words.iter().any(|word| {
+            matches!(
+                word.as_str(),
+                "it" | "that"
+                    | "this"
+                    | "those"
+                    | "them"
+                    | "there"
+                    | "earlier"
+                    | "previous"
+                    | "continue"
+                    | "again"
+                    | "back"
+            )
+        });
     (terms, ambiguous)
 }
 
@@ -3332,7 +3321,7 @@ mod tests {
                 false,
             )
             .unwrap();
-        engine
+        let garden = engine
             .commit_exchange("The garden irrigation is broken", "garden answer", false)
             .unwrap();
         engine
@@ -3381,12 +3370,17 @@ mod tests {
                 .relation,
             ActivityRelation::Ambiguous
         );
+        let alternatives = engine
+            .project_activity("Garden or lighthouse?", true)
+            .unwrap();
+        assert_eq!(alternatives.relation, ActivityRelation::Continuing);
         assert_eq!(
-            engine
-                .project_activity("Garden or lighthouse?", true)
-                .unwrap()
-                .relation,
-            ActivityRelation::Ambiguous
+            alternatives
+                .evidence
+                .iter()
+                .map(|item| item.id)
+                .collect::<HashSet<_>>(),
+            HashSet::from([garden, lighthouse])
         );
         let new_topic = engine
             .project_activity("Tell me about a new telescope", true)
