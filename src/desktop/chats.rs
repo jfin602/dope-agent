@@ -106,10 +106,39 @@ fn read_turn(scope: &BrainScope, turn: &ChatTurnSummary) -> io::Result<Transcrip
     }
     let (user, answer) = joined.split_at(boundary);
     Ok(TranscriptTurnRow {
+        turn_key: turn.turn_key.clone().unwrap_or_default().into(),
+        exchange_id: turn.exchange_id.to_string().into(),
+        created_at: turn.created_at.clone().into(),
         user: user.into(),
         answer: answer.into(),
         note: "".into(),
+        work_status: "Finished".into(),
+        work_elapsed: "".into(),
+        work_expanded: false,
+        work_details: "".into(),
     })
+}
+
+/// Preserve only same-turn, in-session disclosure state when an authoritative
+/// transcript reload replaces text. The current turn remains a separate row.
+fn reconcile_transcript(
+    mut loaded: Vec<TranscriptTurnRow>,
+    displayed: &[TranscriptTurnRow],
+    current_key: &str,
+) -> Vec<TranscriptTurnRow> {
+    loaded.retain(|row| current_key.is_empty() || row.turn_key.as_str() != current_key);
+    for row in &mut loaded {
+        if row.turn_key.is_empty() {
+            continue;
+        }
+        if let Some(old) = displayed.iter().find(|old| old.turn_key == row.turn_key) {
+            row.work_status = old.work_status.clone();
+            row.work_elapsed = old.work_elapsed.clone();
+            row.work_expanded = old.work_expanded;
+            row.work_details = old.work_details.clone();
+        }
+    }
+    loaded
 }
 
 /// Load every retained completed turn for the active chat in chronological
@@ -189,6 +218,12 @@ fn load_active_transcript(window: slint::Weak<AssistantWindow>) {
             {
                 match result {
                     Ok(rows) => {
+                        let displayed: Vec<_> = ui.get_transcript_rows().iter().collect();
+                        let rows = reconcile_transcript(
+                            rows,
+                            &displayed,
+                            ui.get_current_turn_key().as_str(),
+                        );
                         ui.set_transcript_rows(ModelRc::new(VecModel::from(rows)));
                         ui.set_transcript_status("".into());
                     }
@@ -218,11 +253,42 @@ pub(super) fn retain_visible_turn(ui: &AssistantWindow) {
         ""
     };
     rows.push(TranscriptTurnRow {
+        turn_key: ui.get_current_turn_key(),
+        exchange_id: "".into(),
+        created_at: ui.get_current_turn_time(),
         user,
         answer,
         note: note.into(),
+        work_status: match ui.get_inference_state().as_str() {
+            "success" => "Finished",
+            "settling" => "Settling",
+            _ => "Failed",
+        }
+        .into(),
+        work_elapsed: ui.get_current_work_elapsed(),
+        work_expanded: ui.get_current_work_expanded(),
+        work_details: ui.get_current_work_details(),
     });
     ui.set_transcript_rows(ModelRc::new(VecModel::from(rows)));
+}
+
+/// Drop all client-only details at a chat, brain or private-session boundary.
+/// The daemon's saved transcript is loaded separately after the new scope is
+/// confirmed; no old row or provisional answer may bridge that transition.
+pub(super) fn clear_visible_turn(ui: &AssistantWindow) {
+    ui.set_user_message("".into());
+    ui.set_reply("".into());
+    ui.set_provisional_reply("".into());
+    ui.set_answer_blocks(ModelRc::new(VecModel::<AnswerBlock>::from(Vec::new())));
+    ui.set_current_turn_id("".into());
+    ui.set_current_turn_key("".into());
+    ui.set_current_turn_time("".into());
+    ui.set_current_work_expanded(true);
+    ui.set_current_work_elapsed("".into());
+    ui.set_current_work_details("".into());
+    ui.set_answer_speak_ready(false);
+    ui.set_request_progress("".into());
+    ui.set_approval_summary("".into());
 }
 
 fn apply_status(ui: &AssistantWindow, response: Response, expected: &BrainScope) -> io::Result<()> {
@@ -254,10 +320,6 @@ fn apply_status(ui: &AssistantWindow, response: Response, expected: &BrainScope)
     if !old_id.is_empty() && old_id != chat.id {
         // Keep the typed composer draft, but never show an answer or selected
         // other-chat reference beneath a different active chat.
-        ui.set_user_message("".into());
-        ui.set_reply("".into());
-        ui.set_provisional_reply("".into());
-        ui.set_answer_blocks(ModelRc::new(VecModel::<AnswerBlock>::from(Vec::new())));
         ui.set_chat_reference_id("".into());
         ui.set_chat_reference_chat_id("".into());
         ui.set_chat_reference_revision("".into());
@@ -266,6 +328,7 @@ fn apply_status(ui: &AssistantWindow, response: Response, expected: &BrainScope)
     let entered_private_elsewhere = !old_private && private_active && !ui.get_private_next();
     if old_id != chat.id || (old_private && !private_active) || entered_private_elsewhere {
         // A chat or privacy boundary must never retain the prior transcript.
+        clear_visible_turn(ui);
         ui.set_transcript_rows(ModelRc::new(
             VecModel::<TranscriptTurnRow>::from(Vec::new()),
         ));
@@ -598,8 +661,7 @@ fn run_action(window: slint::Weak<AssistantWindow>, action: String) {
                     Ok(Response::Message { text }) if action == "close-private" => {
                         ui.set_private_chat_active(false);
                         ui.set_private_next(false);
-                        ui.set_user_message("".into());
-                        ui.set_reply("".into());
+                        clear_visible_turn(&ui);
                         ui.set_transcript_rows(ModelRc::new(VecModel::<TranscriptTurnRow>::from(
                             Vec::new(),
                         )));
@@ -626,6 +688,18 @@ fn run_action(window: slint::Weak<AssistantWindow>, action: String) {
 
 pub(super) fn wire(window: &AssistantWindow) -> Timer {
     export::wire(window);
+    let toggle_window = window.as_weak();
+    window.on_toggle_turn_working(move |index| {
+        let Some(ui) = toggle_window.upgrade() else {
+            return;
+        };
+        let rows = ui.get_transcript_rows();
+        let Some(mut row) = rows.row_data(index as usize) else {
+            return;
+        };
+        row.work_expanded = !row.work_expanded;
+        rows.set_row_data(index as usize, row);
+    });
     let busy = Arc::new(AtomicBool::new(false));
     let status_window = window.as_weak();
     refresh_status(status_window.clone(), busy.clone());
@@ -644,4 +718,123 @@ pub(super) fn wire(window: &AssistantWindow) -> Timer {
     let action_window = window.as_weak();
     window.on_chat_action(move |action| run_action(action_window.clone(), action.to_string()));
     timer
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(key: &str, answer: &str) -> TranscriptTurnRow {
+        TranscriptTurnRow {
+            turn_key: key.into(),
+            exchange_id: "1".into(),
+            created_at: "2027-01-01T00:00:00.000Z".into(),
+            user: "Question".into(),
+            answer: answer.into(),
+            note: "".into(),
+            work_status: "Finished".into(),
+            work_elapsed: "".into(),
+            work_expanded: false,
+            work_details: "".into(),
+        }
+    }
+
+    #[test]
+    fn reload_keeps_only_matching_in_session_work_and_authoritative_text() {
+        let mut old = row("a", "old answer");
+        old.work_elapsed = "2.4s".into();
+        old.work_details = "Verified activity".into();
+        old.work_expanded = true;
+        let loaded = vec![row("a", "saved answer"), row("b", "other answer")];
+        let merged = reconcile_transcript(loaded, &[old], "");
+        assert_eq!(merged[0].answer.as_str(), "saved answer");
+        assert_eq!(merged[0].work_elapsed.as_str(), "2.4s");
+        assert_eq!(merged[0].work_details.as_str(), "Verified activity");
+        assert!(merged[0].work_expanded);
+        assert!(merged[1].work_details.is_empty());
+        assert!(merged[1].work_elapsed.is_empty());
+    }
+
+    #[test]
+    fn reload_does_not_duplicate_current_turn() {
+        let rows = reconcile_transcript(
+            vec![row("old", "one"), row("current", "two")],
+            &[],
+            "current",
+        );
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].turn_key.as_str(), "old");
+    }
+
+    #[test]
+    #[ignore = "requires disposable X11 display"]
+    fn private_closure_clears_visible_details_and_retained_text_is_unchanged() {
+        let ui = AssistantWindow::new().unwrap();
+        let long_answer = "answer 🦀 ".repeat(3000);
+        ui.set_user_message("private question".into());
+        ui.set_reply(long_answer.clone().into());
+        ui.set_current_turn_key("private-key".into());
+        ui.set_current_work_details("Safe activity".into());
+        ui.set_inference_state("error".into());
+        ui.set_private_next(true);
+        retain_visible_turn(&ui);
+        let retained = ui.get_transcript_rows().row_data(0).unwrap();
+        assert_eq!(retained.answer.as_str(), long_answer);
+        assert_eq!(retained.note.as_str(), "Private RAM");
+        assert_eq!(retained.work_status.as_str(), "Failed");
+        clear_visible_turn(&ui);
+        ui.set_transcript_rows(ModelRc::new(
+            VecModel::<TranscriptTurnRow>::from(Vec::new()),
+        ));
+        assert!(ui.get_user_message().is_empty());
+        assert!(ui.get_current_work_details().is_empty());
+        assert_eq!(ui.get_transcript_rows().row_count(), 0);
+    }
+
+    #[test]
+    #[ignore = "requires disposable X11 display"]
+    fn chat_switch_does_not_attach_old_turn_to_the_new_chat() {
+        let ui = AssistantWindow::new().unwrap();
+        ui.set_brain_known(true);
+        ui.set_active_brain_epoch("1".into());
+        ui.set_active_chat_id("old".into());
+        ui.set_user_message("old request".into());
+        ui.set_reply("old answer".into());
+        ui.set_current_work_details("old activity".into());
+        let response = Response::ChatStatus {
+            brain: crate::protocol::BrainId::General,
+            brain_epoch: 1,
+            chat: crate::protocol::ChatSummary {
+                id: "new".into(),
+                title: "New chat".into(),
+                created_at: "2027-01-01T00:00:00.000Z".into(),
+                updated_at: "2027-01-01T00:00:00.000Z".into(),
+                archived: false,
+                use_saved_memory: false,
+                completeness: "complete".into(),
+            },
+            chat_epoch: 2,
+            usage: crate::protocol::ChatUsage {
+                retained_turns: 0,
+                turn_limit: 10,
+                payload_bytes: 0,
+                payload_limit_bytes: 1024,
+                active_chat_unsaved_gaps: 0,
+            },
+            private_active: true,
+        };
+        apply_status(
+            &ui,
+            response,
+            &BrainScope {
+                id: crate::protocol::BrainId::General,
+                epoch: 1,
+            },
+        )
+        .unwrap();
+        assert_eq!(ui.get_active_chat_id().as_str(), "new");
+        assert!(ui.get_user_message().is_empty());
+        assert!(ui.get_reply().is_empty());
+        assert!(ui.get_current_work_details().is_empty());
+    }
 }

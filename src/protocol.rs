@@ -53,6 +53,10 @@ pub struct ChatTurnSummary {
     pub chat_id: String,
     pub exchange_id: i64,
     pub revision: i64,
+    /// The desktop uses this only to reconcile an in-session turn after reload.
+    /// It is never rendered or included in a transcript export.
+    #[serde(default)]
+    pub turn_key: Option<String>,
     pub created_at: String,
     pub user_preview: String,
     pub answer_preview: String,

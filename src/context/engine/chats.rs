@@ -528,7 +528,7 @@ impl ContextEngine {
             return Err(input("Invalid turn page cursor"));
         }
         let mut statement = self.connection.prepare(
-            "SELECT d.id, d.created_at, d.tool_backed, d.payload FROM chat_exchanges m JOIN documents d ON d.id = m.exchange_id WHERE m.chat_id = ?1 AND d.id < ?2 AND d.kind = 'exchange' AND d.scope = 'normal' AND d.source = 'user_turn' AND d.revision = 1 AND d.lifecycle = 'active' AND (d.expires_at IS NULL OR d.expires_at > strftime('%Y-%m-%dT%H:%M:%fZ', 'now')) ORDER BY d.id DESC LIMIT 5",
+            "SELECT d.id, d.created_at, d.tool_backed, d.payload, m.turn_key FROM chat_exchanges m JOIN documents d ON d.id = m.exchange_id WHERE m.chat_id = ?1 AND d.id < ?2 AND d.kind = 'exchange' AND d.scope = 'normal' AND d.source = 'user_turn' AND d.revision = 1 AND d.lifecycle = 'active' AND (d.expires_at IS NULL OR d.expires_at > strftime('%Y-%m-%dT%H:%M:%fZ', 'now')) ORDER BY d.id DESC LIMIT 5",
         ).map_err(db_error)?;
         let rows = statement
             .query_map(params![chat_id, before], |row| {
@@ -537,6 +537,7 @@ impl ContextEngine {
                     row.get::<_, String>(1)?,
                     row.get::<_, i64>(2)?,
                     row.get::<_, String>(3)?,
+                    row.get::<_, Option<String>>(4)?,
                 ))
             })
             .map_err(db_error)?
@@ -544,12 +545,13 @@ impl ContextEngine {
             .map_err(db_error)?;
         let next = (rows.len() > 4).then(|| rows[3].0);
         let mut entries = Vec::new();
-        for (id, created_at, tool_backed, payload) in rows.into_iter().take(4) {
+        for (id, created_at, tool_backed, payload, turn_key) in rows.into_iter().take(4) {
             let turn = parse_exchange(id, created_at.clone(), tool_backed, &payload)?;
             entries.push(crate::protocol::ChatTurnSummary {
                 chat_id: chat_id.to_owned(),
                 exchange_id: id,
                 revision: 1,
+                turn_key,
                 created_at,
                 user_preview: turn_preview(&turn.request),
                 answer_preview: turn_preview(&turn.answer),
