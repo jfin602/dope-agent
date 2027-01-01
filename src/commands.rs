@@ -569,7 +569,8 @@ pub fn ipc_action(request: Request) -> ExitCode {
             | Response::SpeechAudio { .. }
             | Response::SpeechCancelled { .. }
             | Response::SpeechError { .. }
-            | Response::Models { .. },
+            | Response::Models { .. }
+            | Response::ChatTurnTextChunk { .. },
         ) => ExitCode::FAILURE,
 
         Ok(Response::Error { message }) => {

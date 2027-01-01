@@ -97,6 +97,8 @@ fn apply_status(
         ui.set_chat_reference_revision("".into());
         ui.set_chat_rows(ModelRc::new(VecModel::from(Vec::new())));
         ui.set_chat_turn_rows(ModelRc::new(VecModel::from(Vec::new())));
+        ui.set_transcript_rows(ModelRc::new(VecModel::from(Vec::new())));
+        ui.set_transcript_status("".into());
         ui.set_chat_selected_id("".into());
         ui.set_chat_selected_title("".into());
         ui.set_chat_next_after("".into());

@@ -1879,6 +1879,11 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
             submit_voice_state.lock().unwrap().cancel();
             ui.set_voice_state("idle".into());
         }
+        chats::retain_visible_turn(&ui);
+        if private && !ui.get_private_chat_active() {
+            // The first private turn starts a separate RAM conversation.
+            ui.set_transcript_rows(ModelRc::new(VecModel::<TranscriptTurnRow>::from(Vec::new())));
+        }
         ui.set_voice_preview("".into());
         ui.set_user_message(prompt.clone().into());
         ui.set_reply("".into());

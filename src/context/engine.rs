@@ -4071,6 +4071,45 @@ mod tests {
     }
 
     #[test]
+    fn chat_transcript_pages_reach_oldest_turn_with_complete_text() {
+        let mut engine = ContextEngine::transient().unwrap();
+        let (chat, _) = engine.active_chat().unwrap();
+        let turns = (0..7)
+            .map(|index| {
+                engine
+                    .commit_exchange(
+                        &format!("Full user question {index} with a second line\ncontinued"),
+                        &format!("Full answer {index} with a second line\ncontinued"),
+                        false,
+                    )
+                    .unwrap()
+            })
+            .collect::<Vec<_>>();
+        let mut before = None;
+        let mut seen = Vec::new();
+        loop {
+            let (page, next) = engine.chat_turn_page(&chat.id, before).unwrap();
+            for turn in page {
+                let (user, answer) = engine
+                    .chat_turn_text(&chat.id, turn.exchange_id, turn.revision)
+                    .unwrap();
+                assert!(user.contains("\ncontinued"));
+                assert!(answer.contains("\ncontinued"));
+                seen.push(turn.exchange_id);
+            }
+            match next {
+                Some(cursor) => before = Some(cursor),
+                None => break,
+            }
+        }
+        assert_eq!(seen, turns.into_iter().rev().collect::<Vec<_>>());
+        let other = engine.create_chat("Other").unwrap();
+        let (_, epoch) = engine.active_chat().unwrap();
+        engine.select_chat(&other.id, epoch).unwrap();
+        assert!(engine.chat_turn_text(&chat.id, seen[0], 1).is_err());
+    }
+
+    #[test]
     fn failed_retention_rolls_back_insert() {
         let mut engine = ContextEngine::transient().unwrap();
         engine.commit_exchange("old", "answer", false).unwrap();

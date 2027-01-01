@@ -10,11 +10,11 @@ use std::sync::{
 };
 use std::time::Duration;
 
-use slint::{ComponentHandle, ModelRc, Timer, TimerMode, VecModel};
+use slint::{ComponentHandle, Model, ModelRc, Timer, TimerMode, VecModel};
 
 use super::projects::{self, BrainScope};
-use super::{AnswerBlock, AssistantWindow, ChatRow, ChatTurnRow};
-use crate::protocol::{Request, Response};
+use super::{AnswerBlock, AssistantWindow, ChatRow, ChatTurnRow, TranscriptTurnRow};
+use crate::protocol::{ChatTurnSummary, Request, Response};
 
 fn chat_rows(entries: Vec<crate::protocol::ChatSummary>) -> ModelRc<ChatRow> {
     ModelRc::new(VecModel::from(
@@ -47,6 +47,184 @@ fn turn_rows(entries: Vec<crate::protocol::ChatTurnSummary>) -> ModelRc<ChatTurn
     ))
 }
 
+/// The owner IPC is capped at 4 KiB, so assemble one complete saved turn from
+/// validated chunks before placing it in the visible transcript.
+fn read_turn(scope: &BrainScope, turn: &ChatTurnSummary) -> io::Result<TranscriptTurnRow> {
+    let mut joined = String::new();
+    let mut offset = 0;
+    let mut user_bytes = None;
+    loop {
+        let response = crate::ipc::request_with_approval(
+            &Request::ChatTurnText {
+                brain: scope.id.clone(),
+                epoch: scope.epoch,
+                chat_id: turn.chat_id.clone(),
+                exchange_id: turn.exchange_id,
+                revision: turn.revision,
+                offset,
+            },
+            &mut |_, _| Ok(false),
+        )?;
+        let Response::ChatTurnTextChunk {
+            brain,
+            brain_epoch,
+            chat_id,
+            exchange_id,
+            revision,
+            offset: returned,
+            user_bytes: boundary,
+            text,
+            next_offset,
+        } = response
+        else {
+            return Err(io::Error::other(
+                "Transcript turn changed; refresh the chat",
+            ));
+        };
+        if brain != scope.id
+            || brain_epoch != scope.epoch
+            || chat_id != turn.chat_id
+            || exchange_id != turn.exchange_id
+            || revision != turn.revision
+            || returned != offset
+            || user_bytes.is_some_and(|previous| previous != boundary)
+            || joined.len() + text.len() > 256 * 1024
+        {
+            return Err(io::Error::other("Invalid transcript chunk"));
+        }
+        user_bytes = Some(boundary);
+        joined.push_str(&text);
+        match next_offset {
+            Some(next) if next == joined.len() && next > offset => offset = next,
+            None => break,
+            _ => return Err(io::Error::other("Invalid transcript continuation")),
+        }
+    }
+    let boundary = user_bytes.ok_or_else(|| io::Error::other("Empty transcript turn"))?;
+    if !joined.is_char_boundary(boundary) {
+        return Err(io::Error::other("Invalid transcript speaker boundary"));
+    }
+    let (user, answer) = joined.split_at(boundary);
+    Ok(TranscriptTurnRow {
+        user: user.into(),
+        answer: answer.into(),
+        note: "".into(),
+    })
+}
+
+/// Load every retained completed turn for the active chat in chronological
+/// order. The UI keeps rendering its current in-flight turn separately.
+fn load_active_transcript(window: slint::Weak<AssistantWindow>) {
+    let Some(ui) = window.upgrade() else {
+        return;
+    };
+    let Some(scope) = projects::scope(&ui) else {
+        return;
+    };
+    let chat_id = ui.get_active_chat_id().to_string();
+    let chat_epoch = ui.get_active_chat_epoch().to_string();
+    if chat_id.is_empty() || ui.get_private_chat_active() {
+        return;
+    }
+    ui.set_transcript_status("Loading transcript...".into());
+    drop(ui);
+    std::thread::spawn(move || {
+        let result = (|| -> io::Result<Vec<TranscriptTurnRow>> {
+            let mut before_id = None;
+            let mut newest_first = Vec::new();
+            loop {
+                let response = crate::ipc::request_with_approval(
+                    &Request::ChatTurns {
+                        brain: scope.id.clone(),
+                        epoch: scope.epoch,
+                        chat_id: chat_id.clone(),
+                        before_id,
+                    },
+                    &mut |_, _| Ok(false),
+                )?;
+                let Response::ChatTurnPage {
+                    brain,
+                    brain_epoch,
+                    chat_id: returned,
+                    entries,
+                    next_before,
+                } = response
+                else {
+                    return Err(io::Error::other(
+                        "Transcript page changed; refresh the chat",
+                    ));
+                };
+                if brain != scope.id
+                    || brain_epoch != scope.epoch
+                    || returned != chat_id
+                    || entries.len() > 4
+                    || newest_first.len() + entries.len() > 500
+                    || next_before
+                        .is_some_and(|next| before_id.is_some_and(|before| next >= before))
+                {
+                    return Err(io::Error::other("Invalid transcript page"));
+                }
+                let mut last_id = before_id.unwrap_or(i64::MAX);
+                for turn in entries {
+                    if turn.exchange_id <= 0 || turn.exchange_id >= last_id {
+                        return Err(io::Error::other("Invalid transcript order"));
+                    }
+                    last_id = turn.exchange_id;
+                    newest_first.push(read_turn(&scope, &turn)?);
+                }
+                match next_before {
+                    Some(next) if next == last_id => before_id = Some(next),
+                    None => break,
+                    Some(_) => return Err(io::Error::other("Invalid transcript page cursor")),
+                }
+            }
+            newest_first.reverse();
+            Ok(newest_first)
+        })();
+        let _ = window.upgrade_in_event_loop(move |ui| {
+            if projects::same_scope(&ui, &scope)
+                && ui.get_active_chat_id().as_str() == chat_id
+                && ui.get_active_chat_epoch().as_str() == chat_epoch
+                && !ui.get_private_chat_active()
+            {
+                match result {
+                    Ok(rows) => {
+                        ui.set_transcript_rows(ModelRc::new(VecModel::from(rows)));
+                        ui.set_transcript_status("".into());
+                    }
+                    Err(error) => ui.set_transcript_status(
+                        format!("Could not load transcript: {error}").into(),
+                    ),
+                }
+            }
+        });
+    });
+}
+
+/// Preserve the just-finished visible turn when the next one starts, including
+/// an explicitly labeled unsaved error or private RAM answer.
+pub(super) fn retain_visible_turn(ui: &AssistantWindow) {
+    let user = ui.get_user_message();
+    let answer = ui.get_reply();
+    if user.is_empty() || answer.is_empty() {
+        return;
+    }
+    let mut rows: Vec<TranscriptTurnRow> = ui.get_transcript_rows().iter().collect();
+    let note = if ui.get_private_chat_active() || ui.get_private_next() {
+        "Private RAM"
+    } else if ui.get_inference_state().as_str() != "success" {
+        "Not saved"
+    } else {
+        ""
+    };
+    rows.push(TranscriptTurnRow {
+        user,
+        answer,
+        note: note.into(),
+    });
+    ui.set_transcript_rows(ModelRc::new(VecModel::from(rows)));
+}
+
 fn apply_status(ui: &AssistantWindow, response: Response, expected: &BrainScope) -> io::Result<()> {
     let Response::ChatStatus {
         brain,
@@ -68,6 +246,7 @@ fn apply_status(ui: &AssistantWindow, response: Response, expected: &BrainScope)
     }
     let old_id = ui.get_active_chat_id().to_string();
     let old_title = ui.get_active_chat_title().to_string();
+    let old_private = ui.get_private_chat_active();
     let selected_active = ui.get_chat_selected_id().as_str() == chat.id;
     let selected_changed = selected_active
         && (ui.get_chat_selected_archived() != chat.archived
@@ -84,11 +263,23 @@ fn apply_status(ui: &AssistantWindow, response: Response, expected: &BrainScope)
         ui.set_chat_reference_revision("".into());
         ui.set_private_next(false);
     }
+    let entered_private_elsewhere = !old_private && private_active && !ui.get_private_next();
+    if old_id != chat.id || (old_private && !private_active) || entered_private_elsewhere {
+        // A chat or privacy boundary must never retain the prior transcript.
+        ui.set_transcript_rows(ModelRc::new(
+            VecModel::<TranscriptTurnRow>::from(Vec::new()),
+        ));
+        ui.set_transcript_status("".into());
+        ui.invoke_reset_transcript_scroll();
+    }
     ui.set_active_chat_id(chat.id.clone().into());
     ui.set_active_chat_title(chat.title.clone().into());
     ui.set_active_chat_epoch(chat_epoch.to_string().into());
     ui.set_private_chat_active(private_active);
     ui.set_chat_known(true);
+    if (old_id != chat.id || old_private != private_active) && !private_active {
+        load_active_transcript(ui.as_weak());
+    }
     if selected_active {
         if ui.get_chat_title_input().as_str() == ui.get_chat_selected_title().as_str() {
             ui.set_chat_title_input(chat.title.clone().into());
@@ -409,10 +600,16 @@ fn run_action(window: slint::Weak<AssistantWindow>, action: String) {
                         ui.set_private_next(false);
                         ui.set_user_message("".into());
                         ui.set_reply("".into());
+                        ui.set_transcript_rows(ModelRc::new(VecModel::<TranscriptTurnRow>::from(
+                            Vec::new(),
+                        )));
+                        ui.set_transcript_status("".into());
+                        ui.invoke_reset_transcript_scroll();
                         ui.set_answer_blocks(ModelRc::new(VecModel::<AnswerBlock>::from(
                             Vec::new(),
                         )));
                         ui.set_chats_status(text.into());
+                        load_active_transcript(ui.as_weak());
                     }
                     Ok(Response::Error { message }) => ui.set_chats_status(message.into()),
                     Ok(_) => ui.set_chats_status("Chat changed; refresh status".into()),

@@ -123,6 +123,14 @@ pub enum Request {
         chat_id: String,
         before_id: Option<i64>,
     },
+    ChatTurnText {
+        brain: BrainId,
+        epoch: u64,
+        chat_id: String,
+        exchange_id: i64,
+        revision: i64,
+        offset: usize,
+    },
     ChatCreate {
         brain: BrainId,
         epoch: u64,
@@ -504,6 +512,17 @@ pub enum Response {
         chat_id: String,
         entries: Vec<ChatTurnSummary>,
         next_before: Option<i64>,
+    },
+    ChatTurnTextChunk {
+        brain: BrainId,
+        brain_epoch: u64,
+        chat_id: String,
+        exchange_id: i64,
+        revision: i64,
+        offset: usize,
+        user_bytes: usize,
+        text: String,
+        next_offset: Option<usize>,
     },
     ChatExportPrepared {
         ticket: ChatExportTicket,

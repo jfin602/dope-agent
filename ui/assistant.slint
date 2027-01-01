@@ -99,6 +99,12 @@ export struct ChatTurnRow {
     tool-backed: bool,
 }
 
+export struct TranscriptTurnRow {
+    user: string,
+    answer: string,
+    note: string,
+}
+
 export struct AnswerBlock {
     is-code: bool,
     text: styled-text,
@@ -133,6 +139,7 @@ export component AssistantWindow inherits Window {
     callback load-chats();
     callback chat-action(string);
     callback load-chat-turns();
+    callback reset-transcript-scroll();
     callback preview-chat-export();
     callback save-chat-export();
     callback correct-memory();
@@ -269,6 +276,8 @@ export component AssistantWindow inherits Window {
     changed chat-selected-id => { root.chat-export-ready = false; root.chat-export-preview = ""; root.chat-export-only-turn = false; root.chat-export-turn-id = ""; }
     in-out property <[ChatRow]> chat-rows: [];
     in-out property <[ChatTurnRow]> chat-turn-rows: [];
+    in-out property <[TranscriptTurnRow]> transcript-rows: [];
+    in-out property <string> transcript-status: "";
     in-out property <string> chat-turn-before: "";
     in-out property <string> chat-reference-id: "";
     in-out property <string> chat-reference-chat-id: "";
@@ -358,7 +367,17 @@ export component AssistantWindow inherits Window {
 
     private property <length> composer-height: max(58px, min(130px, input.preferred-height + 40px));
     private property <bool> follow-transcript: true;
+    private property <length> transcript-end-y: min(0px, response-scroll.visible-height - (transcript-layout.preferred-height - (root.user-message == "" ? 0px : response-scroll.visible-height)));
+    changed user-message => {
+        if (root.user-message != "") {
+            root.follow-transcript = false;
+            scroll-new-turn-timer.running = true;
+        }
+    }
     changed transcript-text => {
+        if (root.follow-transcript) { scroll-bottom-timer.running = true; }
+    }
+    changed transcript-rows => {
         if (root.follow-transcript) { scroll-bottom-timer.running = true; }
     }
     changed answer-blocks => {
@@ -370,9 +389,25 @@ export component AssistantWindow inherits Window {
         triggered => {
             self.running = false;
             if (root.follow-transcript) {
-                response-scroll.content-y = min(0px, response-scroll.visible-height - response-scroll.content-height);
+                response-scroll.content-y = root.transcript-end-y;
             }
         }
+    }
+    scroll-new-turn-timer := Timer {
+        interval: 1ms;
+        running: false;
+        triggered => {
+            self.running = false;
+            if (root.user-message != "") {
+                // Place the sent message at the viewport top while its answer
+                // grows into the space reserved below it.
+                response-scroll.content-y = -transcript-input.y;
+            }
+        }
+    }
+    reset-transcript-scroll => {
+        root.follow-transcript = true;
+        scroll-bottom-timer.running = true;
     }
 
     // The drag area stops before the header controls so they stay clickable.
@@ -713,13 +748,13 @@ export component AssistantWindow inherits Window {
         border-radius: 3px;
         clip: true;
 
-        if root.reply == "" && root.user-message == "" && root.approval-summary == "" && root.voice-preview == "": VerticalLayout {
+        if root.transcript-rows.length == 0 && root.reply == "" && root.user-message == "" && root.approval-summary == "" && root.voice-preview == "": VerticalLayout {
             padding: 20px;
             spacing: 7px;
             alignment: center;
 
             Text {
-                text: "Ready when you are.";
+                text: root.transcript-status == "" ? "Ready when you are." : root.transcript-status;
                 color: #efefec;
                 font-size: 17px;
                 font-weight: 600;
@@ -740,13 +775,41 @@ export component AssistantWindow inherits Window {
             height: parent.height - 20px;
             content-height: max(self.visible-height, transcript-layout.preferred-height);
             scrolled => {
-                root.follow-transcript = self.content-y <= self.visible-height - self.content-height + 24px;
+                root.follow-transcript = self.content-y <= root.transcript-end-y + 24px;
             }
-            visible: root.reply != "" || root.user-message != "" || root.approval-summary != "" || root.voice-preview != "";
+            visible: root.transcript-rows.length > 0 || root.reply != "" || root.user-message != "" || root.approval-summary != "" || root.voice-preview != "";
 
             transcript-layout := VerticalLayout {
                 width: parent.width - 16px;
                 spacing: 8px;
+                transcript-history := VerticalLayout {
+                    spacing: 12px;
+                    for turn in root.transcript-rows: VerticalLayout {
+                        spacing: 3px;
+                        Text { text: "YOU"; color: #b4b4ae; font-size: 12px; }
+                        TextInput {
+                            width: parent.width;
+                            height: self.preferred-height;
+                            text: turn.user;
+                            color: #efefec;
+                            font-size: 13px;
+                            read-only: true;
+                            single-line: false;
+                            wrap: word-wrap;
+                        }
+                        Text { text: turn.note == "" ? "DOPE AGENT" : "DOPE AGENT · " + turn.note; color: #b4b4ae; font-size: 12px; }
+                        TextInput {
+                            width: parent.width;
+                            height: self.preferred-height;
+                            text: turn.answer;
+                            color: #efefec;
+                            font-size: 13px;
+                            read-only: true;
+                            single-line: false;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
                 transcript-input := TextInput {
                     width: parent.width;
                     height: self.preferred-height;
@@ -764,7 +827,7 @@ export component AssistantWindow inherits Window {
                         width: 122px;
                         spacing: 6px;
                         Text {
-                            text: "DOPE AGENT";
+                            text: "DOPE AGENT" + (root.private-chat-active || root.private-next ? " · Private RAM" : (root.inference-state == "error" ? " · Not saved" : ""));
                             color: #b4b4ae;
                             font-size: 12px;
                             vertical-alignment: center;
@@ -869,10 +932,13 @@ export component AssistantWindow inherits Window {
                         }
                     }
                 }
+                if root.user-message != "": Rectangle {
+                    height: response-scroll.visible-height;
+                }
             }
         }
-        if response-scroll.content-height > response-scroll.visible-height + 8px
-            && response-scroll.content-y > response-scroll.visible-height - response-scroll.content-height + 8px: Rectangle {
+        if transcript-layout.preferred-height - (root.user-message == "" ? 0px : response-scroll.visible-height) > response-scroll.visible-height + 8px
+            && response-scroll.content-y > root.transcript-end-y + 8px: Rectangle {
             x: parent.width - 39px;
             y: parent.height - 39px;
             width: 30px;
@@ -885,7 +951,7 @@ export component AssistantWindow inherits Window {
             accessible-label: "Scroll transcript to bottom";
             accessible-action-default => {
                 root.follow-transcript = true;
-                response-scroll.content-y = min(0px, response-scroll.visible-height - response-scroll.content-height);
+                response-scroll.content-y = root.transcript-end-y;
             }
             Text { text: "↓"; color: #efefec; font-size: 18px; horizontal-alignment: center; vertical-alignment: center; }
             scroll-bottom-touch := TouchArea {
@@ -895,7 +961,7 @@ export component AssistantWindow inherits Window {
                 clicked => {
                     root.hide-tooltip("scroll-bottom");
                     root.follow-transcript = true;
-                    response-scroll.content-y = min(0px, response-scroll.visible-height - response-scroll.content-height);
+                    response-scroll.content-y = root.transcript-end-y;
                 }
             }
         }

@@ -1235,6 +1235,60 @@ fn handle_client(
                 })
             }
 
+            Ok(Request::ChatTurnText {
+                brain,
+                epoch,
+                chat_id,
+                exchange_id,
+                revision,
+                offset,
+            }) => {
+                let result = (|| -> io::Result<Response> {
+                    let lease = brain_lease
+                        .as_ref()
+                        .ok_or_else(|| io::Error::other("Chat scope unavailable"))?;
+                    if lease.id != brain || lease.epoch != epoch {
+                        return Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            "Brain selection changed; refresh the transcript",
+                        ));
+                    }
+                    let (user, answer) = lease
+                        .engine
+                        .lock()
+                        .map_err(|_| io::Error::other("Context engine lock poisoned"))?
+                        .chat_turn_text(&chat_id, exchange_id, revision)?;
+                    let user_bytes = user.len();
+                    let transcript = user + &answer;
+                    if offset > transcript.len() || !transcript.is_char_boundary(offset) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "Invalid transcript chunk offset",
+                        ));
+                    }
+                    // 512 source bytes fit the 4 KiB frame even when every
+                    // character needs JSON escaping.
+                    let mut end = (offset + 512).min(transcript.len());
+                    while !transcript.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    Ok(Response::ChatTurnTextChunk {
+                        brain,
+                        brain_epoch: epoch,
+                        chat_id,
+                        exchange_id,
+                        revision,
+                        offset,
+                        user_bytes,
+                        text: transcript[offset..end].to_owned(),
+                        next_offset: (end < transcript.len()).then_some(end),
+                    })
+                })();
+                result.unwrap_or_else(|error| Response::Error {
+                    message: error.to_string(),
+                })
+            }
+
             Ok(Request::ChatExportPreview {
                 brain,
                 epoch,
@@ -7799,6 +7853,96 @@ mod tests {
                 .is_empty()
         );
         assert!(engine.lock().unwrap().inspect_document(turn).is_ok());
+    }
+
+    #[test]
+    fn transcript_chunks_preserve_full_turn_and_recheck_brain_and_revision() {
+        let config = test_config();
+        let engine = Arc::clone(&config.engine);
+        let server = RunningServer::with_config(config);
+        let (epoch, chat_id) = match server.request(&Request::ChatStatus) {
+            Response::ChatStatus {
+                brain_epoch, chat, ..
+            } => (brain_epoch, chat.id),
+            other => panic!("{other:?}"),
+        };
+        let user = "Question 🌿 ".repeat(70);
+        let answer = "Answer \"quoted\" \\ newline\n".repeat(45);
+        let turn_id = engine
+            .lock()
+            .unwrap()
+            .commit_exchange(&user, &answer, false)
+            .unwrap();
+        let mut offset = 0;
+        let mut joined = String::new();
+        loop {
+            let response = server.request(&Request::ChatTurnText {
+                brain: BrainId::General,
+                epoch,
+                chat_id: chat_id.clone(),
+                exchange_id: turn_id,
+                revision: 1,
+                offset,
+            });
+            assert!(serde_json::to_vec(&response).unwrap().len() < MAX_FRAME_BYTES);
+            let Response::ChatTurnTextChunk {
+                brain,
+                brain_epoch,
+                chat_id: returned_chat,
+                exchange_id,
+                revision,
+                offset: returned_offset,
+                user_bytes,
+                text,
+                next_offset,
+            } = response
+            else {
+                panic!("Expected transcript chunk")
+            };
+            assert_eq!(
+                (brain, brain_epoch, returned_chat, exchange_id, revision),
+                (BrainId::General, epoch, chat_id.clone(), turn_id, 1)
+            );
+            assert_eq!(returned_offset, offset);
+            assert_eq!(user_bytes, user.len());
+            joined.push_str(&text);
+            match next_offset {
+                Some(next) => {
+                    assert_eq!(next, joined.len());
+                    offset = next;
+                }
+                None => break,
+            }
+        }
+        assert_eq!(joined, user + &answer);
+        for request in [
+            Request::ChatTurnText {
+                brain: BrainId::Project("other".into()),
+                epoch,
+                chat_id: chat_id.clone(),
+                exchange_id: turn_id,
+                revision: 1,
+                offset: 0,
+            },
+            Request::ChatTurnText {
+                brain: BrainId::General,
+                epoch,
+                chat_id: chat_id.clone(),
+                exchange_id: turn_id,
+                revision: 2,
+                offset: 0,
+            },
+            Request::ChatTurnText {
+                brain: BrainId::General,
+                epoch,
+                chat_id: chat_id.clone(),
+                exchange_id: turn_id,
+                revision: 1,
+                offset: 10,
+            },
+        ] {
+            assert!(matches!(server.request(&request), Response::Error { .. }));
+        }
     }
 
     #[test]

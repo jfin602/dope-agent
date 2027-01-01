@@ -559,6 +559,30 @@ impl ContextEngine {
         Ok((entries, next))
     }
 
+    /// Read one complete eligible turn from this brain. IPC sends it in small
+    /// chunks so long answers never exceed the owner socket's frame limit.
+    pub(crate) fn chat_turn_text(
+        &self,
+        chat_id: &str,
+        exchange_id: i64,
+        revision: i64,
+    ) -> io::Result<(String, String)> {
+        if exchange_id <= 0
+            || revision != 1
+            || self.active_chat()?.0.id != chat_id
+            || self.inspect_chat(chat_id)?.is_none()
+        {
+            return Err(input("Transcript turn is unavailable"));
+        }
+        let row = self.connection.query_row(
+            "SELECT d.created_at, d.tool_backed, d.payload FROM chat_exchanges m JOIN documents d ON d.id = m.exchange_id WHERE m.chat_id = ?1 AND d.id = ?2 AND d.kind = 'exchange' AND d.scope = 'normal' AND d.source = 'user_turn' AND d.revision = ?3 AND d.lifecycle = 'active' AND (d.expires_at IS NULL OR d.expires_at > strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))",
+            params![chat_id, exchange_id, revision],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?, row.get::<_, String>(2)?)),
+        ).optional().map_err(db_error)?.ok_or_else(|| input("Transcript turn is unavailable"))?;
+        let turn = parse_exchange(exchange_id, row.0, row.1, &row.2)?;
+        Ok((turn.request, turn.answer))
+    }
+
     /// Rename only the selected chat. Incrementing the chat epoch makes an
     /// older owner control and an already assembled prompt visibly stale.
     pub(crate) fn rename_active_chat(
