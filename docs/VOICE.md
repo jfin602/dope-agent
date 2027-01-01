@@ -57,6 +57,6 @@ Measure on target Mint/Cinnamon/X11 with actual configured local runtimes and LL
 
 See [tasks/mvp4/README.md](tasks/mvp4/README.md) for ordered prompts. Source tests, live runtime/device qualification and installed-build acceptance are distinct. Keep remaining gaps visible.
 
-## Experimental Mentor provisional speech
+## Experimental Mentor provisional path
 
-The isolated `codex/mentor-provisional` branch can use the acknowledgement speech ID for one temporary Mentor thought and stop it when the final answer arrives. The feature remains disabled by default; simulated interruption passed, while actual audio timing and installed behavior are OPEN. See the [qualification receipt](tasks/mentor-mode/qualification/11-parallel-provisional-2026-12-29.md).
+The historical `codex/mentor-provisional` experiment tested a temporary Mentor thought and simulated speech interruption. The current source keeps its generator disabled and the desktop ignores provisional text for Working and speech. The ordinary neutral acknowledgement remains separate from answer-only speech. Actual audio timing and installed behavior remain OPEN. See the [historical qualification receipt](tasks/mentor-mode/qualification/11-parallel-provisional-2026-12-29.md) and [live turn receipts](tasks/live-turn-presentation/qualification/).
