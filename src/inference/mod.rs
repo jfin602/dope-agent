@@ -1537,7 +1537,21 @@ fn rust_doc_relevant(prompt: &str) -> bool {
 
 /// Project selection grants access, but a memory or teaching turn should not
 /// list files merely because the grant exists. Offer file tools when the user
-/// actually asks about source, a path, or the project layout.
+/// actually asks about source, a path, or what the project is. An overview
+/// needs file evidence just as a layout question does.
+fn project_overview_relevant(prompt: &str) -> bool {
+    let lower = prompt.to_ascii_lowercase();
+    [
+        "what is this project",
+        "what's this project",
+        "what does this project do",
+        "tell me about this project",
+        "describe this project",
+    ]
+    .iter()
+    .any(|phrase| lower.contains(phrase))
+}
+
 fn workspace_relevant(prompt: &str) -> bool {
     let lower = prompt.to_ascii_lowercase();
     [
@@ -1557,6 +1571,7 @@ fn workspace_relevant(prompt: &str) -> bool {
     ]
     .iter()
     .any(|term| lower.contains(term))
+        || project_overview_relevant(prompt)
         || lower
             .split(|character: char| !character.is_ascii_alphanumeric())
             .any(|word| matches!(word, "repo" | "file" | "files" | "folder" | "directory"))
@@ -1932,7 +1947,10 @@ fn run_agent_with_status(
                     output_reserve,
                     &enabled,
                     (grant.is_some() && !read_succeeded)
-                        || (enabled == ["rust_docs"] && rust_doc_lookups == 0),
+                        || (enabled == ["rust_docs"] && rust_doc_lookups == 0)
+                        || (project_overview_relevant(prompt)
+                            && workspace_operations == 0
+                            && enabled.contains(&"workspace_list")),
                     &transcript,
                 );
                 if let Some(data_url) = image {
@@ -4491,7 +4509,7 @@ mod tests {
     }
 
     #[test]
-    fn project_workspace_tool_reads_relative_file_without_saving_source_bytes() {
+    fn project_overview_can_read_relative_file_without_saving_source_bytes() {
         use std::os::unix::fs::PermissionsExt;
         let temp = tempfile::tempdir().unwrap();
         let parent = temp.path().join(".config");
@@ -4534,12 +4552,20 @@ mod tests {
                         .contains("grant shell access")
                 );
                 let reply = if round == 0 {
+                    assert_eq!(body["tool_choice"], "required");
                     assert!(
                         body["tools"]
                             .as_array()
                             .unwrap()
                             .iter()
                             .any(|tool| tool["function"]["name"] == "workspace_read")
+                    );
+                    assert!(
+                        body["tools"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .any(|tool| tool["function"]["name"] == "workspace_list")
                     );
                     assert!(!body.to_string().contains("private source token"));
                     tool_call("workspace_read", r#"{"path":"main.rs"}"#)
@@ -4558,7 +4584,7 @@ mod tests {
         });
         let answer = ask_selected_context_outcome(
             &config,
-            "Read main.rs and explain it",
+            "what is this project",
             TurnSelection::default(),
             &mut |_| Ok(false),
         )
@@ -4698,9 +4724,14 @@ mod tests {
         assert!(!workspace_relevant(
             "My study cue is amber-lark-731 in this project"
         ));
+        assert!(!project_overview_relevant(
+            "My study cue is amber-lark-731 in this project"
+        ));
         assert!(!workspace_relevant(
             "I report a Rust borrowing compiler error"
         ));
+        assert!(workspace_relevant("what is this project"));
+        assert!(workspace_relevant("What does this project do?"));
         assert!(workspace_relevant("Check my code in src/main.rs"));
         assert!(workspace_relevant("Read the project files"));
     }
