@@ -24,6 +24,8 @@ Use the **same versioned SQLite context-engine schema, migrations, indexing, ret
 
 The chat migration merged into `main` extends that same per-brain schema with chat identity and exchange membership. Project A's chats, titles, transcript search and exports never appear in B or General; same integer chat/turn IDs in different brains must not be treated as globally unique. Returning to A may restore A's last chat only after explicit project reselection and renewed folder authorization. The saved-memory switch can omit A's earlier knowledge from a chat prompt without disabling Mentor policy or granting/revoking workspace reads.
 
+After a project is selected and its folder read grant is confirmed, every project model turn offers the bounded workspace list/read tools. Each requested path is rechecked by Rust. Eligible completed file-tool turns save only the user's request and final answer in that project's active chat; the next turn receives bounded recent pairs from that chat so normal follow-ups work. Raw file/tool results and terminal diagnostic answers remain transient. A prior answer about source is conversation history, not proof of current file contents.
+
 Application-owned layout (project directories appear only after explicit registration):
 
 ```text

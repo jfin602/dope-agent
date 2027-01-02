@@ -3746,10 +3746,25 @@ mod tests {
                 .unwrap()
                 .contains("learner-first mentor")
         );
-        // This abstract teaching question needs no workspace read. The main
-        // request still uses the selected project's Mentor policy, while the
-        // quick provisional request has no tools or project history.
-        assert!(main.2.get("tools").is_none());
+        // The main project turn keeps scoped file tools available. The model
+        // need not use them for this abstract question; the provisional path
+        // remains tool-free and has no project history.
+        let main_tools = main.2["tools"].as_array().unwrap();
+        assert!(
+            main_tools
+                .iter()
+                .any(|tool| tool["function"]["name"] == "workspace_read")
+        );
+        assert!(
+            main_tools
+                .iter()
+                .any(|tool| tool["function"]["name"] == "workspace_list")
+        );
+        assert!(
+            !main_tools
+                .iter()
+                .any(|tool| tool["function"]["name"] == "diagnostic")
+        );
         assert!(
             main.2["messages"][0]["content"]
                 .as_str()
