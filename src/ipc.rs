@@ -1017,7 +1017,6 @@ fn handle_client(
                     image_path: Some(_),
                     ..
                 }
-                | Request::ScopedAsk { model: Some(_), .. }
                 | Request::ScopedAskStream {
                     read_path: Some(_),
                     ..
@@ -1029,16 +1028,13 @@ fn handle_client(
                 | Request::ScopedAskStream {
                     image_path: Some(_),
                     ..
-                }
-                | Request::ScopedAskStream { model: Some(_), .. })
+                })
         )
     {
         return write_response(
             &mut stream,
             &Response::Error {
-                message:
-                    "Project file tools are unavailable until scoped workspace reads are installed"
-                        .into(),
+                message: "Project turns use confirmed folder reads; exact file and image selections are unavailable".into(),
             },
         );
     }
@@ -6802,8 +6798,16 @@ mod tests {
             assert!(matches!(server.request(&Request::ScopedAsk {
                     brain: BrainId::Project(project.id.clone()), epoch, chat: None, turn_key: None, references: Vec::new(),
                     prompt: "What is the landmark?".into(), read_path: None, write_path: None,
-                    model: None, image_path: None, private: false,
+                    model: (project.id == projects[0].id).then(|| "project-choice".into()),
+                    image_path: None, private: false,
                 }), Response::Message { text } if text == "fixture answer"));
+            if project.id == projects[0].id {
+                assert!(matches!(server.request(&Request::ScopedAsk {
+                    brain: BrainId::Project(project.id.clone()), epoch, chat: None, turn_key: None, references: Vec::new(),
+                    prompt: "blocked file selection".into(), read_path: Some("README.md".into()), write_path: None,
+                    model: Some("project-choice".into()), image_path: None, private: false,
+                }), Response::Error { message } if message.contains("exact file and image selections")));
+            }
             if project.id == projects[0].id {
                 assert!(matches!(server.request(&Request::ScopedAsk {
                     brain: BrainId::Project(project.id.clone()), epoch, chat: None, turn_key: None, references: Vec::new(),
@@ -6832,7 +6836,7 @@ mod tests {
                 prompt: "What is the landmark?".into(),
                 read_path: None,
                 write_path: None,
-                model: None,
+                model: Some("project-choice".into()),
                 image_path: None,
                 private: false,
             },
@@ -6855,6 +6859,14 @@ mod tests {
         {
             let request: serde_json::Value = serde_json::from_str(&bodies[index]).unwrap();
             assert_eq!(request["stream"], index == 4);
+            assert_eq!(
+                request["model"],
+                if index == 0 || index == 4 {
+                    "project-choice"
+                } else {
+                    "test-model"
+                }
+            );
             let system = request["messages"][0]["content"].as_str().unwrap();
             if index != 3 {
                 assert!(system.contains("learner-first mentor"));
