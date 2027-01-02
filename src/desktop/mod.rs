@@ -144,11 +144,20 @@ fn refresh_models(window: slint::Weak<AssistantWindow>) {
                     available,
                 }) = result
                 {
+                    let current = ui.get_selected_model().to_string();
+                    let selected = if available.contains(&current) {
+                        current
+                    } else {
+                        available.first().cloned().unwrap_or_default()
+                    };
                     ui.set_model_options(ModelRc::new(VecModel::from(
                         available.into_iter().map(Into::into).collect::<Vec<_>>(),
                     )));
                     ui.set_configured_model(configured.clone().into());
-                    ui.set_selected_model(configured.into());
+                    ui.set_selected_model(selected.into());
+                } else {
+                    ui.set_model_options(ModelRc::new(VecModel::from(Vec::new())));
+                    ui.set_selected_model("".into());
                 }
             });
         });
@@ -1871,15 +1880,15 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
             ui.set_status("A private chat cannot attach a saved turn.".into());
             return;
         }
-        let model_override = !selected_model.trim().is_empty() && selected_model != configured_model;
+        let model_override = !private && !selected_model.trim().is_empty() && selected_model != configured_model;
         if matches!(scope.id, BrainId::Project(_))
-            && (!read_path.is_empty() || !write_path.is_empty() || !image_path.is_empty() || model_override)
+            && (!read_path.is_empty() || !write_path.is_empty() || !image_path.is_empty())
         {
-            ui.set_status("Project reads use the confirmed folder grant; exact file and model selections are unavailable here.".into());
+            ui.set_status("Project reads use the confirmed folder grant; exact file and image selections are unavailable here.".into());
             return;
         }
-        if private && (!image_path.is_empty() || model_override) {
-            ui.set_status("Image and model selections are available for normal turns only.".into());
+        if private && !image_path.is_empty() {
+            ui.set_status("Image selections are available for normal turns only.".into());
             return;
         }
         let turn_key = if private {
@@ -2382,6 +2391,16 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
     };
     window.show()?;
     refresh_models(window.as_weak());
+    // LM Studio can load or unload a model while this window remains open.
+    let model_timer = slint::Timer::default();
+    let model_window = window.as_weak();
+    model_timer.start(
+        slint::TimerMode::Repeated,
+        Duration::from_secs(10),
+        move || {
+            refresh_models(model_window.clone());
+        },
+    );
     let picker_window = window.as_weak();
     window.on_pick_attachment(move || {
         let Some(ui) = picker_window.upgrade() else {
@@ -2523,6 +2542,7 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     let event_loop_result = slint::run_event_loop_until_quit();
+    model_timer.stop();
     if let Some(turn) = active_voice.lock().unwrap().as_ref() {
         turn.cancelled.store(true, Ordering::Release);
         turn.speech_cancelled.store(true, Ordering::Release);

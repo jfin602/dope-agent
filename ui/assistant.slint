@@ -1186,7 +1186,7 @@ export component AssistantWindow inherits Window {
             height: 24px;
             model: root.model-options;
             current-value <=> root.selected-model;
-            enabled: root.active-brain-id == "" && root.model-options.length > 0 && root.inference-state != "processing" && root.inference-state != "approval" && root.inference-state != "settling";
+            enabled: !root.private-next && root.model-options.length > 0 && root.inference-state != "processing" && root.inference-state != "approval" && root.inference-state != "settling";
             accessible-label: "Model for next response";
         }
 

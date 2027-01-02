@@ -61,15 +61,7 @@ pub(crate) struct TurnSelection<'a> {
 }
 
 pub(crate) fn models(config: &AgentConfig) -> Vec<String> {
-    let mut available = vec![config.model.clone()];
-    if let Ok(listed) = provider::list_models(&config.endpoint) {
-        for model in listed {
-            if !available.contains(&model) {
-                available.push(model);
-            }
-        }
-    }
-    available
+    provider::list_models(&config.endpoint).unwrap_or_default()
 }
 
 /// Restore Armed after any provider, encoding, cancellation or client error.

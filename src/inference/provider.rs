@@ -17,21 +17,9 @@ pub(super) fn list_models(endpoint: &str) -> io::Result<Vec<String>> {
         .map_err(io::Error::other)?;
     if base == "/v1" {
         url.set_path("/api/v1/models");
-        if let Ok(value) = model_list_json(&client, &url)
-            && let Some(entries) = value["models"].as_array()
-        {
-            let models = entries
-                .iter()
-                .filter(|entry| entry["type"] == "llm")
-                .filter_map(|entry| entry["key"].as_str())
-                .filter(|id| valid_model_id(id))
-                .take(20)
-                .map(str::to_owned)
-                .collect::<Vec<_>>();
-            if !models.is_empty() {
-                return Ok(models);
-            }
-        }
+        // LM Studio's catalog also includes downloaded models. The menu must
+        // contain only instances already loaded, so an empty list stays empty.
+        return Ok(loaded_lm_studio_models(&model_list_json(&client, &url)?));
     }
     url.set_path(&format!("{base}/models"));
     let value = model_list_json(&client, &url)?;
@@ -44,6 +32,24 @@ pub(super) fn list_models(endpoint: &str) -> io::Result<Vec<String>> {
         .take(20)
         .map(str::to_owned)
         .collect())
+}
+
+fn loaded_lm_studio_models(list: &Value) -> Vec<String> {
+    list["models"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|entry| entry["type"] == "llm")
+        .filter(|entry| {
+            entry["loaded_instances"]
+                .as_array()
+                .is_some_and(|items| !items.is_empty())
+        })
+        .filter_map(|entry| entry["key"].as_str())
+        .filter(|id| valid_model_id(id))
+        .take(20)
+        .map(str::to_owned)
+        .collect()
 }
 
 /// Background inference may share a model only when this exact loaded LM
@@ -749,5 +755,17 @@ mod tests {
         assert!(loaded_instance_in(&loaded, "configured"));
         assert!(!loaded_instance_in(&loaded, "different"));
         assert!(!loaded_instance_in(&serde_json::json!({}), "configured"));
+    }
+
+    #[test]
+    fn model_menu_uses_only_loaded_lm_studio_llms_in_server_order() {
+        let list = serde_json::json!({"models": [
+            {"key": "downloaded", "type": "llm", "loaded_instances": []},
+            {"key": "embedder", "type": "embedding", "loaded_instances": [{}]},
+            {"key": "first", "type": "llm", "loaded_instances": [{}]},
+            {"key": "second", "type": "llm", "loaded_instances": [{}]}
+        ]});
+        assert_eq!(loaded_lm_studio_models(&list), ["first", "second"]);
+        assert!(loaded_lm_studio_models(&serde_json::json!({"models": []})).is_empty());
     }
 }
