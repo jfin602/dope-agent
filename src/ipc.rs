@@ -1,7 +1,7 @@
 use crate::projects::{self, Registry};
 use crate::protocol::{
     BrainId, ChatExportTicket, Decision, MemoryTarget, ObservationAction, ProjectDocEntry,
-    ProjectEntry, Request, Response, StreamEvent,
+    ProjectEntry, Request, Response, StreamEvent, TurnActivity,
 };
 use crate::speech_ipc::SpeechShared;
 
@@ -1017,7 +1017,6 @@ fn handle_client(
                     image_path: Some(_),
                     ..
                 }
-                | Request::ScopedAsk { model: Some(_), .. }
                 | Request::ScopedAskStream {
                     read_path: Some(_),
                     ..
@@ -1029,16 +1028,13 @@ fn handle_client(
                 | Request::ScopedAskStream {
                     image_path: Some(_),
                     ..
-                }
-                | Request::ScopedAskStream { model: Some(_), .. })
+                })
         )
     {
         return write_response(
             &mut stream,
             &Response::Error {
-                message:
-                    "Project file tools are unavailable until scoped workspace reads are installed"
-                        .into(),
+                message: "Project turns use confirmed folder reads; exact file and image selections are unavailable".into(),
             },
         );
     }
@@ -2858,8 +2854,14 @@ fn stream_ask(
             .map_err(|_| io::Error::other("Stream writer poisoned"))?
             .chunks(text, false)
     };
+    let mut on_activity = |activity: TurnActivity| {
+        writer
+            .lock()
+            .map_err(|_| io::Error::other("Stream writer poisoned"))?
+            .event(StreamEvent::Activity { activity })
+    };
     let result = if private {
-        crate::inference::ask_private_stream_outcome(
+        crate::inference::ask_private_stream_with_activity(
             config,
             turn_id,
             prompt,
@@ -2867,15 +2869,17 @@ fn stream_ask(
             selection.write_path,
             &mut confirm,
             &mut on_answer,
+            &mut on_activity,
         )
     } else {
-        crate::inference::ask_selected_stream_context_outcome(
+        crate::inference::ask_selected_stream_context_with_activity(
             config,
             turn_id,
             prompt,
             selection,
             &mut confirm,
             &mut on_answer,
+            &mut on_activity,
         )
     };
     closed.store(true, Ordering::Release);
@@ -3180,6 +3184,7 @@ pub fn request_stream_with_provisional(
     on_approval: &mut dyn FnMut(&str, &str) -> io::Result<bool>,
     on_delta: &mut dyn FnMut(&str) -> io::Result<()>,
     on_provisional: &mut dyn FnMut(Option<&str>) -> io::Result<()>,
+    on_activity: &mut dyn FnMut(TurnActivity) -> io::Result<()>,
 ) -> io::Result<Response> {
     request_stream_at_with_events(
         command,
@@ -3188,6 +3193,7 @@ pub fn request_stream_with_provisional(
         on_delta,
         &mut |_| Ok(()),
         on_provisional,
+        on_activity,
         true,
     )
 }
@@ -3217,10 +3223,14 @@ fn request_stream_at_with_status(
         on_delta,
         on_status,
         &mut |_| Ok(()),
+        &mut |_| Ok(()),
         false,
     )
 }
 
+// This internal entrypoint keeps each event sink explicit so tests and the
+// desktop can verify which ordered stream channel receives each frame.
+#[allow(clippy::too_many_arguments)]
 fn request_stream_at_with_events(
     command: &Request,
     path: &Path,
@@ -3228,6 +3238,7 @@ fn request_stream_at_with_events(
     on_delta: &mut dyn FnMut(&str) -> io::Result<()>,
     on_status: &mut dyn FnMut(crate::protocol::ObservationPhase) -> io::Result<()>,
     on_provisional: &mut dyn FnMut(Option<&str>) -> io::Result<()>,
+    on_activity: &mut dyn FnMut(TurnActivity) -> io::Result<()>,
     show_final_chunks: bool,
 ) -> io::Result<Response> {
     let turn_id = match command {
@@ -3289,6 +3300,7 @@ fn request_stream_at_with_events(
                 match event {
                     StreamEvent::Provisional { text } => on_provisional(Some(&text))?,
                     StreamEvent::ProvisionalUnavailable => on_provisional(None)?,
+                    StreamEvent::Activity { activity } => on_activity(activity)?,
                     StreamEvent::Delta { text } => {
                         saw_delta = true;
                         on_delta(&text)?;
@@ -3516,7 +3528,8 @@ mod tests {
     use crate::context::engine::ContextEngine;
     use crate::projects::Registry;
     use crate::protocol::{
-        BrainId, Decision, ObservationPhase, Request, Response, SpeechKind, StreamEvent,
+        ActivityTool, BrainId, Decision, ObservationPhase, Request, Response, SpeechKind,
+        StreamEvent, ToolPhase, TurnActivity,
     };
     use std::cell::Cell;
     use std::fs;
@@ -3733,10 +3746,25 @@ mod tests {
                 .unwrap()
                 .contains("learner-first mentor")
         );
-        // This abstract teaching question needs no workspace read. The main
-        // request still uses the selected project's Mentor policy, while the
-        // quick provisional request has no tools or project history.
-        assert!(main.2.get("tools").is_none());
+        // The main project turn keeps scoped file tools available. The model
+        // need not use them for this abstract question; the provisional path
+        // remains tool-free and has no project history.
+        let main_tools = main.2["tools"].as_array().unwrap();
+        assert!(
+            main_tools
+                .iter()
+                .any(|tool| tool["function"]["name"] == "workspace_read")
+        );
+        assert!(
+            main_tools
+                .iter()
+                .any(|tool| tool["function"]["name"] == "workspace_list")
+        );
+        assert!(
+            !main_tools
+                .iter()
+                .any(|tool| tool["function"]["name"] == "diagnostic")
+        );
         assert!(
             main.2["messages"][0]["content"]
                 .as_str()
@@ -3765,7 +3793,23 @@ mod tests {
             provisional_release.store(true, Ordering::Release);
         }
         let client_wire = client_wire;
-        let first: Response = serde_json::from_slice(&read_frame(&client_wire).unwrap()).unwrap();
+        // Typed work may arrive before the provisional or final content.
+        // Wait for the first content/terminal event before releasing main.
+        let first = loop {
+            let event: Response =
+                serde_json::from_slice(&read_frame(&client_wire).unwrap()).unwrap();
+            let is_activity = matches!(
+                event,
+                Response::Stream {
+                    event: StreamEvent::Activity { .. },
+                    ..
+                }
+            );
+            events.push(event);
+            if !is_activity {
+                break events.last().unwrap();
+            }
+        };
         let first_event_ms = began.elapsed().as_millis();
         let mut complete = matches!(
             first,
@@ -3774,7 +3818,6 @@ mod tests {
                 ..
             }
         );
-        events.push(first);
         if !final_first && !cancel_before_provisional {
             main_release.store(true, Ordering::Release);
         }
@@ -3925,6 +3968,7 @@ mod tests {
                 temporary.push(text.map(str::to_owned));
                 Ok(())
             },
+            &mut |_| Ok(()),
             true,
         )
         .unwrap();
@@ -3937,6 +3981,227 @@ mod tests {
             }
         );
         server.join().unwrap();
+    }
+
+    #[test]
+    fn activity_frames_are_ordered_and_do_not_change_final_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("activity.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = thread::spawn(move || {
+            let (mut wire, _) = listener.accept().unwrap();
+            let _: Request = serde_json::from_slice(&read_frame(&wire).unwrap()).unwrap();
+            let activity = Response::Stream {
+                turn_id: 44,
+                event_id: 1,
+                event: StreamEvent::Activity {
+                    activity: TurnActivity::Tool {
+                        tool: ActivityTool::Read,
+                        phase: ToolPhase::Proposed,
+                    },
+                },
+            };
+            let encoded = serde_json::to_vec(&activity).unwrap();
+            let middle = encoded.len() / 2;
+            wire.write_all(&encoded[..middle]).unwrap();
+            wire.write_all(&encoded[middle..]).unwrap();
+            wire.write_all(b"\n").unwrap();
+            stream_event(
+                &mut wire,
+                44,
+                &Cell::new(1),
+                StreamEvent::FinalChunk {
+                    text: "Final answer".into(),
+                },
+            )
+            .unwrap();
+            stream_event(&mut wire, 44, &Cell::new(2), StreamEvent::Complete).unwrap();
+        });
+        let mut activity = Vec::new();
+        let answer = super::request_stream_at_with_events(
+            &Request::AskStream {
+                turn_id: 44,
+                prompt: "question".into(),
+                read_path: None,
+                write_path: None,
+                model: None,
+                image_path: None,
+            },
+            &path,
+            &mut |_, _| panic!("No approval expected"),
+            &mut |_| Ok(()),
+            &mut |_| Ok(()),
+            &mut |_| Ok(()),
+            &mut |item| {
+                activity.push(item);
+                Ok(())
+            },
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            activity,
+            [TurnActivity::Tool {
+                tool: ActivityTool::Read,
+                phase: ToolPhase::Proposed
+            }]
+        );
+        assert_eq!(
+            answer,
+            Response::Message {
+                text: "Final answer".into()
+            }
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn duplicate_activity_frame_is_rejected_before_display() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("duplicate-activity.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = thread::spawn(move || {
+            let (mut wire, _) = listener.accept().unwrap();
+            let _ = read_frame(&wire).unwrap();
+            let event = StreamEvent::Activity {
+                activity: TurnActivity::ModelRequest,
+            };
+            write_response(
+                &mut wire,
+                &Response::Stream {
+                    turn_id: 45,
+                    event_id: 1,
+                    event,
+                },
+            )
+            .unwrap();
+            write_response(
+                &mut wire,
+                &Response::Stream {
+                    turn_id: 45,
+                    event_id: 1,
+                    event: StreamEvent::Activity {
+                        activity: TurnActivity::RejectedCall,
+                    },
+                },
+            )
+            .unwrap();
+        });
+        let mut shown = Vec::new();
+        let error = super::request_stream_at_with_events(
+            &Request::AskStream {
+                turn_id: 45,
+                prompt: "question".into(),
+                read_path: None,
+                write_path: None,
+                model: None,
+                image_path: None,
+            },
+            &path,
+            &mut |_, _| Ok(false),
+            &mut |_| Ok(()),
+            &mut |_| Ok(()),
+            &mut |_| Ok(()),
+            &mut |item| {
+                shown.push(item);
+                Ok(())
+            },
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(shown, [TurnActivity::ModelRequest]);
+        assert!(error.to_string().contains("out-of-order"));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn streamed_denied_write_reports_safe_activity_before_final_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("never.md");
+        let model = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}/v1/chat/completions", model.local_addr().unwrap());
+        let provider = thread::spawn(move || {
+            for round in 0..2 {
+                let (mut wire, _) = model.accept().unwrap();
+                let request = mock_model_request(&mut wire);
+                assert_eq!(request["stream"], true);
+                let (delta, reason) = if round == 0 {
+                    (
+                        serde_json::json!({"tool_calls":[{"index":0,"id":"write_once","type":"function","function":{"name":"write","arguments":"{\"content\":\"SECRET_PAYLOAD\"}"}}]}),
+                        "tool_calls",
+                    )
+                } else {
+                    (serde_json::json!({"content":"Provider final"}), "stop")
+                };
+                let event = serde_json::json!({"choices":[{"index":0,"delta":delta}]});
+                let finish =
+                    serde_json::json!({"choices":[{"index":0,"delta":{},"finish_reason":reason}]});
+                let body = format!("data: {event}\n\ndata: {finish}\n\ndata: [DONE]\n\n");
+                write!(wire, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            }
+        });
+        let mut config = Arc::try_unwrap(test_config()).ok().unwrap();
+        config.endpoint = endpoint;
+        let server = RunningServer::with_config(Arc::new(config));
+        let mut activities = Vec::new();
+        let mut visible_answer = String::new();
+        let mut approvals = 0;
+        let answer = super::request_stream_at_with_events(
+            &Request::AskStream {
+                turn_id: 97_777,
+                prompt: "Save a note".into(),
+                read_path: None,
+                write_path: Some(target.to_string_lossy().into_owned()),
+                model: None,
+                image_path: None,
+            },
+            &server.socket.path,
+            &mut |_, _| {
+                approvals += 1;
+                Ok(false)
+            },
+            &mut |delta| {
+                visible_answer.push_str(delta);
+                Ok(())
+            },
+            &mut |_| Ok(()),
+            &mut |_| Ok(()),
+            &mut |item| {
+                activities.push(item);
+                Ok(())
+            },
+            true,
+        )
+        .unwrap();
+        assert_eq!(approvals, 1);
+        assert!(!target.exists());
+        assert!(activities.contains(&TurnActivity::Tool {
+            tool: ActivityTool::Write,
+            phase: ToolPhase::Proposed
+        }));
+        assert!(activities.contains(&TurnActivity::Tool {
+            tool: ActivityTool::Write,
+            phase: ToolPhase::AwaitingApproval
+        }));
+        assert!(activities.contains(&TurnActivity::Tool {
+            tool: ActivityTool::Write,
+            phase: ToolPhase::NotApproved
+        }));
+        assert!(!activities.iter().any(|item| matches!(
+            item,
+            TurnActivity::Tool {
+                tool: ActivityTool::Write,
+                phase: ToolPhase::Started | ToolPhase::Succeeded | ToolPhase::Failed
+            }
+        )));
+        let work = serde_json::to_string(&activities).unwrap();
+        assert!(!work.contains("SECRET_PAYLOAD"));
+        assert!(!work.contains(target.to_str().unwrap()));
+        assert!(
+            matches!(answer, Response::Message { text } if text.contains("not executed") || text.contains("User denied"))
+        );
+        assert!(!visible_answer.is_empty());
+        provider.join().unwrap();
     }
 
     #[test]
@@ -6548,8 +6813,16 @@ mod tests {
             assert!(matches!(server.request(&Request::ScopedAsk {
                     brain: BrainId::Project(project.id.clone()), epoch, chat: None, turn_key: None, references: Vec::new(),
                     prompt: "What is the landmark?".into(), read_path: None, write_path: None,
-                    model: None, image_path: None, private: false,
+                    model: (project.id == projects[0].id).then(|| "project-choice".into()),
+                    image_path: None, private: false,
                 }), Response::Message { text } if text == "fixture answer"));
+            if project.id == projects[0].id {
+                assert!(matches!(server.request(&Request::ScopedAsk {
+                    brain: BrainId::Project(project.id.clone()), epoch, chat: None, turn_key: None, references: Vec::new(),
+                    prompt: "blocked file selection".into(), read_path: Some("README.md".into()), write_path: None,
+                    model: Some("project-choice".into()), image_path: None, private: false,
+                }), Response::Error { message } if message.contains("exact file and image selections")));
+            }
             if project.id == projects[0].id {
                 assert!(matches!(server.request(&Request::ScopedAsk {
                     brain: BrainId::Project(project.id.clone()), epoch, chat: None, turn_key: None, references: Vec::new(),
@@ -6578,7 +6851,7 @@ mod tests {
                 prompt: "What is the landmark?".into(),
                 read_path: None,
                 write_path: None,
-                model: None,
+                model: Some("project-choice".into()),
                 image_path: None,
                 private: false,
             },
@@ -6601,6 +6874,14 @@ mod tests {
         {
             let request: serde_json::Value = serde_json::from_str(&bodies[index]).unwrap();
             assert_eq!(request["stream"], index == 4);
+            assert_eq!(
+                request["model"],
+                if index == 0 || index == 4 {
+                    "project-choice"
+                } else {
+                    "test-model"
+                }
+            );
             let system = request["messages"][0]["content"].as_str().unwrap();
             if index != 3 {
                 assert!(system.contains("learner-first mentor"));

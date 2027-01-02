@@ -10,6 +10,7 @@ use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
     mpsc,
 };
+use std::time::{Duration, Instant};
 
 use crate::protocol::{BrainId, MemoryEntry, MemoryTarget, Request, Response, TurnState};
 use crate::voice_capture::{Capture, CaptureEvent, Phase, VoiceState};
@@ -36,6 +37,37 @@ fn fresh_turn_key() -> io::Result<String> {
     let mut bytes = [0_u8; 16];
     File::open("/dev/urandom")?.read_exact(&mut bytes)?;
     Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+/// The live row uses a wall-clock UTC timestamp; elapsed work uses `Instant`
+/// so a clock adjustment cannot change the displayed duration.
+fn utc_now() -> String {
+    // SAFETY: `time` writes no pointer here; `gmtime_r` writes only to the
+    // valid local `tm` storage before we read it.
+    let seconds = unsafe { libc::time(std::ptr::null_mut()) };
+    let mut utc = std::mem::MaybeUninit::<libc::tm>::uninit();
+    let result = unsafe { libc::gmtime_r(&seconds, utc.as_mut_ptr()) };
+    if result.is_null() {
+        return "Time unavailable".into();
+    }
+    let utc = unsafe { utc.assume_init() };
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
+        utc.tm_year + 1900,
+        utc.tm_mon + 1,
+        utc.tm_mday,
+        utc.tm_hour,
+        utc.tm_min,
+        utc.tm_sec
+    )
+}
+
+fn elapsed_label(elapsed: Duration) -> String {
+    if elapsed.as_secs() >= 60 {
+        format!("{}m {:02}s", elapsed.as_secs() / 60, elapsed.as_secs() % 60)
+    } else {
+        format!("{:.1}s", elapsed.as_secs_f64())
+    }
 }
 
 fn memory_rows(entries: Vec<MemoryEntry>) -> ModelRc<MemoryRow> {
@@ -112,11 +144,20 @@ fn refresh_models(window: slint::Weak<AssistantWindow>) {
                     available,
                 }) = result
                 {
+                    let current = ui.get_selected_model().to_string();
+                    let selected = if available.contains(&current) {
+                        current
+                    } else {
+                        available.first().cloned().unwrap_or_default()
+                    };
                     ui.set_model_options(ModelRc::new(VecModel::from(
                         available.into_iter().map(Into::into).collect::<Vec<_>>(),
                     )));
                     ui.set_configured_model(configured.clone().into());
-                    ui.set_selected_model(configured.into());
+                    ui.set_selected_model(selected.into());
+                } else {
+                    ui.set_model_options(ModelRc::new(VecModel::from(Vec::new())));
+                    ui.set_selected_model("".into());
                 }
             });
         });
@@ -771,6 +812,23 @@ fn should_apply_progress(active_id: u64, result_id: u64, state: &str, cancelled:
     !cancelled && should_apply_result(active_id, result_id, state)
 }
 
+/// Activity is client-only and must still belong to the displayed turn after
+/// an asynchronous UI callback crosses a chat, brain or cancellation edge.
+fn should_apply_activity(
+    active_id: u64,
+    result_id: u64,
+    shown_turn_id: &str,
+    state: &str,
+    scope_matches: bool,
+    cancelled: bool,
+) -> bool {
+    active_id == result_id
+        && shown_turn_id == result_id.to_string()
+        && scope_matches
+        && !cancelled
+        && matches!(state, "processing" | "approval")
+}
+
 fn should_acknowledge(
     active_id: u64,
     request_id: u64,
@@ -810,7 +868,6 @@ fn show_acknowledgement(
 
 enum SpeechWork {
     Acknowledge,
-    Provisional(String),
     Answer(String),
 }
 
@@ -834,11 +891,6 @@ fn speak_queued(
                 return acknowledgement
                     .as_ref()
                     .map_or(Ok(()), |ack| ack.speak(config.output_device()));
-            }
-            SpeechWork::Provisional(text) => {
-                return acknowledgement
-                    .as_ref()
-                    .map_or(Ok(()), |ack| ack.speak_text(config.output_device(), &text));
             }
             SpeechWork::Answer(phrase) => phrase,
         };
@@ -1828,15 +1880,15 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
             ui.set_status("A private chat cannot attach a saved turn.".into());
             return;
         }
-        let model_override = !selected_model.trim().is_empty() && selected_model != configured_model;
+        let model_override = !private && !selected_model.trim().is_empty() && selected_model != configured_model;
         if matches!(scope.id, BrainId::Project(_))
-            && (!read_path.is_empty() || !write_path.is_empty() || !image_path.is_empty() || model_override)
+            && (!read_path.is_empty() || !write_path.is_empty() || !image_path.is_empty())
         {
-            ui.set_status("Project reads use the confirmed folder grant; exact file and model selections are unavailable here.".into());
+            ui.set_status("Project reads use the confirmed folder grant; exact file and image selections are unavailable here.".into());
             return;
         }
-        if private && (!image_path.is_empty() || model_override) {
-            ui.set_status("Image and model selections are available for normal turns only.".into());
+        if private && !image_path.is_empty() {
+            ui.set_status("Image selections are available for normal turns only.".into());
             return;
         }
         let turn_key = if private {
@@ -1858,6 +1910,7 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
         ui.set_image_path("".into());
         ui.set_attachment_name("".into());
         let request_id = generation.fetch_add(2, Ordering::Relaxed).wrapping_add(2);
+        let started = Instant::now();
         if let Some((_, previous)) = submit_answer_speech.borrow_mut().take() {
             cancel_answer_playback(&previous);
             previous.invalidate();
@@ -1885,6 +1938,12 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
             ui.set_transcript_rows(ModelRc::new(VecModel::<TranscriptTurnRow>::from(Vec::new())));
         }
         ui.set_voice_preview("".into());
+        ui.set_current_turn_id(request_id.to_string().into());
+        ui.set_current_turn_key(turn_key.clone().unwrap_or_default().into());
+        ui.set_current_turn_time(utc_now().into());
+        ui.set_current_work_expanded(true);
+        ui.set_current_work_elapsed("".into());
+        ui.set_current_work_details("".into());
         ui.set_user_message(prompt.clone().into());
         ui.set_reply("".into());
         ui.set_provisional_reply("".into());
@@ -2092,34 +2151,40 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
                             });
                         }
                         Ok(())
-                    }, &mut |thought| {
+                    }, &mut |_thought| {
                         worker_pending_provisional.store(false, Ordering::Release);
                         let status_window = worker_window.clone();
                         let status_generation = result_generation.clone();
                         let status_scope = scope.clone();
                         let status_ack = acknowledgement.clone();
                         let status_sender = worker_timer_sender.clone();
-                        let thought = thought.map(str::to_owned);
                         let _ = status_window.upgrade_in_event_loop(move |ui| {
                             if !should_apply_result(status_generation.load(Ordering::Relaxed), request_id,
                                 &ui.get_inference_state()) || !projects::same_scope(&ui, &status_scope)
                                 || !ui.window().is_visible() { return; }
-                            match thought {
-                                Some(text) => {
-                                    if let Some(ack) = &status_ack {
-                                        if !ack.announce_provisional() { return; }
-                                        if let Some(sender) = status_sender.upgrade() {
-                                            let _ = sender.try_send(SpeechWork::Provisional(text.clone()));
-                                        }
-                                    }
-                                    ui.set_request_progress(format!("Temporary thought: {text}").into());
-                                }
-                                None => {
-                                    if let Some(ack) = &status_ack {
-                                        show_acknowledgement(&ui, &status_generation, request_id,
-                                            ack, &status_sender, false);
-                                    }
-                                }
+                            // A provisional model message is never UI work or speech.
+                            // The ordinary timed cue may still acknowledge the turn.
+                            if let Some(ack) = &status_ack {
+                                show_acknowledgement(&ui, &status_generation, request_id,
+                                    ack, &status_sender, false);
+                            }
+                        });
+                        Ok(())
+                    }, &mut |activity| {
+                        let activity_window = worker_window.clone();
+                        let activity_generation = result_generation.clone();
+                        let activity_scope = scope.clone();
+                        let activity_cancelled = cancelled.clone();
+                        let _ = activity_window.upgrade_in_event_loop(move |ui| {
+                            if should_apply_activity(
+                                activity_generation.load(Ordering::Relaxed),
+                                request_id,
+                                ui.get_current_turn_id().as_str(),
+                                ui.get_inference_state().as_str(),
+                                projects::same_scope(&ui, &activity_scope),
+                                activity_cancelled.as_ref().is_some_and(|flag| flag.load(Ordering::Acquire)),
+                            ) {
+                                chats::append_activity(&ui, activity);
                             }
                         });
                         Ok(())
@@ -2158,17 +2223,24 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 drop(speech_sender);
                 let final_generation = result_generation.clone();
+                let final_scope = scope.clone();
+                let measured = elapsed_label(started.elapsed());
                 if let Err(error) = worker_window.upgrade_in_event_loop(move |ui| {
                     if should_apply_result(
                         final_generation.load(Ordering::Relaxed),
                         request_id,
                         &ui.get_inference_state(),
-                    ) {
+                    ) && projects::same_scope(&ui, &final_scope)
+                        && ui.get_current_turn_id().as_str() == request_id.to_string() {
                         ui.set_request_progress("".into());
                         ui.set_provisional_reply("".into());
                         ui.set_answer_blocks(render_answer(&text));
                         ui.set_reply(text.into());
                         ui.set_answer_speak_ready(final_speak_ready);
+                        if state == "success" && !uncertain {
+                            ui.set_current_work_elapsed(measured.into());
+                            ui.set_current_work_expanded(false);
+                        }
                         ui.set_inference_state(if uncertain { "settling" } else { state }.into());
                     }
                 }) {
@@ -2319,6 +2391,16 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
     };
     window.show()?;
     refresh_models(window.as_weak());
+    // LM Studio can load or unload a model while this window remains open.
+    let model_timer = slint::Timer::default();
+    let model_window = window.as_weak();
+    model_timer.start(
+        slint::TimerMode::Repeated,
+        Duration::from_secs(10),
+        move || {
+            refresh_models(model_window.clone());
+        },
+    );
     let picker_window = window.as_weak();
     window.on_pick_attachment(move || {
         let Some(ui) = picker_window.upgrade() else {
@@ -2460,6 +2542,7 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     let event_loop_result = slint::run_event_loop_until_quit();
+    model_timer.stop();
     if let Some(turn) = active_voice.lock().unwrap().as_ref() {
         turn.cancelled.store(true, Ordering::Release);
         turn.speech_cancelled.store(true, Ordering::Release);
@@ -2474,10 +2557,39 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::{
-        answer, should_acknowledge, should_apply_progress, should_apply_result, spawn_ask,
+        answer, elapsed_label, should_acknowledge, should_apply_activity, should_apply_progress,
+        should_apply_result, spawn_ask, utc_now,
     };
     use crate::protocol::Response;
     use std::io;
+    use std::time::Duration;
+
+    #[test]
+    fn turn_timing_uses_explicit_utc_and_monotonic_elapsed_formats() {
+        let now = utc_now();
+        assert!(now == "Time unavailable" || (now.len() == 20 && now.ends_with('Z')));
+        assert_eq!(elapsed_label(Duration::from_millis(2400)), "2.4s");
+        assert_eq!(elapsed_label(Duration::from_secs(65)), "1m 05s");
+    }
+
+    #[test]
+    #[ignore = "requires disposable X11 display"]
+    fn slint_turn_disclosure_never_labels_unsettled_states_finished() {
+        let ui = super::AssistantWindow::new().unwrap();
+        for (state, label) in [
+            ("processing", "Working"),
+            ("approval", "Awaiting approval"),
+            ("settling", "Settling"),
+            ("error", "Failed"),
+            ("success", "Finished"),
+        ] {
+            ui.set_inference_state(state.into());
+            assert_eq!(ui.get_current_work_status().as_str(), label);
+        }
+        ui.set_inference_state("processing".into());
+        ui.set_voice_state("settling".into());
+        assert_eq!(ui.get_current_work_status().as_str(), "Settling");
+    }
 
     #[test]
     fn late_results_cannot_replace_a_new_request() {
@@ -2510,6 +2622,25 @@ mod tests {
     }
 
     #[test]
+    fn activity_rejects_wrong_turn_scope_cancelled_and_finished_callbacks() {
+        assert!(should_apply_activity(8, 8, "8", "processing", true, false));
+        assert!(should_apply_activity(8, 8, "8", "approval", true, false));
+        assert!(!should_apply_activity(8, 7, "8", "processing", true, false));
+        assert!(!should_apply_activity(8, 8, "7", "processing", true, false));
+        assert!(!should_apply_activity(
+            8,
+            8,
+            "8",
+            "processing",
+            false,
+            false
+        ));
+        assert!(!should_apply_activity(8, 8, "8", "processing", true, true));
+        assert!(!should_apply_activity(8, 8, "8", "success", true, false));
+        assert!(!should_apply_activity(8, 8, "8", "settling", true, false));
+    }
+
+    #[test]
     fn delayed_cue_requires_the_visible_active_processing_turn() {
         assert!(should_acknowledge(2, 2, "processing", "thinking", true));
         for state in ["approval", "error", "settling", "success", "idle"] {
@@ -2534,7 +2665,6 @@ mod tests {
                 events.push("cue failed");
                 Err(io::Error::other("TTS unavailable"))
             }
-            SpeechWork::Provisional(_) => unreachable!("No provisional work in this fixture"),
             SpeechWork::Answer(text) => {
                 assert_eq!((id, text.as_str()), (1, "Four."));
                 events.push("answer played");
@@ -2549,6 +2679,7 @@ mod tests {
     fn request_failures_return_to_an_error_state() {
         for result in [
             Err(io::Error::new(io::ErrorKind::TimedOut, "timeout")),
+            Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled")),
             Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "Request is too large",

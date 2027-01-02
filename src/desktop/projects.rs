@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use slint::{ComponentHandle, ModelRc, Timer, TimerMode, VecModel};
 
-use super::{AnswerBlock, AssistantWindow, MemoryRow, ProjectRow};
+use super::{AssistantWindow, MemoryRow, ProjectRow};
 use crate::protocol::{BrainId, ProjectEntry, Request, Response};
 
 type PendingConfirmation = Arc<Mutex<Option<mpsc::Sender<bool>>>>;
@@ -119,12 +119,7 @@ fn apply_status(
         ui.set_write_path("".into());
         ui.set_image_path("".into());
         ui.set_attachment_name("".into());
-        ui.set_user_message("".into());
-        ui.set_reply("".into());
-        ui.set_provisional_reply("".into());
-        ui.set_answer_blocks(ModelRc::new(VecModel::<AnswerBlock>::from(Vec::new())));
-        ui.set_request_progress("".into());
-        ui.set_approval_summary("".into());
+        super::chats::clear_visible_turn(ui);
         if request_active {
             ui.set_inference_state("error".into());
             ui.set_status("Project scope changed; the previous answer was discarded.".into());
@@ -837,4 +832,42 @@ pub(super) fn wire(
         }
     });
     timer
+}
+
+#[cfg(test)]
+mod turn_presentation_tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires disposable X11 display"]
+    fn brain_switch_discards_the_visible_old_turn() {
+        let ui = AssistantWindow::new().unwrap();
+        ui.set_brain_known(true);
+        ui.set_active_brain_epoch("1".into());
+        ui.set_active_chat_id("old chat".into());
+        ui.set_user_message("old request".into());
+        ui.set_reply("old answer".into());
+        ui.set_current_work_details("old activity".into());
+        ui.set_inference_state("processing".into());
+        let turns = AtomicU64::new(0);
+        let memory = AtomicU64::new(0);
+        apply_status(
+            &ui,
+            Response::BrainStatus {
+                brain: BrainId::Project("a".repeat(32)),
+                name: "Other project".into(),
+                root: Some("/disposable/project".into()),
+                epoch: 2,
+                read_granted: true,
+            },
+            &turns,
+            &memory,
+        )
+        .unwrap();
+        assert_eq!(turns.load(Ordering::Acquire), 1);
+        assert_eq!(ui.get_active_brain_epoch().as_str(), "2");
+        assert!(ui.get_user_message().is_empty());
+        assert!(ui.get_reply().is_empty());
+        assert!(ui.get_current_work_details().is_empty());
+    }
 }

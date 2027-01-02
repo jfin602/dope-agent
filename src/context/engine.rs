@@ -4026,8 +4026,16 @@ mod tests {
     fn chat_search_pages_titles_and_only_eligible_turns() {
         let mut engine = ContextEngine::transient().unwrap();
         let (first, epoch) = engine.active_chat().unwrap();
+        let turn_key = "a".repeat(32);
         let source = engine
-            .commit_exchange("orchid marker", "garden answer", false)
+            .commit_exchange_for_chat(
+                "orchid marker",
+                "garden answer",
+                false,
+                &first.id,
+                epoch,
+                Some(&turn_key),
+            )
             .unwrap();
         engine
             .commit_exchange("private file quote", "tool answer", true)
@@ -4059,6 +4067,8 @@ mod tests {
         let (turns, _) = engine.chat_turn_page(&first.id, None).unwrap();
         assert_eq!(turns.len(), 2);
         assert_eq!(turns[1].exchange_id, source);
+        assert_eq!(turns[1].turn_key.as_deref(), Some(turn_key.as_str()));
+        assert!(turns[0].turn_key.is_none());
         engine.delete_active_chat(&first.id, epoch).unwrap();
         assert!(
             engine

@@ -41,14 +41,6 @@ impl Acknowledgement {
             && !self.stopped.load(Ordering::Acquire)
     }
 
-    /// A qualified model thought takes this cue slot immediately, even before
-    /// the two-second generic timer. Both cues can never be spoken.
-    pub(super) fn announce_provisional(&self) -> bool {
-        !self.stopped.load(Ordering::Acquire)
-            && !self.announced.swap(true, Ordering::AcqRel)
-            && !self.stopped.load(Ordering::Acquire)
-    }
-
     pub(super) fn stop(&self) {
         self.stop_with(|id| {
             let _ = std::thread::Builder::new()
@@ -68,21 +60,6 @@ impl Acknowledgement {
     pub(super) fn speak(&self, output: &str) -> io::Result<()> {
         self.speak_with(
             |id, text| crate::speech_ipc::synthesize(id, 1, text),
-            |wav, stopped| crate::voice_playback::play(wav, output, stopped),
-        )
-    }
-
-    pub(super) fn speak_text(&self, output: &str, text: &str) -> io::Result<()> {
-        let started = self.deadline - DELAY;
-        self.speak_with(
-            |id, _| {
-                let wav = crate::speech_ipc::synthesize(id, 1, text)?;
-                tracing::debug!(
-                    elapsed_ms = started.elapsed().as_millis(),
-                    "Provisional audio ready"
-                );
-                Ok(wav)
-            },
             |wav, stopped| crate::voice_playback::play(wav, output, stopped),
         )
     }
@@ -220,86 +197,6 @@ mod tests {
             },
         )
         .unwrap();
-    }
-
-    #[test]
-    fn final_stops_provisional_playback_and_keeps_answer_speech_id_free() {
-        let cue = Arc::new(Acknowledgement::new(41));
-        assert!(cue.announce_provisional());
-        assert!(!cue.announce(cue.deadline));
-        let (started, playing) = mpsc::channel();
-        let worker_cue = Arc::clone(&cue);
-        let worker = std::thread::spawn(move || {
-            worker_cue
-                .speak_with(
-                    |id, _| {
-                        assert_eq!(id, 41);
-                        Ok(vec![1])
-                    },
-                    |_, stopped| {
-                        started.send(()).unwrap();
-                        while !stopped.load(Ordering::Acquire) {
-                            std::thread::sleep(Duration::from_millis(2));
-                        }
-                        Ok(())
-                    },
-                )
-                .unwrap();
-        });
-        playing.recv_timeout(Duration::from_secs(1)).unwrap();
-        let now = Instant::now();
-        cue.stop_with(|id| assert_eq!(id, 41));
-        worker.join().unwrap();
-        assert!(now.elapsed() < Duration::from_millis(150));
-        assert!(!cue.announce_provisional());
-    }
-
-    #[test]
-    fn answer_queue_runs_after_provisional_is_stopped() {
-        use super::super::{SpeechWork, drain_speech_queue};
-        let cue = Arc::new(Acknowledgement::new(51));
-        assert!(cue.announce_provisional());
-        let (sender, receiver) = mpsc::sync_channel(2);
-        let (playing, began) = mpsc::channel();
-        let (answered, finished) = mpsc::channel();
-        let worker_cue = Arc::clone(&cue);
-        let worker = std::thread::spawn(move || {
-            drain_speech_queue(receiver, &AtomicBool::new(false), |work, id| match work {
-                SpeechWork::Provisional(_) => worker_cue.speak_with(
-                    |speech_id, _| {
-                        assert_eq!(speech_id, 51);
-                        Ok(vec![1])
-                    },
-                    |_, stopped| {
-                        playing.send(()).unwrap();
-                        while !stopped.load(Ordering::Acquire) {
-                            std::thread::sleep(Duration::from_millis(2));
-                        }
-                        Ok(())
-                    },
-                ),
-                SpeechWork::Answer(text) => {
-                    assert_eq!((id, text.as_str()), (1, "Final answer."));
-                    answered.send(()).unwrap();
-                    Ok(())
-                }
-                SpeechWork::Acknowledge => panic!("Generic cue must not follow provisional"),
-            })
-            .unwrap();
-        });
-        sender
-            .send(SpeechWork::Provisional("What would you try?".into()))
-            .unwrap();
-        began.recv_timeout(Duration::from_secs(1)).unwrap();
-        sender
-            .send(SpeechWork::Answer("Final answer.".into()))
-            .unwrap();
-        let now = Instant::now();
-        cue.stop_with(|id| assert_eq!(id, 51));
-        finished.recv_timeout(Duration::from_secs(1)).unwrap();
-        assert!(now.elapsed() < Duration::from_millis(150));
-        drop(sender);
-        worker.join().unwrap();
     }
 
     #[test]

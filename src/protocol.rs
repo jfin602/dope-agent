@@ -53,6 +53,10 @@ pub struct ChatTurnSummary {
     pub chat_id: String,
     pub exchange_id: i64,
     pub revision: i64,
+    /// The desktop uses this only to reconcile an in-session turn after reload.
+    /// It is never rendered or included in a transcript export.
+    #[serde(default)]
+    pub turn_key: Option<String>,
     pub created_at: String,
     pub user_preview: String,
     pub answer_preview: String,
@@ -808,6 +812,10 @@ pub enum StreamEvent {
     Delta {
         text: String,
     },
+    /// Only typed, payload-free observations from Rust's checked tool path.
+    Activity {
+        activity: TurnActivity,
+    },
     /// The client must acknowledge applying this stage to its visible window
     /// before work continues; native rendering remains a separate gate.
     Observation {
@@ -821,6 +829,44 @@ pub enum StreamEvent {
     Error {
         message: String,
     },
+}
+
+/// UI work summaries must never carry model text, arguments, results or paths.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum TurnActivity {
+    ModelRequest,
+    RejectedCall,
+    Tool {
+        tool: ActivityTool,
+        phase: ToolPhase,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActivityTool {
+    Read,
+    Inspect,
+    Open,
+    Write,
+    WorkspaceRead,
+    WorkspaceList,
+    RustDocs,
+    Diagnostic,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolPhase {
+    Proposed,
+    AwaitingApproval,
+    Approved,
+    NotApproved,
+    Started,
+    Succeeded,
+    Failed,
+    Rejected,
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]

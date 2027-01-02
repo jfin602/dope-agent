@@ -1,8 +1,8 @@
 # Live turn presentation — short implementation stack
 
-**Status: prompts only.** The current source shows retained chat turns and a streamed answer, but has no collapsible Working section or general tool-activity event. These prompts do not implement or qualify the feature. The historical learner checkpoint remains MVP 4.1. Start this stack only when the owner separately asks to run it.
+**Status: three boundaries source/fixture qualified in an isolated worktree.** The [receipts](qualification/) record the grouped Slint turn, checked activity stream and integrated source/disposable component checks. Interactive native, loaded-model, physical voice, owner-profile and installed-service acceptance remain OPEN. The historical learner checkpoint remains MVP 4.1. The prompts below remain reusable instructions, not evidence for a stronger tier.
 
-The [chat contract](../../CHATS.md#live-turn-presentation--planned-not-implemented) governs the result: one visible turn contains the user message and time, truthful Working details, a divider and the answer. Verified completion collapses Working to Finished with measured duration. Working details are bounded desktop RAM for the open client session; completed saved/exported transcripts remain eligible user/answer pairs.
+The [chat contract](../../CHATS.md#live-turn-presentation--source-and-fixture-qualified) governs the result: one visible turn contains the user message and time, truthful Working details, a divider and the answer. Verified completion collapses Working to Finished with measured duration. Working details are bounded desktop RAM for the open client session; completed saved/exported transcripts remain eligible user/answer pairs.
 
 | Boundary | User-visible result | Commit after its gate |
 | --- | --- | --- |
