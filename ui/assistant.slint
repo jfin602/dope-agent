@@ -122,22 +122,65 @@ component TurnHeading inherits VerticalLayout {
     in property <string> work-details;
     callback toggle-work();
     spacing: 4px;
-    Text { text: "YOU · " + root.created-at; color: #b4b4ae; font-size: 12px; }
-    TextInput {
+    Rectangle {
         width: parent.width;
-        height: self.preferred-height;
-        text: root.user;
-        color: #efefec;
-        font-size: 13px;
-        read-only: true;
-        single-line: false;
-        wrap: word-wrap;
+        height: user-bubble.height;
+        vertical-stretch: 0;
+        user-bubble := Rectangle {
+            x: parent.width - self.width;
+            width: min(parent.width * 0.82, max(44px, user-text.preferred-width + 22px));
+            height: user-text.preferred-height + 16px;
+            background: #e96d17;
+            border-radius: 13px;
+            user-text := TextInput {
+                x: 11px;
+                y: 8px;
+                width: parent.width - 22px;
+                height: self.preferred-height;
+                text: root.user;
+                color: #ffffff;
+                font-size: 13px;
+                read-only: true;
+                single-line: false;
+                wrap: word-wrap;
+            }
+        }
     }
-    Button {
+    Text {
         width: parent.width;
-        height: 26px;
-        text: (root.work-expanded ? "▾ " : "▸ ") + root.work-status + (root.work-elapsed == "" ? "" : " · " + root.work-elapsed);
-        clicked => { root.toggle-work(); }
+        height: 15px;
+        text: root.created-at;
+        color: #b4b4ae;
+        font-size: 11px;
+        horizontal-alignment: right;
+        vertical-stretch: 0;
+    }
+    Rectangle {
+        width: parent.width;
+        height: 24px;
+        vertical-stretch: 0;
+        accessible-role: button;
+        accessible-label: "Show or hide work details";
+        accessible-action-default => { root.toggle-work(); }
+        TouchArea {
+            width: parent.width;
+            height: parent.height;
+            clicked => { root.toggle-work(); }
+        }
+        Text {
+            x: 0px;
+            y: 3px;
+            text: (root.work-expanded ? "▾ " : "▸ ") + root.work-status;
+            color: #b4b4ae;
+            font-size: 12px;
+        }
+        Text {
+            x: parent.width - self.preferred-width;
+            y: 3px;
+            text: root.work-elapsed;
+            color: #b4b4ae;
+            font-size: 11px;
+        }
     }
     if root.work-expanded: VerticalLayout {
         spacing: 2px;
@@ -157,6 +200,66 @@ component TurnHeading inherits VerticalLayout {
         }
     }
     Rectangle { height: 1px; background: #454545; }
+}
+
+// The answer actions and timestamp stay below both saved and live answers.
+component AnswerFooter inherits HorizontalLayout {
+    in property <string> created-at;
+    in property <string> note;
+    in property <bool> speak-visible: false;
+    in property <bool> speak-enabled: false;
+    in property <bool> speaking: false;
+    callback copy-answer();
+    callback show-work();
+    callback speak-answer();
+    height: 21px;
+    spacing: 8px;
+    TouchArea {
+        width: 18px;
+        height: 20px;
+        horizontal-stretch: 0;
+        accessible-role: button;
+        accessible-label: "Copy answer";
+        accessible-action-default => { root.copy-answer(); }
+        clicked => { root.copy-answer(); }
+        Text { text: "▢"; color: #b4b4ae; font-size: 17px; }
+    }
+    TouchArea {
+        width: 18px;
+        height: 20px;
+        horizontal-stretch: 0;
+        accessible-role: button;
+        accessible-label: "Show or hide work details";
+        accessible-action-default => { root.show-work(); }
+        clicked => { root.show-work(); }
+        Text { text: "ⓘ"; color: #b4b4ae; font-size: 15px; }
+    }
+    if root.speak-visible: TouchArea {
+        width: 18px;
+        height: 20px;
+        horizontal-stretch: 0;
+        enabled: root.speak-enabled;
+        accessible-role: button;
+        accessible-label: "Read answer aloud";
+        accessible-action-default => { root.speak-answer(); }
+        clicked => { root.speak-answer(); }
+        Text { text: "🔊"; color: root.speaking ? #8bbcff : (parent.enabled ? #b4b4ae : #666660); font-size: 11px; }
+    }
+    if root.note != "": Text {
+        text: root.note;
+        color: #b4b4ae;
+        font-size: 11px;
+        vertical-alignment: center;
+        horizontal-stretch: 0;
+    }
+    Rectangle { horizontal-stretch: 1; }
+    Text {
+        text: root.created-at;
+        color: #b4b4ae;
+        font-size: 11px;
+        vertical-alignment: center;
+        horizontal-stretch: 0;
+    }
 }
 
 export struct AnswerBlock {
@@ -857,7 +960,6 @@ export component AssistantWindow inherits Window {
                             work-details: turn.work-details;
                             toggle-work => { root.toggle-turn-working(i); }
                         }
-                        Text { text: turn.note == "" ? "DOPE AGENT" : "DOPE AGENT · " + turn.note; color: #b4b4ae; font-size: 12px; }
                         TextInput {
                             width: parent.width;
                             height: self.preferred-height;
@@ -867,6 +969,13 @@ export component AssistantWindow inherits Window {
                             read-only: true;
                             single-line: false;
                             wrap: word-wrap;
+                        }
+                        AnswerFooter {
+                            width: parent.width;
+                            created-at: turn.created-at;
+                            note: turn.note;
+                            copy-answer => { root.copy-text(turn.answer); }
+                            show-work => { root.toggle-turn-working(i); }
                         }
                     }
                 }
@@ -894,51 +1003,6 @@ export component AssistantWindow inherits Window {
                 }
                 if root.reply != "" || root.provisional-reply != "": VerticalLayout {
                     spacing: 4px;
-                    HorizontalLayout {
-                        width: 122px;
-                        spacing: 6px;
-                        Text {
-                            text: "DOPE AGENT" + (root.private-chat-active || root.private-next ? " · Private RAM" : (root.inference-state == "error" ? " · Not saved" : ""));
-                            color: #b4b4ae;
-                            font-size: 12px;
-                            vertical-alignment: center;
-                            horizontal-stretch: 0;
-                        }
-                        TouchArea {
-                            width: 16px;
-                            height: 16px;
-                            horizontal-stretch: 0;
-                            enabled: root.answer-speak-ready && root.voice-available && !root.voice-muted;
-                            accessible-role: button;
-                            accessible-label: "Read answer aloud";
-                            accessible-action-default => { root.speak-answer(); }
-                            clicked => { root.speak-answer(); }
-                            Text {
-                                width: parent.width;
-                                height: parent.height;
-                                text: "🔊";
-                                color: root.answer-speaking ? #8bbcff : (parent.enabled ? #b4b4ae : #666660);
-                                font-size: 11px;
-                                vertical-alignment: center;
-                            }
-                        }
-                        TouchArea {
-                            width: 18px;
-                            height: 18px;
-                            horizontal-stretch: 0;
-                            accessible-role: button;
-                            accessible-label: "Copy answer";
-                            accessible-action-default => { root.copy-text(root.reply != "" ? root.reply : root.provisional-reply); }
-                            clicked => { root.copy-text(root.reply != "" ? root.reply : root.provisional-reply); }
-                            Text {
-                                width: parent.width;
-                                height: parent.height;
-                                text: "▢";
-                                color: #b4b4ae;
-                                font-size: 17px;
-                            }
-                        }
-                    }
                     VerticalLayout {
                         spacing: 10px;
                         for block in root.answer-blocks: VerticalLayout {
@@ -1001,6 +1065,17 @@ export component AssistantWindow inherits Window {
                                 }
                             }
                         }
+                    }
+                    AnswerFooter {
+                        width: parent.width;
+                        created-at: root.current-turn-time;
+                        note: root.private-chat-active || root.private-next ? "Private RAM" : (root.inference-state == "error" ? "Not saved" : "");
+                        speak-visible: true;
+                        speak-enabled: root.answer-speak-ready && root.voice-available && !root.voice-muted;
+                        speaking: root.answer-speaking;
+                        copy-answer => { root.copy-text(root.reply != "" ? root.reply : root.provisional-reply); }
+                        show-work => { root.current-work-expanded = !root.current-work-expanded; }
+                        speak-answer => { root.speak-answer(); }
                     }
                 }
                 if root.user-message != "": Rectangle {
